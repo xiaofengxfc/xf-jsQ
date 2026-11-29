@@ -64,7 +64,7 @@ function render() {
   const label = connected ? "点击断开" : state.busy === "connect" ? "连接中…" : "点击连接";
   $("#vpnLabel").textContent = label;
   $("#vpnState").textContent = connected
-    ? (status.globalProxy ? "全局代理已开启 · 点击圆圈关闭" : "当前有游戏加速 · 点击圆圈先断开")
+    ? (status.globalProxy ? "全局代理已开启 · 点击圆圈关闭" : status.activeGame ? "当前有游戏加速 · 点击圆圈先断开" : "代理已连接 · 点击圆圈关闭")
     : "未连接 · 点击圆圈开启全局代理";
 
   const pill = $("#proxyStatusPill");
