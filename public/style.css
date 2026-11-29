@@ -62,7 +62,7 @@ button, input { font-family: inherit; }
   text-decoration: none;
   color: var(--text);
 }
-.logo { width: 36px; height: 36px; color: var(--accent); flex: none; }
+.logo { width: 36px; height: 36px; flex: none; border-radius: 9px; object-fit: contain; }
 .brand-text { font-size: 17px; font-weight: 650; letter-spacing: -0.01em; white-space: nowrap; }
 .brand-text strong { color: var(--accent); }
 
@@ -331,8 +331,7 @@ button, input { font-family: inherit; }
 }
 .selected-main { display: flex; align-items: center; gap: 14px; min-width: 0; }
 .game-icon {
-  display: grid;
-  place-items: center;
+  display: block;
   width: 52px;
   height: 52px;
   flex: none;
@@ -341,7 +340,7 @@ button, input { font-family: inherit; }
   color: #fff;
   font-size: 16px;
   font-weight: 700;
-  letter-spacing: -0.02em;
+  object-fit: cover;
 }
 .selected-title { min-width: 0; }
 .selected-title h2 { margin: 0; font-size: 21px; font-weight: 650; letter-spacing: -0.02em; }

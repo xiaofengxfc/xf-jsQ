@@ -20,6 +20,12 @@ export const GAMES = [
   { id: "steam", name: "Steam 平台", short: "S", category: "平台", tone: "#1b2838", steam: true,
     processes: ["steam.exe", "steamwebhelper.exe", "steamservice.exe"], domains: STEAM_DOMAINS,
     exeNames: ["steam.exe"], pathHints: [] },
+  { id: "superanimalroyale", name: "超级大动物逃杀", short: "SAR", category: "战术竞技", tone: "#ff8a3d",
+    processes: ["Super Animal Royale.exe"], domains: [], exeNames: ["Super Animal Royale.exe"],
+    steamFolders: ["Super Animal Royale"], pathHints: ["Super Animal Royale"] },
+  { id: "sf6", name: "街霸6", short: "SF6", category: "格斗", tone: "#e23a3a",
+    processes: ["StreetFighter6.exe"], domains: [], exeNames: ["StreetFighter6.exe"],
+    steamFolders: ["Street Fighter 6"], pathHints: ["Street Fighter 6"] },
   { id: "lol", name: "英雄联盟", short: "LOL", category: "MOBA", tone: "#2f6bff",
     processes: ["League of Legends.exe", "LeagueClient.exe"], domains: [],
     exeNames: ["League of Legends.exe", "LeagueClient.exe"],
@@ -221,6 +227,7 @@ export function detectAllGames(savedPaths = {}) {
     try { detected = detectGame(game.id, savedPaths); } catch {}
     return {
       id: game.id, name: game.name, short: game.short, category: game.category, tone: game.tone,
+      icon: "/game-icons/" + game.id + ".png",
       installed: Boolean(detected), detectedPath: detected?.path || null, source: detected?.source || null,
     };
   });

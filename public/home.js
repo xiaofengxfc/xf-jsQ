@@ -100,12 +100,13 @@ function renderSelected() {
     $("#selectedName").textContent = "选择游戏";
     $("#selectedMeta").textContent = "从下方游戏库选择要加速的游戏";
     $("#selectedPath").textContent = "--";
+    $("#selectedIcon").src = "/icon.svg";
     return;
   }
   const connected = Boolean(status?.connected);
   const isActive = connected && status.activeGame?.id === game.id;
-  $("#selectedIcon").textContent = game.short;
-  $("#selectedIcon").style.setProperty("--tone", game.tone || "#2563eb");
+  $("#selectedIcon").src = game.icon || "/icon.svg";
+  $("#selectedIcon").alt = game.name;
   $("#selectedName").textContent = game.name;
   $("#selectedMeta").textContent = game.category + " · " + (game.installed ? "已找到安装路径" : "未找到安装路径");
   $("#selectedPath").textContent = game.detectedPath || "未找到，点击开始加速后选择";
@@ -144,7 +145,7 @@ function renderGames() {
   $("#gameGrid").innerHTML = games.map((game) => {
     const active = game.id === state.selectedId;
     return '<button class="game-card ' + (active ? "selected" : "") + '" data-game="' + escapeHtml(game.id) + '">'
-      + '<span class="game-icon" style="--tone:' + escapeHtml(game.tone) + '">' + escapeHtml(game.short) + "</span>"
+      + '<img class="game-icon" src="' + escapeHtml(game.icon || "/icon.svg") + '" alt="" onerror="this.onerror=null;this.src=\'/icon.svg\'" />'
       + '<span class="game-info"><strong>' + escapeHtml(game.name) + "</strong><small>" + escapeHtml(game.category) + "</small></span>"
       + '<span class="install-badge ' + (game.installed ? "ok" : "") + '">' + (game.installed ? "已安装" : "未安装") + "</span>"
       + "</button>";

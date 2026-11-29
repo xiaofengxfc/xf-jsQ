@@ -12,6 +12,15 @@ test("游戏库包含 Steam 与主流游戏", () => {
   assert.ok(getGame("steam").processes.includes("steam.exe"));
 });
 
+test("包含超级大动物逃杀与街霸 6", () => {
+  const animal = getGame("superanimalroyale");
+  assert.equal(animal.name, "超级大动物逃杀");
+  assert.ok(animal.processes.includes("Super Animal Royale.exe"));
+  const sf6 = getGame("sf6");
+  assert.equal(sf6.name, "街霸6");
+  assert.ok(sf6.processes.includes("StreetFighter6.exe"));
+});
+
 test("Steam 与游戏 profile 包含进程和域名", () => {
   const steam = gameProfile("steam");
   assert.ok(steam.processes.includes("steamwebhelper.exe"));

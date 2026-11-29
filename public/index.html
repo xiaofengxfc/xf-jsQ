@@ -4,20 +4,15 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>XF Accelerator · 游戏加速</title>
+  <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+  <link rel="apple-touch-icon" href="/icon-192.png" />
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
   <div class="app">
     <header class="topbar">
       <a class="brand" href="/">
-        <svg class="logo" viewBox="0 0 40 40" fill="none" aria-hidden="true">
-          <path d="M20 4 34 12v16L20 36 6 28V12L20 4Z" stroke="currentColor" stroke-width="1.5" opacity=".45"/>
-          <circle cx="20" cy="20" r="3.2" fill="currentColor"/>
-          <circle cx="20" cy="7.5" r="2.2" fill="currentColor"/>
-          <circle cx="31.5" cy="26.5" r="2.2" fill="currentColor"/>
-          <circle cx="8.5" cy="26.5" r="2.2" fill="currentColor"/>
-          <path d="M20 10v7M22.7 22.2l6.3 3.6M17.3 22.2l-6.3 3.6" stroke="currentColor" stroke-width="1.2"/>
-        </svg>
+        <img class="logo" src="/icon-192.png" alt="XF Accelerator" />
         <span class="brand-text"><strong>XF</strong> Accelerator</span>
       </a>
       <nav class="main-nav">
@@ -60,7 +55,7 @@
 
       <section class="selected-panel" id="selectedPanel">
         <div class="selected-main">
-          <div class="game-icon" id="selectedIcon">--</div>
+          <img class="game-icon" id="selectedIcon" src="/icon.svg" alt="" />
           <div class="selected-title">
             <h2 id="selectedName">选择游戏</h2>
             <p id="selectedMeta">从下方游戏库选择要加速的游戏</p>
