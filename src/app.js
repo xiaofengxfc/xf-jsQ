@@ -8,7 +8,9 @@ import { buildMihomoConfig, renderMihomoConfig } from "./config.js";
 import { measureAll, tcpPing, AutoSelector } from "./latency.js";
 import { backupSystemProxy, clearSystemProxy, getSystemProxy, setSystemProxy } from "./systemproxy.js";
 import { browseForExecutable, launchSteam, resolveSteamRoot, steamInfo } from "./steam.js";
+import { detectAllGames, detectGame, gameBrowseFilter, gameProfile, getGame, launchGame, validateGamePath } from "./games.js";
 
+const APP_VERSION = "0.3.0";
 const DATA_DIR = path.join(PROJECT_ROOT, "data");
 const SETTINGS_FILE = path.join(DATA_DIR, "settings.json");
 const NODES_FILE = path.join(DATA_DIR, "nodes.json");
@@ -27,6 +29,8 @@ export const DEFAULT_SETTINGS = {
   splitChina: true,
   gameProcesses: [],
   steamPath: "",
+  gamePaths: {},
+  selectedNode: "",
   tunStack: "mixed",
   tunMtu: 1500,
   urlTestInterval: 300,
@@ -60,9 +64,13 @@ export class AcceleratorApp {
     this.selector = new AutoSelector({ margin: Number(this.settings.switchMargin) || 20, confirm: 2 });
     this.latencies = new Map();
     this.events = [];
-    this.selected = null;
+    this.selected = this.settings.selectedNode && this.nodes.some((node) => node.name === this.settings.selectedNode)
+      ? this.settings.selectedNode
+      : null;
+    this.warming = false;
     this.activeGame = null;
     this.steamCache = null;
+    this.gamesCache = null;
     this.connected = false;
     this.busy = null;
     this.lastError = null;
@@ -137,6 +145,7 @@ export class AcceleratorApp {
   status() {
     const uptime = this.core.startedAt ? Date.now() - this.core.startedAt : 0;
     return {
+      version: APP_VERSION,
       core: {
         running: this.core.running,
         pid: this.core.pid,
@@ -166,6 +175,7 @@ export class AcceleratorApp {
       settings: { ...this.settings, secret: undefined },
       systemProxy: this.systemProxyInfo(),
       busy: this.busy,
+      warming: this.warming,
       lastError: this.lastError,
       logs: this.logs(80),
     };
@@ -238,6 +248,16 @@ export class AcceleratorApp {
       this.lastTestAt = new Date().toISOString();
       const alive = results.filter((item) => item.avg !== null).length;
       this.log("测速完成: " + alive + "/" + results.length + " 个节点可用，最快 " + (results[0]?.avg ?? "-") + "ms");
+      const currentResult = this.selected ? results.find((item) => item.name === this.selected) : null;
+      if (!this.connected && (!currentResult || currentResult.avg === null)) {
+        const best = results.find((item) => item.avg !== null);
+        if (best) {
+          this.selected = best.name;
+          this.settings.selectedNode = best.name;
+          writeJson(SETTINGS_FILE, this.settings);
+          this.log("自动选择节点: " + best.name + " (" + best.avg + "ms)", "switch");
+        }
+      }
       if (this.connected && this.settings.autoSelect) await this.applyDecision(results);
       return results;
     } catch (error) {
@@ -255,6 +275,8 @@ export class AcceleratorApp {
     if (decision.changed) {
       await this.core.select("GAME", decision.name);
       this.selected = decision.name;
+      this.settings.selectedNode = decision.name;
+      writeJson(SETTINGS_FILE, this.settings);
       this.lastSwitch = new Date().toISOString();
       const latency = decision.best?.avg ?? results.find((item) => item.name === decision.name)?.avg ?? "-";
       this.log("自动选路: " + (decision.from || "初始") + " → " + decision.name + " (" + latency + "ms)", "switch");
@@ -264,16 +286,17 @@ export class AcceleratorApp {
 
   async connect(options = {}) {
     if (this.busy) throw new Error("有任务正在进行，请稍后");
+    if (this.warming) throw new Error("正在自动选择节点，请稍候几秒再试");
     if (!this.nodes.length) throw new Error("请先导入订阅");
     const mode = options.mode === "tun" ? "tun" : "system";
-    const profile = options.profile === "steam" ? "steam" : null;
+    const game = options.gameId ? getGame(options.gameId) : options.profile === "steam" ? getGame("steam") : null;
+    const profile = game ? gameProfile(game.id) : null;
     const previousGame = this.activeGame;
-    this.activeGame = profile ? { id: "steam", name: "Steam" } : null;
+    this.activeGame = game ? { id: game.id, name: game.name } : null;
     this.busy = "connect";
     this.lastError = null;
     try {
-      const extraProcesses = profile === "steam" ? ["steam.exe", "steamwebhelper.exe", "steamservice.exe"] : [];
-      const config = this.buildConfig(mode, extraProcesses, profile);
+      const config = this.buildConfig(mode, [], profile);
       await this.core.start(config, { mode });
       const target = options.node && this.nodes.some((node) => node.name === options.node) ? options.node : "AUTO";
       await this.core.select("GAME", target);
@@ -324,6 +347,67 @@ export class AcceleratorApp {
     }
   }
 
+  getGames(force = false) {
+    const now = Date.now();
+    if (!force && this.gamesCache && now - this.gamesCache.at < 30000) return this.gamesCache.games;
+    const saved = { ...(this.settings.gamePaths || {}) };
+    if (this.settings.steamPath) saved.steam = this.settings.gamePaths?.steam || this.settings.steamPath;
+    const games = detectAllGames(saved);
+    this.gamesCache = { at: now, games };
+    return games;
+  }
+
+  setGamePath(id, input) {
+    const game = getGame(id);
+    if (!game) throw new Error("未知游戏");
+    const resolved = validateGamePath(input);
+    this.settings.gamePaths = { ...(this.settings.gamePaths || {}), [game.id]: resolved };
+    if (game.id === "steam") this.settings.steamPath = path.dirname(resolved);
+    this.gamesCache = null;
+    writeJson(SETTINGS_FILE, this.settings);
+    this.log("游戏路径已设置: " + game.name + " → " + resolved);
+    return { gameId: game.id, path: resolved };
+  }
+
+  browseGamePath(id) {
+    const game = getGame(id);
+    if (!game) throw new Error("未知游戏");
+    const selected = browseForExecutable("选择 " + game.name + " 的可执行文件", gameBrowseFilter(game));
+    if (!selected) return { cancelled: true };
+    return { cancelled: false, ...this.setGamePath(game.id, selected) };
+  }
+
+  detectGamePath(id) {
+    const game = getGame(id);
+    if (!game) throw new Error("未知游戏");
+    const saved = this.settings.gamePaths?.[game.id] || (game.id === "steam" ? this.settings.steamPath : "");
+    const detected = detectGame(game.id, { ...(this.settings.gamePaths || {}), steam: saved });
+    if (!detected) {
+      const error = new Error("没有自动找到 " + game.name + " 的安装路径");
+      error.code = "GAME_PATH_REQUIRED";
+      throw error;
+    }
+    return { ...this.setGamePath(game.id, detected.path), source: detected.source };
+  }
+
+  launchGameClient(id) {
+    const game = getGame(id);
+    if (!game) throw new Error("未知游戏");
+    const saved = this.settings.gamePaths?.[game.id] || (game.id === "steam" ? this.settings.steamPath : "");
+    const detected = detectGame(game.id, { ...(this.settings.gamePaths || {}), steam: saved });
+    let filePath = null;
+    if (saved && fs.existsSync(saved) && fs.statSync(saved).isFile()) filePath = saved;
+    if (!filePath) filePath = detected?.path;
+    if (!filePath) {
+      const error = new Error("没有找到 " + game.name + " 的安装路径，请先选择游戏可执行文件");
+      error.code = "GAME_PATH_REQUIRED";
+      throw error;
+    }
+    const result = launchGame(filePath);
+    this.log("正在启动 " + game.name + ": " + result.path);
+    return result;
+  }
+
   getSteamInfo(force = false) {
     const now = Date.now();
     if (!force && this.steamCache && now - this.steamCache.at < 60000) return this.steamCache.value;
@@ -355,12 +439,40 @@ export class AcceleratorApp {
   }
 
   async selectNode(name) {
+    if (!name) {
+      this.selected = null;
+      this.settings.selectedNode = "";
+      writeJson(SETTINGS_FILE, this.settings);
+      this.log("已切换为自动选择节点");
+      return this.status();
+    }
     if (!this.nodes.some((node) => node.name === name)) throw new Error("节点不存在");
     if (this.connected) await this.core.select("GAME", name);
     this.selected = name;
+    this.settings.selectedNode = name;
+    writeJson(SETTINGS_FILE, this.settings);
     this.selector.current = name;
     this.log("手动选择节点: " + name);
     return this.status();
+  }
+
+  async warmup() {
+    if (!this.nodes.length || this.warming) return;
+    this.warming = true;
+    try {
+      const results = await this.testNodes(null, { silent: true, samples: 1 });
+      const best = results.find((item) => item.avg !== null);
+      if (best && !this.settings.selectedNode) {
+        this.selected = best.name;
+        this.settings.selectedNode = best.name;
+        writeJson(SETTINGS_FILE, this.settings);
+        this.log("启动就绪，已自动选择 " + best.name + " (" + best.avg + "ms)", "switch");
+      }
+    } catch (error) {
+      this.log("启动自动测速失败: " + error.message, "error");
+    } finally {
+      this.warming = false;
+    }
   }
 
   async updateSettings(patch) {
@@ -394,7 +506,7 @@ export class AcceleratorApp {
         await this.connect({
           mode: this.settings.mode,
           node: this.selected || undefined,
-          profile: this.activeGame?.id === "steam" ? "steam" : undefined,
+          gameId: this.activeGame?.id,
         });
       }
     }

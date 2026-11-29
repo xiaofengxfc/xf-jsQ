@@ -1,11 +1,16 @@
 const $ = (selector) => document.querySelector(selector);
+const $$ = (selector) => Array.from(document.querySelectorAll(selector));
 
 const state = {
   status: null,
-  steam: null,
+  games: [],
+  selectedId: localStorage.getItem("xf.selectedGame") || "",
   mode: "tun",
+  query: "",
+  category: "全部",
   busy: null,
   pendingAction: null,
+  categorySignature: "",
 };
 
 function escapeHtml(value) {
@@ -49,52 +54,107 @@ function latencyClass(value) {
   return "bad";
 }
 
+function selectedGame() {
+  return state.games.find((game) => game.id === state.selectedId) || state.games[0] || null;
+}
+
 function selectedNode() {
   const status = state.status;
   if (!status) return null;
   if (status.selected) return status.nodes.find((node) => node.name === status.selected) || null;
-  return status.nodes
-    .filter((node) => node.latency && node.latency.avg !== null)
-    .sort((a, b) => a.latency.avg - b.latency.avg)[0] || null;
+  return status.nodes.filter((node) => node.latency && node.latency.avg !== null).sort((a, b) => a.latency.avg - b.latency.avg)[0] || null;
+}
+
+function renderHeader() {
+  const status = state.status;
+  if (!status) return;
+  const connected = Boolean(status.connected);
+  for (const id of ["globalStatus", "headStatus"]) {
+    const node = document.getElementById(id);
+    if (!node) continue;
+    node.classList.toggle("on", connected);
+    node.querySelector("span").textContent = connected ? "加速中" : "未加速";
+  }
+  const select = $("#nodeSelect");
+  const signature = status.nodes.map((node) => node.name).join("\\u0001");
+  if (select.dataset.signature !== signature) {
+    const options = ['<option value="">自动选择（最低延迟）</option>'];
+    for (const node of status.nodes) options.push('<option value="' + escapeHtml(node.name) + '">' + escapeHtml(node.name) + "</option>");
+    select.innerHTML = options.join("");
+    select.dataset.signature = signature;
+  }
+  if (document.activeElement !== select) select.value = status.selected || "";
+  select.disabled = Boolean(state.busy || status.busy || status.warming);
+  const activeNode = selectedNode();
+  const latencyNode = $("#nodeLatency");
+  latencyNode.textContent = formatMs(activeNode?.latency?.avg);
+  latencyNode.className = latencyClass(activeNode?.latency?.avg);
+  $("#subscriptionWarning").hidden = Boolean(status.subscription?.count);
+  $("#permissionWarning").hidden = Boolean(status.core?.admin || state.mode !== "tun");
+}
+
+function renderSelected() {
+  const game = selectedGame();
+  const status = state.status;
+  if (!game) {
+    $("#selectedName").textContent = "选择游戏";
+    $("#selectedMeta").textContent = "从下方游戏库选择要加速的游戏";
+    $("#selectedPath").textContent = "--";
+    return;
+  }
+  const connected = Boolean(status?.connected);
+  const isActive = connected && status.activeGame?.id === game.id;
+  $("#selectedIcon").textContent = game.short;
+  $("#selectedIcon").style.setProperty("--tone", game.tone || "#2563eb");
+  $("#selectedName").textContent = game.name;
+  $("#selectedMeta").textContent = game.category + " · " + (game.installed ? "已找到安装路径" : "未找到安装路径");
+  $("#selectedPath").textContent = game.detectedPath || "未找到，点击开始加速后选择";
+  $("#selectedPath").classList.toggle("missing", !game.detectedPath);
+  const accelerate = $("#accelerateBtn");
+  accelerate.textContent = isActive ? "停止加速" : connected && status.activeGame ? "切换加速" : "开始加速";
+  accelerate.classList.toggle("disconnect", isActive);
+  accelerate.disabled = Boolean(state.busy || status?.busy || status?.warming);
+  $("#playBtn").disabled = Boolean(state.busy || status?.busy || status?.warming);
+  $$("#modeToggle button").forEach((button) => button.classList.toggle("active", button.dataset.mode === state.mode));
+}
+
+function renderCategories() {
+  const categories = ["全部", ...new Set(state.games.map((game) => game.category))];
+  const signature = categories.join("|");
+  if (signature === state.categorySignature) return;
+  state.categorySignature = signature;
+  if (!categories.includes(state.category)) state.category = "全部";
+  $("#categoryTabs").innerHTML = categories.map((category) => '<button class="category-tab ' + (category === state.category ? "active" : "") + '" data-category="' + escapeHtml(category) + '">' + escapeHtml(category) + "</button>").join("");
+}
+
+function visibleGames() {
+  const query = state.query.trim().toLowerCase();
+  return state.games.filter((game) => {
+    if (state.category !== "全部" && game.category !== state.category) return false;
+    if (!query) return true;
+    return (game.name + " " + game.category + " " + game.short).toLowerCase().includes(query);
+  });
+}
+
+function renderGames() {
+  renderCategories();
+  const games = visibleGames();
+  $("#gameCount").textContent = games.length + " / " + state.games.length;
+  $("#libraryEmpty").hidden = games.length > 0;
+  $("#gameGrid").innerHTML = games.map((game) => {
+    const active = game.id === state.selectedId;
+    return '<button class="game-card ' + (active ? "selected" : "") + '" data-game="' + escapeHtml(game.id) + '">'
+      + '<span class="game-icon" style="--tone:' + escapeHtml(game.tone) + '">' + escapeHtml(game.short) + "</span>"
+      + '<span class="game-info"><strong>' + escapeHtml(game.name) + "</strong><small>" + escapeHtml(game.category) + "</small></span>"
+      + '<span class="install-badge ' + (game.installed ? "ok" : "") + '">' + (game.installed ? "已安装" : "未安装") + "</span>"
+      + "</button>";
+  }).join("");
 }
 
 function render() {
-  const status = state.status;
-  if (!status) return;
-  const steam = state.steam || {};
-  const connected = Boolean(status.connected);
-  const steamActive = connected && status.activeGame?.id === "steam";
-
-  const globalStatus = $("#globalStatus");
-  globalStatus.classList.toggle("on", connected);
-  globalStatus.querySelector("span").textContent = connected ? "加速中" : "未加速";
-
-  const pathText = steam.installed ? (steam.steamExe || steam.steamPath) : "未找到 Steam，点击“开始加速”选择安装位置";
-  $("#steamPathText").textContent = pathText;
-  $("#steamPathText").title = pathText;
-  const badge = $("#steamBadge");
-  badge.textContent = steam.installed ? "已就绪" : "未找到";
-  badge.className = "badge " + (steam.installed ? "ok" : "warn");
-
-  $("#accelerateBtn").textContent = steamActive ? "停止加速" : "开始加速";
-  $("#accelerateBtn").classList.toggle("disconnect", steamActive);
-  $("#openSteamBtn").disabled = Boolean(state.busy || status.busy);
-
-  const mode = state.mode || status.settings?.mode || "tun";
-  document.querySelectorAll("#modeToggle button").forEach((button) => button.classList.toggle("active", button.dataset.mode === mode));
-  $("#routeMode").textContent = mode === "tun" ? "TUN" : "系统代理";
-
-  const node = selectedNode();
-  $("#routeNode").textContent = node ? node.name : connected ? "AUTO 自动选择" : "自动选择";
-  const latency = node?.latency?.avg ?? null;
-  const latencyNode = $("#routeLatency");
-  latencyNode.textContent = connected || latency !== null ? formatMs(latency) : "--";
-  latencyNode.className = latencyClass(latency);
-  $("#routeCount").textContent = (status.subscription?.count || 0) + " 个";
-
-  $("#subscriptionWarning").hidden = Boolean(status.subscription?.count);
-  $("#permissionWarning").hidden = Boolean(status.core?.admin || mode !== "tun");
-  $("#accelerateBtn").disabled = Boolean(state.busy || status.busy);
+  renderHeader();
+  renderSelected();
+  renderGames();
 }
 
 async function refreshStatus() {
@@ -105,23 +165,45 @@ async function refreshStatus() {
 }
 
 async function loadAll() {
-  const [status, steam] = await Promise.all([api("/api/status"), api("/api/steam")]);
+  const [status, games] = await Promise.all([api("/api/status"), api("/api/games")]);
   state.status = status;
-  state.steam = steam;
+  state.games = games;
   if (status.settings?.mode) state.mode = status.settings.mode;
+  const stored = state.games.find((game) => game.id === state.selectedId);
+  if (!stored) {
+    const firstInstalled = state.games.find((game) => game.installed);
+    state.selectedId = firstInstalled?.id || state.games[0]?.id || "";
+  }
   render();
 }
 
-function openPathModal(action) {
+function selectGame(id) {
+  state.selectedId = id;
+  localStorage.setItem("xf.selectedGame", id);
+  render();
+}
+
+function openPathModal(game, action) {
   state.pendingAction = action;
+  $("#pathTitle").textContent = "选择「" + game.name + "」的安装路径";
+  $("#pathText").textContent = "没有找到游戏的可执行文件，请选择 .exe 文件后继续。";
+  $("#gamePathInput").value = game.detectedPath || "";
   $("#pathModal").hidden = false;
-  $("#steamPathInput").value = state.steam?.steamPath || "";
-  window.setTimeout(() => $("#steamPathInput").focus(), 60);
+  window.setTimeout(() => $("#gamePathInput").focus(), 60);
 }
 
 function closePathModal() {
   $("#pathModal").hidden = true;
   state.pendingAction = null;
+}
+
+function applyPathResult(result) {
+  const game = state.games.find((item) => item.id === result.gameId);
+  if (game) {
+    game.installed = true;
+    game.detectedPath = result.path;
+  }
+  render();
 }
 
 async function withBusy(label, task) {
@@ -131,7 +213,7 @@ async function withBusy(label, task) {
     await task();
   } catch (error) {
     if (error.code === "ELEVATION_REQUIRED") {
-      toast("TUN 模式需要管理员权限：请用 start-admin.bat 启动，或在主页切换到「系统代理」后重试。");
+      toast("TUN 模式需要管理员权限：请用 start-admin.bat 启动，或切换到「系统代理」后重试。");
     } else {
       toast(error.message || String(error));
     }
@@ -143,12 +225,13 @@ async function withBusy(label, task) {
 }
 
 async function accelerate() {
+  const game = selectedGame();
   const status = state.status;
-  if (!status) return;
-  if (status.connected && status.activeGame?.id === "steam") {
+  if (!game || !status) return;
+  if (status.connected && status.activeGame?.id === game.id) {
     await withBusy("disconnect", async () => {
       await api("/api/disconnect", {});
-      toast("Steam 加速已停止", true);
+      toast("已停止加速", true);
     });
     return;
   }
@@ -156,56 +239,78 @@ async function accelerate() {
     toast("还没有节点订阅，请先到设置里导入订阅链接。");
     return;
   }
-  if (!state.steam?.installed) {
-    openPathModal("accelerate");
+  if (!game.installed || !game.detectedPath) {
+    openPathModal(game, "accelerate");
     return;
   }
   await withBusy("connect", async () => {
-    await api("/api/connect", { mode: state.mode, profile: "steam" });
-    toast("Steam 加速已开启", true);
+    await api("/api/connect", {
+      mode: state.mode,
+      gameId: game.id,
+      node: $("#nodeSelect").value || undefined,
+    });
+    toast(game.name + " 加速已开启", true);
   });
 }
 
-async function openSteam() {
-  if (!state.steam?.installed) {
-    openPathModal("launch");
+async function play() {
+  const game = selectedGame();
+  if (!game) return;
+  if (!game.installed || !game.detectedPath) {
+    openPathModal(game, "play");
     return;
   }
   await withBusy("launch", async () => {
-    await api("/api/steam/launch", {});
-    toast("正在打开 Steam", true);
+    await api("/api/games/launch", { id: game.id });
+    toast("正在启动 " + game.name, true);
   });
 }
 
 async function savePath() {
-  const value = $("#steamPathInput").value.trim();
-  if (!value) return toast("请填写 steam.exe 或 Steam 安装目录");
+  const game = selectedGame();
+  if (!game) return;
+  const value = $("#gamePathInput").value.trim();
+  if (!value) return toast("请填写游戏可执行文件路径");
   try {
-    state.steam = await api("/api/steam/path", { path: value });
+    const result = await api("/api/games/path", { id: game.id, path: value });
+    applyPathResult(result);
     const action = state.pendingAction;
     closePathModal();
-    render();
-    toast("Steam 路径已保存", true);
+    toast("游戏路径已保存", true);
     if (action === "accelerate") await accelerate();
-    if (action === "launch") await openSteam();
+    if (action === "play") await play();
   } catch (error) {
     toast(error.message || String(error));
   }
 }
 
-async function browseSteam() {
+async function browsePath() {
+  const game = selectedGame();
+  if (!game) return;
   try {
-    const result = await api("/api/steam/browse", {});
+    const result = await api("/api/games/browse", { id: game.id });
     if (result.cancelled) return;
-    state.steam = result;
+    applyPathResult(result);
     const action = state.pendingAction;
     closePathModal();
-    render();
-    toast("Steam 路径已保存", true);
+    toast("游戏路径已保存", true);
     if (action === "accelerate") await accelerate();
-    if (action === "launch") await openSteam();
+    if (action === "play") await play();
   } catch (error) {
     toast(error.message || String(error));
+  }
+}
+
+async function detectPath() {
+  const game = selectedGame();
+  if (!game) return;
+  try {
+    const result = await api("/api/games/detect", { id: game.id });
+    applyPathResult(result);
+    toast("已自动找到安装路径", true);
+  } catch (error) {
+    if (error.code === "GAME_PATH_REQUIRED") openPathModal(game, null);
+    else toast(error.message || String(error));
   }
 }
 
@@ -215,6 +320,7 @@ async function setMode(mode) {
   try {
     await api("/api/settings", { mode });
     toast(mode === "tun" ? "已切换为 TUN 模式" : "已切换为系统代理模式", true);
+    await refreshStatus();
   } catch (error) {
     toast(error.message || String(error));
   }
@@ -222,20 +328,42 @@ async function setMode(mode) {
 
 function bind() {
   $("#accelerateBtn").addEventListener("click", accelerate);
-  $("#openSteamBtn").addEventListener("click", openSteam);
-  document.querySelectorAll("#modeToggle button").forEach((button) => {
-    button.addEventListener("click", () => setMode(button.dataset.mode));
+  $("#playBtn").addEventListener("click", play);
+  $("#detectPathBtn").addEventListener("click", detectPath);
+  $("#changePathBtn").addEventListener("click", () => {
+    const game = selectedGame();
+    if (game) openPathModal(game, null);
+  });
+  $$("#modeToggle button").forEach((button) => button.addEventListener("click", () => setMode(button.dataset.mode)));
+  $("#gameGrid").addEventListener("click", (event) => {
+    const card = event.target.closest("[data-game]");
+    if (card) selectGame(card.dataset.game);
+  });
+  $("#categoryTabs").addEventListener("click", (event) => {
+    const tab = event.target.closest("[data-category]");
+    if (!tab) return;
+    state.category = tab.dataset.category;
+    renderGames();
+  });
+  $("#gameSearch").addEventListener("input", (event) => {
+    state.query = event.target.value;
+    renderGames();
+  });
+  $("#nodeSelect").addEventListener("change", async (event) => {
+    try {
+      await api("/api/select", { node: event.target.value });
+      await refreshStatus();
+      toast(event.target.value ? "已选择节点：" + event.target.value : "已切换为自动选择", true);
+    } catch (error) {
+      toast(error.message || String(error));
+    }
   });
   $("#closePathModal").addEventListener("click", closePathModal);
   $("#cancelPathBtn").addEventListener("click", closePathModal);
   $("#savePathBtn").addEventListener("click", savePath);
-  $("#browseSteamBtn").addEventListener("click", browseSteam);
-  $("#steamPathInput").addEventListener("keydown", (event) => {
-    if (event.key === "Enter") savePath();
-  });
-  $("#pathModal").addEventListener("click", (event) => {
-    if (event.target === $("#pathModal")) closePathModal();
-  });
+  $("#browseGameBtn").addEventListener("click", browsePath);
+  $("#gamePathInput").addEventListener("keydown", (event) => { if (event.key === "Enter") savePath(); });
+  $("#pathModal").addEventListener("click", (event) => { if (event.target === $("#pathModal")) closePathModal(); });
 }
 
 async function boot() {

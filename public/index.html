@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>XF Accelerator · Steam 加速</title>
+  <title>XF Accelerator · 游戏加速</title>
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
@@ -36,19 +36,17 @@
     </header>
 
     <main class="home-main">
-      <section class="hero">
-        <div class="hero-copy">
-          <span class="eyebrow">STEAM 专线加速</span>
-          <h1>让 Steam 的商店、社区和下载<br /><span>都走更快的线。</span></h1>
-          <p>自动选择当前网络下延迟最低的节点，只加速 Steam 客户端流量，不影响其他程序。</p>
+      <section class="home-head">
+        <div>
+          <span class="eyebrow">GAME ACCELERATOR</span>
+          <h1>选择游戏，一键加速</h1>
+          <p>自动匹配最低延迟节点，只加速选中的游戏，其他程序保持原样。</p>
         </div>
-        <div class="hero-orbit" aria-hidden="true">
-          <span class="orbit orbit-1"></span>
-          <span class="orbit orbit-2"></span>
-          <span class="orbit orbit-3"></span>
-          <div class="orbit-core">S</div>
-          <span class="orbit-dot dot-a"></span>
-          <span class="orbit-dot dot-b"></span>
+        <div class="quick-panel">
+          <label class="node-picker">
+            <span>加速节点 <em id="nodeLatency">--</em></span>
+            <select id="nodeSelect"><option value="">自动选择（最低延迟）</option></select>
+          </label>
         </div>
       </section>
 
@@ -60,55 +58,45 @@
         <span>当前以普通权限运行，TUN 模式需要管理员。请用 start-admin.bat 启动，或在下方切换为「系统代理」。</span>
       </div>
 
-      <section class="steam-panel">
-        <div class="steam-head">
-          <div class="steam-logo">S</div>
-          <div class="steam-title">
-            <h2>Steam</h2>
-            <p id="steamPathText">正在检测安装位置…</p>
+      <section class="selected-panel" id="selectedPanel">
+        <div class="selected-main">
+          <div class="game-icon" id="selectedIcon">--</div>
+          <div class="selected-title">
+            <h2 id="selectedName">选择游戏</h2>
+            <p id="selectedMeta">从下方游戏库选择要加速的游戏</p>
           </div>
-          <span class="badge" id="steamBadge">检测中</span>
         </div>
-        <div class="steam-body">
-          <div class="steam-features">
-            <div><span>商店</span><small>页面加载 / 登录验证</small></div>
-            <div><span>社区</span><small>创意工坊 / 好友动态</small></div>
-            <div><span>下载</span><small>游戏更新 / 内容下载</small></div>
+        <div class="selected-path">
+          <span>游戏路径</span>
+          <strong id="selectedPath">--</strong>
+          <div>
+            <button class="link-btn" id="detectPathBtn">自动检测</button>
+            <button class="link-btn" id="changePathBtn">更改</button>
           </div>
-          <div class="steam-actions">
-            <div class="mode-toggle" id="modeToggle">
-              <button data-mode="tun">TUN</button>
-              <button data-mode="system">系统代理</button>
-            </div>
-            <button class="btn primary big" id="accelerateBtn">开始加速</button>
-            <button class="btn big" id="openSteamBtn">打开 Steam</button>
+        </div>
+        <div class="selected-actions">
+          <div class="mode-toggle" id="modeToggle">
+            <button data-mode="tun">TUN</button>
+            <button data-mode="system">系统代理</button>
           </div>
+          <button class="btn primary big" id="accelerateBtn">开始加速</button>
+          <button class="btn big" id="playBtn">开始游戏</button>
         </div>
       </section>
 
-      <section class="route-strip">
-        <div><span>出口节点</span><strong id="routeNode">自动选择</strong></div>
-        <div><span>当前延迟</span><strong id="routeLatency">--</strong></div>
-        <div><span>加速模式</span><strong id="routeMode">TUN</strong></div>
-        <div><span>订阅节点</span><strong id="routeCount">0 个</strong></div>
-      </section>
-
-      <section class="scope-grid">
-        <article class="scope-card">
-          <span class="scope-index">01</span>
-          <h3>只走 Steam</h3>
-          <p>TUN 模式下按 steam.exe、steamwebhelper.exe 进程分流，其他程序保持原样。</p>
-        </article>
-        <article class="scope-card">
-          <span class="scope-index">02</span>
-          <h3>自动选最低延迟</h3>
-          <p>持续测速所有节点，按综合延迟自动切换，商店和下载不再卡在慢线路上。</p>
-        </article>
-        <article class="scope-card">
-          <span class="scope-index">03</span>
-          <h3>随时可以停</h3>
-          <p>停止加速会还原系统代理和网络设置，Steam 本身不受影响。</p>
-        </article>
+      <section class="library">
+        <div class="library-head">
+          <div class="library-title">
+            <h2>游戏列表</h2>
+            <span id="gameCount">--</span>
+          </div>
+          <div class="library-tools">
+            <input id="gameSearch" class="search" type="search" placeholder="搜索游戏" />
+          </div>
+        </div>
+        <div class="category-tabs" id="categoryTabs"></div>
+        <div class="game-grid" id="gameGrid"></div>
+        <div class="library-empty" id="libraryEmpty" hidden>没有匹配的游戏</div>
       </section>
     </main>
   </div>
@@ -117,22 +105,22 @@
     <div class="modal">
       <div class="modal-head">
         <div>
-          <h3>没有找到 Steam</h3>
-          <p>请选择 Steam 安装目录里的 steam.exe。</p>
+          <h3 id="pathTitle">选择游戏路径</h3>
+          <p id="pathText">没有找到游戏安装路径，请选择可执行文件。</p>
         </div>
         <button class="icon-btn small" id="closePathModal" aria-label="关闭">×</button>
       </div>
       <label class="field">
-        <span>steam.exe 路径</span>
-        <input id="steamPathInput" type="text" spellcheck="false" placeholder="例如 D:\Steam\steam.exe" />
+        <span>游戏可执行文件</span>
+        <input id="gamePathInput" type="text" spellcheck="false" placeholder="例如 D:\Games\...\game.exe" />
       </label>
       <div class="modal-actions">
-        <button class="btn" id="browseSteamBtn">浏览文件…</button>
+        <button class="btn" id="browseGameBtn">浏览文件…</button>
         <span class="modal-spacer"></span>
         <button class="btn" id="cancelPathBtn">取消</button>
         <button class="btn primary" id="savePathBtn">保存并继续</button>
       </div>
-      <p class="modal-hint">也可以直接选择整个 Steam 安装目录，程序会自动查找 steam.exe。</p>
+      <p class="modal-hint">路径只保存在本机 data/settings.json，不会上传。</p>
     </div>
   </div>
 

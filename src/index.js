@@ -19,6 +19,7 @@ server.listen(port, host, () => {
   const url = "http://" + host + ":" + port;
   app.recoverSystemProxy();
   app.log("控制台已启动: " + url);
+  app.warmup().catch((error) => app.log("启动预热失败: " + error.message, "error"));
   console.log("");
   console.log("  XF Accelerator 控制台");
   console.log("  " + url);
@@ -29,6 +30,13 @@ server.listen(port, host, () => {
 });
 
 server.on("error", (error) => {
+  if (error.code === "EADDRINUSE") {
+    const url = "http://" + host + ":" + port;
+    console.error("端口 " + port + " 已被占用，可能已经有一个控制台在运行。");
+    console.error("正在打开现有控制台：" + url);
+    spawn("cmd", ["/c", "start", "", url], { windowsHide: true, detached: true, stdio: "ignore" }).unref();
+    process.exit(0);
+  }
   console.error("服务启动失败:", error.message);
   process.exit(1);
 });

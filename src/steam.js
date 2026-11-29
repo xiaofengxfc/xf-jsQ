@@ -25,7 +25,10 @@ export function resolveSteamRoot(input) {
   return null;
 }
 
+let rootCache = null;
+
 export function findSteamRoot() {
+  if (rootCache && Date.now() - rootCache.at < 300000) return rootCache.root;
   const candidates = [];
   for (const [key, value] of [
     ["HKCU\\Software\\Valve\\Steam", "SteamPath"],
@@ -44,8 +47,12 @@ export function findSteamRoot() {
   ]) candidates.push(base);
   for (const candidate of candidates) {
     const root = resolveSteamRoot(candidate);
-    if (root) return root;
+    if (root) {
+      rootCache = { at: Date.now(), root };
+      return root;
+    }
   }
+  rootCache = { at: Date.now(), root: null };
   return null;
 }
 

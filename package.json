@@ -1,9 +1,9 @@
 {
   "name": "xf-accelerator",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
-  "description": "基于 mihomo 内核的 Steam 加速器：自动识别 Steam、全协议节点、自动测速选优",
+  "description": "基于 mihomo 内核的节点游戏加速器：游戏库、自动路径检测、自动测速选优",
   "main": "src/index.js",
   "scripts": {
     "start": "node src/index.js",

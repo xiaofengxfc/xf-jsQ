@@ -28,9 +28,18 @@ test("生成的 YAML 可包含中文与 emoji 节点名", () => {
   assert.match(text, /香港节点/);
 });
 test("Steam 模式只分流 Steam，其他流量直连", () => {
-  const config = buildMihomoConfig({ nodes, mode: "tun", settings: { profile: "steam", secret: "s" } });
+  const profile = { id: "steam", name: "Steam", processes: ["steam.exe", "steamwebhelper.exe"], domains: ["steampowered.com"] };
+  const config = buildMihomoConfig({ nodes, mode: "tun", settings: { profile, secret: "s" } });
   assert.equal(config.rules.at(-1), "MATCH,DIRECT");
   assert.ok(config.rules.includes("PROCESS-NAME,steam.exe,GAME"));
   assert.ok(config.rules.includes("DOMAIN-SUFFIX,steampowered.com,GAME"));
   assert.ok(!config.rules.some((rule) => rule === "GEOIP,CN,DIRECT"));
+});
+
+test("单个游戏只按进程分流", () => {
+  const profile = { id: "cs2", name: "CS2", processes: ["cs2.exe"], domains: [] };
+  const config = buildMihomoConfig({ nodes, mode: "tun", settings: { profile, secret: "s" } });
+  assert.equal(config.rules.at(-1), "MATCH,DIRECT");
+  assert.ok(config.rules.includes("PROCESS-NAME,cs2.exe,GAME"));
+  assert.ok(!config.rules.some((rule) => rule.startsWith("DOMAIN-SUFFIX,steampowered")));
 });

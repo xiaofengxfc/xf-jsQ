@@ -1,56 +1,39 @@
 # XF Accelerator
 
-基于 **mihomo（Clash.Meta）内核** 的 Steam 加速器。自动识别 Steam 安装位置，导入机场订阅后按最低延迟选路，只加速 Steam 客户端流量，支持 TUN 虚拟网卡和系统代理双模。
+基于 **mihomo（Clash.Meta）内核** 的节点游戏加速器。主页是类似 UU 的游戏库：选择游戏、一键加速、自动找路径、直接启动；设置页负责订阅、节点测速和自动选路。
 
 ## 两个页面
 
-- **主页 `/`**：Steam 加速。自动检测 Steam 路径，一键开始加速，然后直接打开 Steam。
-- **设置 `/settings`**：节点控制台。订阅导入、节点测速、自动选路、模式切换、运行日志。
+- **主页 `/`**：游戏库。搜索/分类浏览游戏，选中后开始加速或启动游戏。
+- **设置 `/settings`**：节点控制台。订阅导入、节点测速、自动选路、模式切换、内核与日志。
 
 ## 功能
 
-- **Steam 专用分流**：按 `steam.exe` / `steamwebhelper.exe` / `steamservice.exe` 进程和 Steam 域名分流，其余流量直连
-- **自动识别 Steam**：注册表、常见安装目录自动探测；找不到时弹窗选择 `steam.exe` 或安装目录
+- **启动即可用**：打开控制台后自动测速全部节点，选中当前网络下延迟最低的节点
+- **17 款首批游戏**：Steam 平台、英雄联盟、无畏契约、原神、崩坏：星穹铁道、绝区零、CS2、DOTA2、PUBG、APEX、永劫无间、三角洲行动、守望先锋、彩虹六号、幻兽帕鲁、命运 2、星际战甲
+- **自动找路径**：Steam 库、注册表、常见安装目录自动探测；找不到时弹窗选择 exe，路径保存到本机
+- **只加速选中的游戏**：按游戏进程（如 `cs2.exe`）分流，Steam 平台额外按域名分流，其他流量直连
+- **TUN / 系统代理双模**：TUN 需要管理员权限；系统代理适合商店、社区和下载
 - **全协议节点**：Hysteria2、VLESS（WS / gRPC / Reality）、VMess、Trojan、Shadowsocks、SSR、TUIC、SOCKS5
 - **两种订阅格式**：Base64 节点列表、Clash YAML
-- **真实延迟测速**：通过节点实际发 HTTP 请求测端到端延迟，同时记录入口 TCP 延迟、抖动、丢包
 - **自动选路**：周期性测速 + 迟滞防抖（默认领先 20ms 且连续 2 轮才切换）
-- **TUN / 系统代理双模**：TUN 需要管理员权限；系统代理适合商店、社区和下载
-- **崩溃恢复**：退出时自动还原系统代理，异常退出后下次启动会检测并复原
+- **崩溃恢复**：退出时自动还原系统代理
 
 ## 快速开始
 
 要求：Windows 10/11，Node.js 20+。
 
-1. 双击 `start.bat`（系统代理模式）或 `start-admin.bat`（TUN 模式，会弹 UAC）。
-2. 浏览器打开 `http://127.0.0.1:8787`。
-3. 首次使用先进入「设置」，粘贴订阅链接，点"导入节点"并测速。
-4. 回到主页，确认 Steam 路径，点"开始加速"。
-5. 加速成功后点"打开 Steam"即可。
+1. 双击 `start.bat`（普通权限）或 `start-admin.bat`（TUN 模式，会弹 UAC）。如果之前开过旧版本控制台，`start-admin.bat` 会自动关闭旧实例并启动新版。
+2. 首次使用先进入「设置」，粘贴订阅链接，点"导入节点"。
+3. 回到主页，游戏库会显示各游戏是否已找到安装路径。
+4. 选中游戏，点"开始加速"；路径缺失时会弹窗让你选择 exe。
+5. 加速成功后点"开始游戏"直接启动。
 
-首次启动会自动下载：
+启动时程序会自动测速并选择最低延迟节点；主页右上角可以手动切换节点。
 
-- `core/mihomo.exe`（约 22MB）
-- `data/geoip.metadb`（约 8.5MB）
-- `core/wintun.dll`（仅 TUN 模式首次使用）
+## 游戏列表
 
-## Steam 分流规则
-
-Steam 加速使用独立规则集，不会把整台电脑的流量都代理走：
-
-```
-PROCESS-NAME,steam.exe,GAME
-PROCESS-NAME,steamwebhelper.exe,GAME
-PROCESS-NAME,steamservice.exe,GAME
-DOMAIN-SUFFIX,steampowered.com,GAME
-DOMAIN-SUFFIX,steamcommunity.com,GAME
-DOMAIN-SUFFIX,steamstatic.com,GAME
-DOMAIN-SUFFIX,steamcontent.com,GAME
-DOMAIN-SUFFIX,steamserver.net,GAME
-DOMAIN-SUFFIX,steamusercontent.com,GAME
-...
-MATCH,DIRECT
-```
+首批游戏清单在 `src/games.js` 的 `GAMES` 数组里，新增游戏只需要加一个条目（名称、进程名、exe 名、Steam 文件夹或常见路径）。Steam 平台本身作为"Steam 平台"条目，加速的是 Steam 客户端，不是单个游戏。
 
 ## 测速与选路原理
 
@@ -76,16 +59,17 @@ MATCH,DIRECT
 ```
 core/                mihomo 内核与 wintun 驱动（gitignore）
 data/                运行时配置、节点缓存、日志、GeoIP（gitignore）
-public/index.html    Steam 加速主页
+public/index.html    游戏库主页
 public/settings.html 设置页（节点控制台）
 public/home.js       主页交互
 public/app.js        设置页交互
-src/steam.js         Steam 路径检测、启动
-src/protocols.js     节点 URI 解析 → mihomo proxy 对象
+src/games.js         游戏清单、路径探测、启动
+src/steam.js         Steam 路径识别
+src/protocols.js     节点 URI 解析
 src/subscription.js  订阅下载与格式识别
-src/config.js        mihomo 配置生成（TUN、DNS、规则、url-test 组）
+src/config.js        mihomo 配置生成（按游戏进程/域名分流）
 src/core.js          内核下载/启动/停止、API 封装
-src/latency.js       TCP 探测、代理延迟、统计与自动选路
+src/latency.js       TCP 探测、代理延迟、自动选路
 src/app.js           应用状态机
 src/server.js        REST API + 静态文件
 test/                单元测试
@@ -95,17 +79,17 @@ test/                单元测试
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/status` | 完整状态（内核、节点、延迟、日志） |
-| GET | `/api/steam` | Steam 检测结果 |
-| POST | `/api/steam/path` | `{ "path": "..." }` 设置 steam.exe 或安装目录 |
-| POST | `/api/steam/browse` | 打开 Windows 文件选择框 |
-| POST | `/api/steam/launch` | 打开 Steam |
+| GET | `/api/status` | 完整状态（节点、选中节点、内核、日志） |
+| GET | `/api/games` | 游戏库和安装路径 |
+| POST | `/api/games/detect` | `{ "id": "cs2" }` 自动检测路径 |
+| POST | `/api/games/path` | `{ "id": "cs2", "path": "..." }` 保存路径 |
+| POST | `/api/games/browse` | 打开 Windows 文件选择框 |
+| POST | `/api/games/launch` | `{ "id": "cs2" }` 启动游戏 |
 | POST | `/api/subscription` | `{ "url": "..." }` 导入订阅 |
 | POST | `/api/test` | `{ "samples": 3 }` 全部测速 |
-| POST | `/api/connect` | `{ "mode": "tun" 或 "system", "profile": "steam" }` |
+| POST | `/api/connect` | `{ "mode": "tun", "gameId": "cs2", "node": "..." }` |
+| POST | `/api/select` | `{ "node": "..." }` 手动选节点，空字符串恢复自动 |
 | POST | `/api/disconnect` | 断开并恢复系统代理 |
-| POST | `/api/select` | `{ "node": "..." }` 手动选节点 |
-| POST | `/api/settings` | 更新设置 |
 | GET | `/api/config` | 查看生成的 mihomo 配置（脱敏） |
 
 ## 测试
@@ -114,19 +98,19 @@ test/                单元测试
 npm test
 ```
 
-覆盖协议解析、订阅格式、Steam 路径识别、配置生成、自动选路迟滞逻辑。
+目前 27 项：协议解析、订阅格式、游戏目录、配置分流、Steam 路径、自动选路迟滞。
 
 ## 安全说明
 
 - 控制台只监听 `127.0.0.1`，不对局域网开放。
-- 订阅链接和节点凭据保存在 `data/settings.json`、`data/nodes.json`，不要把这些文件提交到仓库（已在 `.gitignore`）。
-- mihomo 的控制端口使用每次启动随机生成的 secret。
+- 订阅链接、节点凭据、游戏路径保存在 `data/settings.json` 和 `data/nodes.json`，不要提交到仓库（已在 `.gitignore`）。
+- mihomo 控制端口使用每次启动随机生成的 secret。
 - TUN 模式需要管理员权限；请只使用自己信任的订阅。
 
 ## 已知限制
 
-- 当前版本先做 **Steam 客户端加速**；其他平台/游戏后续按同一套进程 + 域名分流扩展。
-- TUN 模式需要管理员权限，普通权限下连接会提示使用 `start-admin.bat`。
+- 首批游戏清单是 17 款；更多游戏在 `src/games.js` 里按同样结构扩展。
+- 启动后会自动测速全部节点（约 10–15 秒），期间主页按钮暂时禁用。
+- TUN 模式需要管理员权限；普通权限下会提示使用 `start-admin.bat`。
 - 节点是否可用取决于机场本身；连续超时的节点会被标记为不可用并跳过。
-- 系统代理模式对部分 Steam 下载/登录流程可能不生效，优先使用 TUN。
-- TUN 端到端连接尚未在无管理员环境下验证，配置生成与权限路径已验证；Steam 分流配置已通过 `mihomo -t` 校验。
+- TUN 端到端连接尚未在无管理员环境下验证；配置和游戏分流规则已通过 `mihomo -t` 校验。

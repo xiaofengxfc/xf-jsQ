@@ -90,7 +90,26 @@ export function createServer(app) {
       }
       if (request.method === "POST" && pathname === "/api/connect") {
         const body = await readBody(request);
-        return sendJson(response, 200, { ok: true, data: await app.connect({ mode: body.mode, node: body.node, profile: body.profile }) });
+        return sendJson(response, 200, { ok: true, data: await app.connect({ mode: body.mode, node: body.node, gameId: body.gameId, profile: body.profile }) });
+      }
+      if (request.method === "GET" && pathname === "/api/games") {
+        return sendJson(response, 200, { ok: true, data: app.getGames() });
+      }
+      if (request.method === "POST" && pathname === "/api/games/path") {
+        const body = await readBody(request);
+        return sendJson(response, 200, { ok: true, data: app.setGamePath(body.id, body.path) });
+      }
+      if (request.method === "POST" && pathname === "/api/games/detect") {
+        const body = await readBody(request);
+        return sendJson(response, 200, { ok: true, data: app.detectGamePath(body.id) });
+      }
+      if (request.method === "POST" && pathname === "/api/games/browse") {
+        const body = await readBody(request);
+        return sendJson(response, 200, { ok: true, data: app.browseGamePath(body.id) });
+      }
+      if (request.method === "POST" && pathname === "/api/games/launch") {
+        const body = await readBody(request);
+        return sendJson(response, 200, { ok: true, data: app.launchGameClient(body.id) });
       }
       if (request.method === "GET" && pathname === "/api/steam") {
         return sendJson(response, 200, { ok: true, data: app.getSteamInfo() });
