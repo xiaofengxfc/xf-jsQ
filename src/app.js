@@ -7,6 +7,7 @@ import { fetchSubscription } from "./subscription.js";
 import { buildMihomoConfig, renderMihomoConfig } from "./config.js";
 import { measureAll, tcpPing, AutoSelector } from "./latency.js";
 import { backupSystemProxy, clearSystemProxy, getSystemProxy, setSystemProxy } from "./systemproxy.js";
+import { browseForExecutable, launchSteam, resolveSteamRoot, steamInfo } from "./steam.js";
 
 const DATA_DIR = path.join(PROJECT_ROOT, "data");
 const SETTINGS_FILE = path.join(DATA_DIR, "settings.json");
@@ -15,7 +16,7 @@ const APP_LOG = path.join(DATA_DIR, "app.log");
 
 export const DEFAULT_SETTINGS = {
   subscriptionUrl: "",
-  mode: "system",
+  mode: "tun",
   autoSelect: true,
   testUrl: "https://www.gstatic.com/generate_204",
   autoInterval: 60,
@@ -25,6 +26,7 @@ export const DEFAULT_SETTINGS = {
   controlPort: 9090,
   splitChina: true,
   gameProcesses: [],
+  steamPath: "",
   tunStack: "mixed",
   tunMtu: 1500,
   urlTestInterval: 300,
@@ -59,6 +61,8 @@ export class AcceleratorApp {
     this.latencies = new Map();
     this.events = [];
     this.selected = null;
+    this.activeGame = null;
+    this.steamCache = null;
     this.connected = false;
     this.busy = null;
     this.lastError = null;
@@ -88,12 +92,13 @@ export class AcceleratorApp {
     try { fs.appendFileSync(APP_LOG, "[" + entry.time + "] [" + level + "] " + entry.line + "\n"); } catch {}
   }
 
-  buildConfig(mode = this.settings.mode) {
+  buildConfig(mode = this.settings.mode, extraProcesses = [], profile = null) {
+    const gameProcesses = [...new Set([...(this.settings.gameProcesses || []), ...extraProcesses])];
     return buildMihomoConfig({
       nodes: this.nodes,
       mode,
       testUrl: this.settings.testUrl,
-      settings: { ...this.settings, secret: this.secret },
+      settings: { ...this.settings, gameProcesses, profile, secret: this.secret },
     });
   }
 
@@ -144,6 +149,7 @@ export class AcceleratorApp {
       },
       connected: this.connected,
       selected: this.selected,
+      activeGame: this.activeGame,
       mode: this.settings.mode,
       subscription: this.subscription,
       nodes: this.nodes.map((node) => ({
@@ -260,10 +266,14 @@ export class AcceleratorApp {
     if (this.busy) throw new Error("有任务正在进行，请稍后");
     if (!this.nodes.length) throw new Error("请先导入订阅");
     const mode = options.mode === "tun" ? "tun" : "system";
+    const profile = options.profile === "steam" ? "steam" : null;
+    const previousGame = this.activeGame;
+    this.activeGame = profile ? { id: "steam", name: "Steam" } : null;
     this.busy = "connect";
     this.lastError = null;
     try {
-      const config = this.buildConfig(mode);
+      const extraProcesses = profile === "steam" ? ["steam.exe", "steamwebhelper.exe", "steamservice.exe"] : [];
+      const config = this.buildConfig(mode, extraProcesses, profile);
       await this.core.start(config, { mode });
       const target = options.node && this.nodes.some((node) => node.name === options.node) ? options.node : "AUTO";
       await this.core.select("GAME", target);
@@ -284,6 +294,7 @@ export class AcceleratorApp {
       this.startAutoLoop();
       return this.status();
     } catch (error) {
+      this.activeGame = previousGame;
       this.lastError = error.message;
       this.log("连接失败: " + error.message, "error");
       try { await this.core.stop(); } catch {}
@@ -303,6 +314,7 @@ export class AcceleratorApp {
       clearSystemProxy(DATA_DIR);
       this.connected = false;
       this.selected = null;
+      this.activeGame = null;
       this.selector.reset();
       this.proxyCache = { at: 0, value: getSystemProxy() };
       this.log("已断开连接");
@@ -310,6 +322,36 @@ export class AcceleratorApp {
     } finally {
       this.busy = null;
     }
+  }
+
+  getSteamInfo(force = false) {
+    const now = Date.now();
+    if (!force && this.steamCache && now - this.steamCache.at < 60000) return this.steamCache.value;
+    const info = steamInfo(this.settings.steamPath);
+    this.steamCache = { at: now, value: info };
+    return info;
+  }
+
+  setSteamPath(input) {
+    const root = resolveSteamRoot(input);
+    if (!root) throw new Error("没有找到 Steam，请选择 steam.exe 或 Steam 安装目录");
+    this.settings.steamPath = root;
+    this.steamCache = null;
+    writeJson(SETTINGS_FILE, this.settings);
+    this.log("Steam 路径已设置: " + root);
+    return this.getSteamInfo(true);
+  }
+
+  browseSteamPath() {
+    const selected = browseForExecutable("选择 Steam 安装目录中的 steam.exe", "Steam (steam.exe)|steam.exe|可执行文件 (*.exe)|*.exe");
+    if (!selected) return { cancelled: true, ...this.getSteamInfo() };
+    return { cancelled: false, ...this.setSteamPath(selected) };
+  }
+
+  launchSteamClient() {
+    const result = launchSteam(this.settings.steamPath);
+    this.log("正在打开 Steam: " + result.path);
+    return result;
   }
 
   async selectNode(name) {
@@ -349,7 +391,11 @@ export class AcceleratorApp {
       if (needsRestart) {
         this.log("配置变更，正在重新连接内核");
         this.busy = null;
-        await this.connect({ mode: this.settings.mode, node: this.selected || undefined });
+        await this.connect({
+          mode: this.settings.mode,
+          node: this.selected || undefined,
+          profile: this.activeGame?.id === "steam" ? "steam" : undefined,
+        });
       }
     }
     this.startAutoLoop();

@@ -111,7 +111,7 @@ function renderChrome() {
   const mode = selectedMode();
   $$("#modeSwitch button").forEach((item) => item.classList.toggle("active", item.dataset.mode === mode));
   $("#modeHint").textContent = mode === "tun"
-    ? "TUN 接管游戏 UDP 流量，需要管理员权限；首次连接会创建虚拟网卡。"
+    ? "TUN 接管 Steam 客户端流量（含 UDP），需要管理员权限；首次连接会创建虚拟网卡。"
     : "系统代理只影响读取代理的软件，游戏通常不生效，适合浏览器与下载。";
 
   const currentNode = status.selected || (status.connected ? "AUTO 自动选择" : "未连接");

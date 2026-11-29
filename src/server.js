@@ -39,7 +39,7 @@ function sendJson(response, status, payload) {
 }
 
 function serveStatic(response, pathname) {
-  const relative = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
+  const relative = pathname === "/" ? "index.html" : pathname === "/settings" || pathname === "/settings/" ? "settings.html" : pathname.replace(/^\/+/, "");
   const filePath = path.resolve(PUBLIC_DIR, relative);
   if (!filePath.startsWith(PUBLIC_DIR + path.sep)) {
     response.writeHead(403);
@@ -90,7 +90,20 @@ export function createServer(app) {
       }
       if (request.method === "POST" && pathname === "/api/connect") {
         const body = await readBody(request);
-        return sendJson(response, 200, { ok: true, data: await app.connect({ mode: body.mode, node: body.node }) });
+        return sendJson(response, 200, { ok: true, data: await app.connect({ mode: body.mode, node: body.node, profile: body.profile }) });
+      }
+      if (request.method === "GET" && pathname === "/api/steam") {
+        return sendJson(response, 200, { ok: true, data: app.getSteamInfo() });
+      }
+      if (request.method === "POST" && pathname === "/api/steam/path") {
+        const body = await readBody(request);
+        return sendJson(response, 200, { ok: true, data: app.setSteamPath(body.path) });
+      }
+      if (request.method === "POST" && pathname === "/api/steam/browse") {
+        return sendJson(response, 200, { ok: true, data: app.browseSteamPath() });
+      }
+      if (request.method === "POST" && pathname === "/api/steam/launch") {
+        return sendJson(response, 200, { ok: true, data: app.launchSteamClient() });
       }
       if (request.method === "POST" && pathname === "/api/disconnect") {
         return sendJson(response, 200, { ok: true, data: await app.disconnect() });

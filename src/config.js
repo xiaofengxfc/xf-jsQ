@@ -34,8 +34,29 @@ function buildDns(settings, tunEnabled) {
   };
 }
 
+const STEAM_DOMAINS = [
+  "steampowered.com",
+  "steamcommunity.com",
+  "steamstatic.com",
+  "steamcontent.com",
+  "steamserver.net",
+  "steamusercontent.com",
+  "steam-chat.com",
+  "steamgames.com",
+  "steamchina.com",
+  "steambroadcast.akamaized.net",
+];
+
 function buildRules(settings) {
   const rules = [];
+  if (settings.profile === "steam") {
+    const processes = [...new Set(["steam.exe", "steamwebhelper.exe", "steamservice.exe", ...(Array.isArray(settings.gameProcesses) ? settings.gameProcesses : [])])];
+    for (const name of processes) rules.push("PROCESS-NAME," + name + ",GAME");
+    rules.push(...PRIVATE_RULES);
+    for (const domain of STEAM_DOMAINS) rules.push("DOMAIN-SUFFIX," + domain + ",GAME");
+    rules.push("MATCH,DIRECT");
+    return rules;
+  }
   const processes = Array.isArray(settings.gameProcesses) ? settings.gameProcesses : [];
   for (const name of processes) {
     const clean = String(name || "").trim();

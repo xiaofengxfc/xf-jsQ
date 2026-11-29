@@ -3,146 +3,140 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>XF Accelerator · 节点加速控制台</title>
+  <title>XF Accelerator · Steam 加速</title>
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
-  <div class="backdrop" aria-hidden="true"></div>
   <div class="app">
     <header class="topbar">
-      <div class="brand">
+      <a class="brand" href="/">
         <svg class="logo" viewBox="0 0 40 40" fill="none" aria-hidden="true">
-          <path d="M20 4 34 12v16L20 36 6 28V12L20 4Z" stroke="currentColor" stroke-width="1.4" opacity=".45"/>
+          <path d="M20 4 34 12v16L20 36 6 28V12L20 4Z" stroke="currentColor" stroke-width="1.5" opacity=".45"/>
           <circle cx="20" cy="20" r="3.2" fill="currentColor"/>
           <circle cx="20" cy="7.5" r="2.2" fill="currentColor"/>
           <circle cx="31.5" cy="26.5" r="2.2" fill="currentColor"/>
           <circle cx="8.5" cy="26.5" r="2.2" fill="currentColor"/>
           <path d="M20 10v7M22.7 22.2l6.3 3.6M17.3 22.2l-6.3 3.6" stroke="currentColor" stroke-width="1.2"/>
         </svg>
-        <div class="brand-text">
-          <h1>XF <span>ACCELERATOR</span></h1>
-          <p>节点延迟自适应 · 游戏加速控制台</p>
-        </div>
-      </div>
+        <span class="brand-text"><strong>XF</strong> Accelerator</span>
+      </a>
+      <nav class="main-nav">
+        <a class="active" href="/">加速</a>
+        <a href="/settings">设置</a>
+      </nav>
       <div class="top-actions">
-        <div class="status-pill" id="corePill"><i class="dot"></i><span>内核待机</span></div>
-        <div class="status-pill ghost" id="adminPill"><span>权限检测中</span></div>
-        <button class="btn primary connect" id="connectBtn"><span>连接加速</span></button>
+        <span class="status-pill" id="globalStatus"><i class="dot"></i><span>未加速</span></span>
+        <a class="icon-btn" href="/settings" title="设置" aria-label="设置">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+            <circle cx="12" cy="12" r="3.2"/>
+            <path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06A1.7 1.7 0 0 0 15 19.4a1.7 1.7 0 0 0-1 .6 1.7 1.7 0 0 0-.4 1.1V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 8.6 19.4a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-.6-1 1.7 1.7 0 0 0-1.1-.4H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 8.6a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-.6 1.7 1.7 0 0 0 .4-1.1V3a2 2 0 1 1 4 0v.09A1.7 1.7 0 0 0 15.4 4.6a1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9c.2.37.53.7 1 .9.34.15.72.22 1.1.2H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51.9Z"/>
+          </svg>
+        </a>
       </div>
     </header>
 
-    <main class="layout">
-      <aside class="sidebar">
-        <section class="panel">
-          <div class="panel-head"><span class="index">01</span><h2>订阅</h2></div>
-          <label class="field">
-            <span>订阅链接</span>
-            <input id="subUrl" type="url" spellcheck="false" placeholder="https://…/profiles/xxx" />
-          </label>
-          <button class="btn wide" id="importBtn">导入节点</button>
-          <div class="meta-line" id="subMeta">未导入订阅</div>
-        </section>
-
-        <section class="panel">
-          <div class="panel-head"><span class="index">02</span><h2>加速模式</h2></div>
-          <div class="segmented" id="modeSwitch">
-            <button data-mode="tun">TUN 虚拟网卡</button>
-            <button data-mode="system">系统代理</button>
-          </div>
-          <p class="hint" id="modeHint">TUN 接管游戏 UDP 流量，需要管理员权限。</p>
-        </section>
-
-        <section class="panel">
-          <div class="panel-head"><span class="index">03</span><h2>自动选路</h2></div>
-          <label class="switch-row">
-            <span><strong>最低延迟优先</strong><small>持续测速，自动切换更快线路</small></span>
-            <input id="autoToggle" type="checkbox" />
-            <i></i>
-          </label>
-          <div class="grid-2">
-            <label class="field compact"><span>测速间隔 (秒)</span><input id="autoInterval" type="number" min="15" step="5" /></label>
-            <label class="field compact"><span>切换阈值 (ms)</span><input id="switchMargin" type="number" min="0" step="5" /></label>
-          </div>
-          <label class="field compact"><span>测速目标</span><input id="testUrl" type="text" spellcheck="false" /></label>
-        </section>
-
-        <section class="panel core-panel">
-          <div class="panel-head"><span class="index">04</span><h2>内核</h2></div>
-          <dl class="core-list" id="coreInfo">
-            <div><dt>内核版本</dt><dd>--</dd></div>
-            <div><dt>控制端口</dt><dd>--</dd></div>
-            <div><dt>本地端口</dt><dd>--</dd></div>
-            <div><dt>运行时长</dt><dd>--</dd></div>
-          </dl>
-          <a class="link" href="/api/config" target="_blank" rel="noreferrer">查看生成的 mihomo 配置 ↗</a>
-        </section>
-      </aside>
-
-      <section class="content">
-        <div class="route-card">
-          <div class="route-main">
-            <span class="route-label">当前线路</span>
-            <strong id="currentNode">未连接</strong>
-            <span class="route-sub" id="currentServer">导入订阅后开始</span>
-          </div>
-          <div class="route-stats">
-            <div><span>代理延迟</span><strong id="currentLatency">--</strong></div>
-            <div><span>模式</span><strong id="currentMode">--</strong></div>
-            <div><span>本地端口</span><strong id="currentPort">--</strong></div>
-          </div>
+    <main class="home-main">
+      <section class="hero">
+        <div class="hero-copy">
+          <span class="eyebrow">STEAM 专线加速</span>
+          <h1>让 Steam 的商店、社区和下载<br /><span>都走更快的线。</span></h1>
+          <p>自动选择当前网络下延迟最低的节点，只加速 Steam 客户端流量，不影响其他程序。</p>
         </div>
-
-        <div class="toolbar">
-          <div class="toolbar-title">
-            <h2>节点列表</h2>
-            <span id="nodeCount">0 个节点</span>
-          </div>
-          <div class="toolbar-actions">
-            <input id="search" class="search" type="search" placeholder="搜索节点 / 地区 / 协议" />
-            <button class="btn" id="testBtn">全部测速</button>
-          </div>
+        <div class="hero-orbit" aria-hidden="true">
+          <span class="orbit orbit-1"></span>
+          <span class="orbit orbit-2"></span>
+          <span class="orbit orbit-3"></span>
+          <div class="orbit-core">S</div>
+          <span class="orbit-dot dot-a"></span>
+          <span class="orbit-dot dot-b"></span>
         </div>
+      </section>
 
-        <div class="table-wrap">
-          <table class="node-table">
-            <thead>
-              <tr>
-                <th class="col-pick"></th>
-                <th>节点</th>
-                <th>协议</th>
-                <th class="num" title="TCP 握手延迟；Hysteria2 等 UDP 节点可能没有此项">入口</th>
-                <th class="num" title="通过该节点实际请求测速目标的端到端延迟">代理延迟</th>
-                <th class="num" title="相邻样本延迟差值的平均值，越低越稳">抖动</th>
-                <th class="num" title="测速请求失败比例">丢包</th>
-                <th class="num" title="avg + 抖动×1.5 + 丢包×800，越低越好">综合分</th>
-              </tr>
-            </thead>
-            <tbody id="nodeBody"></tbody>
-          </table>
-          <div class="empty" id="emptyState">
-            <div class="empty-graphic" aria-hidden="true">
-              <span></span><span></span><span></span><span></span>
+      <div class="warning-banner" id="subscriptionWarning" hidden>
+        <span>还没有导入节点订阅，先去设置里添加一条订阅链接。</span>
+        <a href="/settings">去设置 →</a>
+      </div>
+      <div class="warning-banner permission" id="permissionWarning" hidden>
+        <span>当前以普通权限运行，TUN 模式需要管理员。请用 start-admin.bat 启动，或在下方切换为「系统代理」。</span>
+      </div>
+
+      <section class="steam-panel">
+        <div class="steam-head">
+          <div class="steam-logo">S</div>
+          <div class="steam-title">
+            <h2>Steam</h2>
+            <p id="steamPathText">正在检测安装位置…</p>
+          </div>
+          <span class="badge" id="steamBadge">检测中</span>
+        </div>
+        <div class="steam-body">
+          <div class="steam-features">
+            <div><span>商店</span><small>页面加载 / 登录验证</small></div>
+            <div><span>社区</span><small>创意工坊 / 好友动态</small></div>
+            <div><span>下载</span><small>游戏更新 / 内容下载</small></div>
+          </div>
+          <div class="steam-actions">
+            <div class="mode-toggle" id="modeToggle">
+              <button data-mode="tun">TUN</button>
+              <button data-mode="system">系统代理</button>
             </div>
-            <h3>还没有节点</h3>
-            <p>在左侧粘贴订阅链接，导入后即可测速并自动选择最快线路。</p>
-            <button class="btn" id="emptyImport">填入订阅链接</button>
-          </div>
-          <div class="loading" id="loadingState" hidden>
-            <div class="spinner"></div><span id="loadingText">正在测速…</span>
+            <button class="btn primary big" id="accelerateBtn">开始加速</button>
+            <button class="btn big" id="openSteamBtn">打开 Steam</button>
           </div>
         </div>
+      </section>
 
-        <section class="log-panel">
-          <div class="log-head">
-            <h3>运行日志</h3>
-            <button class="link-btn" id="clearLog">清空显示</button>
-          </div>
-          <div class="log-view" id="logView"><p class="log-empty">暂无日志</p></div>
-        </section>
+      <section class="route-strip">
+        <div><span>出口节点</span><strong id="routeNode">自动选择</strong></div>
+        <div><span>当前延迟</span><strong id="routeLatency">--</strong></div>
+        <div><span>加速模式</span><strong id="routeMode">TUN</strong></div>
+        <div><span>订阅节点</span><strong id="routeCount">0 个</strong></div>
+      </section>
+
+      <section class="scope-grid">
+        <article class="scope-card">
+          <span class="scope-index">01</span>
+          <h3>只走 Steam</h3>
+          <p>TUN 模式下按 steam.exe、steamwebhelper.exe 进程分流，其他程序保持原样。</p>
+        </article>
+        <article class="scope-card">
+          <span class="scope-index">02</span>
+          <h3>自动选最低延迟</h3>
+          <p>持续测速所有节点，按综合延迟自动切换，商店和下载不再卡在慢线路上。</p>
+        </article>
+        <article class="scope-card">
+          <span class="scope-index">03</span>
+          <h3>随时可以停</h3>
+          <p>停止加速会还原系统代理和网络设置，Steam 本身不受影响。</p>
+        </article>
       </section>
     </main>
   </div>
+
+  <div class="modal-backdrop" id="pathModal" hidden>
+    <div class="modal">
+      <div class="modal-head">
+        <div>
+          <h3>没有找到 Steam</h3>
+          <p>请选择 Steam 安装目录里的 steam.exe。</p>
+        </div>
+        <button class="icon-btn small" id="closePathModal" aria-label="关闭">×</button>
+      </div>
+      <label class="field">
+        <span>steam.exe 路径</span>
+        <input id="steamPathInput" type="text" spellcheck="false" placeholder="例如 D:\Steam\steam.exe" />
+      </label>
+      <div class="modal-actions">
+        <button class="btn" id="browseSteamBtn">浏览文件…</button>
+        <span class="modal-spacer"></span>
+        <button class="btn" id="cancelPathBtn">取消</button>
+        <button class="btn primary" id="savePathBtn">保存并继续</button>
+      </div>
+      <p class="modal-hint">也可以直接选择整个 Steam 安装目录，程序会自动查找 steam.exe。</p>
+    </div>
+  </div>
+
   <div class="toast" id="toast" role="status"></div>
-  <script type="module" src="/app.js"></script>
+  <script type="module" src="/home.js"></script>
 </body>
 </html>

@@ -27,3 +27,10 @@ test("生成的 YAML 可包含中文与 emoji 节点名", () => {
   const text = renderMihomoConfig({ nodes: [{ ...nodes[0], name: "🇭🇰 香港节点" }], mode: "system", settings: {} });
   assert.match(text, /香港节点/);
 });
+test("Steam 模式只分流 Steam，其他流量直连", () => {
+  const config = buildMihomoConfig({ nodes, mode: "tun", settings: { profile: "steam", secret: "s" } });
+  assert.equal(config.rules.at(-1), "MATCH,DIRECT");
+  assert.ok(config.rules.includes("PROCESS-NAME,steam.exe,GAME"));
+  assert.ok(config.rules.includes("DOMAIN-SUFFIX,steampowered.com,GAME"));
+  assert.ok(!config.rules.some((rule) => rule === "GEOIP,CN,DIRECT"));
+});
