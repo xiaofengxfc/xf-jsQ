@@ -11,7 +11,7 @@ import { browseForExecutable, launchSteam, resolveSteamRoot, steamInfo } from ".
 import { detectAllGames, detectGame, gameBrowseFilter, gameProfile, getGame, launchGame, validateGamePath } from "./games.js";
 
 const APP_VERSION = "0.3.0";
-const DATA_DIR = path.join(PROJECT_ROOT, "data");
+const DATA_DIR = process.env.XF_DATA_DIR ? path.resolve(process.env.XF_DATA_DIR) : path.join(PROJECT_ROOT, "data");
 const SETTINGS_FILE = path.join(DATA_DIR, "settings.json");
 const NODES_FILE = path.join(DATA_DIR, "nodes.json");
 const APP_LOG = path.join(DATA_DIR, "app.log");

@@ -4,16 +4,57 @@
   "private": true,
   "type": "module",
   "description": "基于 mihomo 内核的节点游戏加速器：游戏库、自动路径检测、自动测速选优",
-  "main": "src/index.js",
+  "author": "xiaofengxfc",
+  "main": "electron/main.mjs",
   "scripts": {
     "start": "node src/index.js",
+    "start:electron": "electron .",
     "test": "node --test test/*.test.js",
-    "fetch-core": "node scripts/fetch-core.js"
+    "fetch-core": "node scripts/fetch-core.js",
+    "dist:win": "electron-builder --win nsis",
+    "dist:dir": "electron-builder --win dir"
+  },
+  "build": {
+    "appId": "com.xiaofengxfc.xfaccelerator",
+    "productName": "XF Accelerator",
+    "copyright": "Copyright © 2026 xiaofengxfc",
+    "directories": { "output": "dist", "buildResources": "build" },
+    "asar": false,
+    "files": [
+      "electron/**/*",
+      "src/**/*",
+      "public/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      { "from": "core", "to": "core", "filter": ["mihomo.exe", "wintun.dll"] }
+    ],
+    "win": {
+      "target": [{ "target": "nsis", "arch": ["x64"] }],
+      "icon": "build/icon.ico"
+    },
+    "nsis": {
+      "oneClick": true,
+      "perMachine": false,
+      "allowElevation": true,
+      "runAfterFinish": true,
+      "createDesktopShortcut": "always",
+      "createStartMenuShortcut": true,
+      "artifactName": "XF-Accelerator-Setup-${version}.${ext}"
+    },
+    "publish": [
+      { "provider": "github", "owner": "xiaofengxfc", "repo": "xf-jsQ" }
+    ]
   },
   "dependencies": {
+    "electron-updater": "^6.8.11",
     "yaml": "^2.9.1"
   },
   "engines": {
     "node": ">=20"
+  },
+  "devDependencies": {
+    "electron": "^45.5.0",
+    "electron-builder": "^26.18.0"
   }
 }

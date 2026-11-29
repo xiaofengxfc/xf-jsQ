@@ -20,11 +20,16 @@ export function isAdmin() {
   return adminCache;
 }
 
+export function coreDir() {
+  return process.env.XF_CORE_DIR ? path.resolve(process.env.XF_CORE_DIR) : path.join(PROJECT_ROOT, "core");
+}
+
 export function corePath() {
+  const dir = coreDir();
   const candidates = [
-    path.join(PROJECT_ROOT, "core", "mihomo.exe"),
-    path.join(PROJECT_ROOT, "core", "mihomo"),
-    path.join(PROJECT_ROOT, "core", "mihomo-windows-amd64-compatible.exe"),
+    path.join(dir, "mihomo.exe"),
+    path.join(dir, "mihomo"),
+    path.join(dir, "mihomo-windows-amd64-compatible.exe"),
   ];
   return candidates.find((candidate) => fs.existsSync(candidate)) || null;
 }
@@ -32,7 +37,7 @@ export function corePath() {
 export async function ensureCore(log = () => {}) {
   const existing = corePath();
   if (existing) return existing;
-  const dir = path.join(PROJECT_ROOT, "core");
+  const dir = coreDir();
   fs.mkdirSync(dir, { recursive: true });
   const zipPath = path.join(dir, "mihomo.zip");
   const url = "https://github.com/MetaCubeX/mihomo/releases/download/v" + CORE_VERSION + "/mihomo-windows-amd64-compatible-v" + CORE_VERSION + ".zip";
@@ -75,9 +80,9 @@ export async function ensureGeoData(dataDir = path.join(PROJECT_ROOT, "data"), l
 }
 
 export async function ensureWintun(log = () => {}) {
-  const target = path.join(PROJECT_ROOT, "core", "wintun.dll");
+  const dir = coreDir();
+  const target = path.join(dir, "wintun.dll");
   if (fs.existsSync(target)) return target;
-  const dir = path.join(PROJECT_ROOT, "core");
   const zipPath = path.join(dir, "wintun.zip");
   const extractDir = path.join(dir, "wintun-temp");
   log("下载 Wintun 驱动（TUN 模式需要）");

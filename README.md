@@ -34,6 +34,14 @@
 
 启动时程序会自动测速并选择最低延迟节点；主页右上角可以手动切换节点。
 
+## Windows 客户端
+
+```bash
+npm run dist:win
+```
+
+生成 `dist/XF-Accelerator-Setup-0.3.0.exe`。安装包内置 mihomo 内核，启动时自动检查 GitHub Releases；有新版本时弹窗展示 release notes，点「下载应用」后自动安装并重启，更新完成后再展示一次介绍。检测和下载更新时，如果全局代理已连接，会走本机 7890 端口。
+
 ## 游戏列表
 
 首批游戏清单在 `src/games.js` 的 `GAMES` 数组里，新增游戏只需要加一个条目（名称、进程名、exe 名、Steam 文件夹或常见路径）。Steam 平台本身作为"Steam 平台"条目，加速的是 Steam 客户端，不是单个游戏。

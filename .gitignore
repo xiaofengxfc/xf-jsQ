@@ -6,3 +6,4 @@ data/
 shots/
 *.log
 _sub_raw.txt
+dist/
