@@ -36,6 +36,12 @@ test("Steam 模式只分流 Steam，其他流量直连", () => {
   assert.ok(!config.rules.some((rule) => rule === "GEOIP,CN,DIRECT"));
 });
 
+test("全局代理模式不再按国内分流", () => {
+  const config = buildMihomoConfig({ nodes, mode: "tun", settings: { globalProxy: true, secret: "s" } });
+  assert.equal(config.rules.at(-1), "MATCH,GAME");
+  assert.ok(!config.rules.some((rule) => rule === "GEOIP,CN,DIRECT"));
+});
+
 test("单个游戏只按进程分流", () => {
   const profile = { id: "cs2", name: "CS2", processes: ["cs2.exe"], domains: [] };
   const config = buildMihomoConfig({ nodes, mode: "tun", settings: { profile, secret: "s" } });

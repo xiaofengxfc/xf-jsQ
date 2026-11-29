@@ -36,6 +36,11 @@ function buildDns(settings, tunEnabled) {
 
 function buildRules(settings) {
   const rules = [];
+  if (settings.globalProxy) {
+    rules.push(...PRIVATE_RULES);
+    rules.push("MATCH,GAME");
+    return rules;
+  }
   const profile = settings.profile;
   if (profile && Array.isArray(profile.processes) && profile.processes.length) {
     const processes = [...new Set(profile.processes)];

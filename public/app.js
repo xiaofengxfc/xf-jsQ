@@ -133,6 +133,7 @@ function renderChrome() {
   if (document.activeElement !== $("#switchMargin")) $("#switchMargin").value = status.settings.switchMargin;
   if (document.activeElement !== $("#testUrl")) $("#testUrl").value = status.settings.testUrl;
   if (document.activeElement !== $("#subUrl")) $("#subUrl").value = status.settings.subscriptionUrl || "";
+  if (document.activeElement !== $("#mixedPortInput")) $("#mixedPortInput").value = status.settings.mixedPort;
 
   const coreInfo = $("#coreInfo");
   coreInfo.innerHTML = [
@@ -342,6 +343,24 @@ function bind() {
   };
   saveNumber("#autoInterval", "autoInterval");
   saveNumber("#switchMargin", "switchMargin");
+  const savePort = async () => {
+    const value = Number($("#mixedPortInput").value);
+    if (!Number.isInteger(value) || value < 1024 || value > 65535) {
+      toast("本地端口必须是 1024–65535 之间的整数");
+      return;
+    }
+    try {
+      await api("/api/settings", { mixedPort: value });
+      toast("本地端口已改为 " + value, true);
+      await refresh();
+    } catch (error) {
+      toast(error.message);
+    }
+  };
+  $("#savePortBtn").addEventListener("click", savePort);
+  $("#mixedPortInput").addEventListener("keydown", (event) => {
+    if (event.key === "Enter") savePort();
+  });
   $("#testUrl").addEventListener("change", async (event) => {
     try {
       await api("/api/settings", { testUrl: event.target.value.trim() });

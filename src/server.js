@@ -39,7 +39,7 @@ function sendJson(response, status, payload) {
 }
 
 function serveStatic(response, pathname) {
-  const relative = pathname === "/" ? "index.html" : pathname === "/settings" || pathname === "/settings/" ? "settings.html" : pathname.replace(/^\/+/, "");
+  const relative = pathname === "/" ? "index.html" : pathname === "/settings" || pathname === "/settings/" ? "settings.html" : pathname === "/proxy" || pathname === "/proxy/" ? "proxy.html" : pathname.replace(/^\/+/, "");
   const filePath = path.resolve(PUBLIC_DIR, relative);
   if (!filePath.startsWith(PUBLIC_DIR + path.sep)) {
     response.writeHead(403);

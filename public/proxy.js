@@ -1,0 +1,178 @@
+const $ = (selector) => document.querySelector(selector);
+const $$ = (selector) => Array.from(document.querySelectorAll(selector));
+
+const state = { status: null, busy: null };
+
+function escapeHtml(value) {
+  return String(value ?? "").replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char]));
+}
+
+async function api(path, body) {
+  const response = await fetch(path, {
+    method: body === undefined ? "GET" : "POST",
+    headers: body === undefined ? {} : { "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  let payload = null;
+  try { payload = await response.json(); } catch { payload = { ok: false, error: "响应解析失败" }; }
+  if (!response.ok || !payload.ok) {
+    const error = new Error(payload.error || "HTTP " + response.status);
+    error.code = payload.code || null;
+    throw error;
+  }
+  return payload.data;
+}
+
+let toastTimer = null;
+function toast(message, ok = false) {
+  const node = $("#toast");
+  node.textContent = message;
+  node.classList.toggle("ok", ok);
+  node.classList.add("show");
+  if (toastTimer) window.clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => node.classList.remove("show"), 5000);
+}
+
+function formatMs(value) {
+  return value === null || value === undefined || !Number.isFinite(Number(value)) ? "--" : Math.round(Number(value)) + " ms";
+}
+
+function latencyClass(value) {
+  if (value === null || value === undefined) return "none";
+  if (value < 100) return "good";
+  if (value < 200) return "mid";
+  return "bad";
+}
+
+function selectedNode() {
+  const status = state.status;
+  if (!status) return null;
+  if (status.selected) return status.nodes.find((node) => node.name === status.selected) || null;
+  return status.nodes.filter((node) => node.latency && node.latency.avg !== null).sort((a, b) => a.latency.avg - b.latency.avg)[0] || null;
+}
+
+function render() {
+  const status = state.status;
+  if (!status) return;
+  const connected = Boolean(status.connected);
+  const circle = $("#vpnCircle");
+  circle.classList.toggle("connected", connected);
+  circle.classList.toggle("busy", Boolean(state.busy));
+  circle.disabled = Boolean(state.busy || status.busy || status.warming);
+  circle.setAttribute("aria-pressed", connected ? "true" : "false");
+
+  const label = connected ? "点击断开" : state.busy === "connect" ? "连接中…" : "点击连接";
+  $("#vpnLabel").textContent = label;
+  $("#vpnState").textContent = connected
+    ? (status.globalProxy ? "全局代理已开启 · 点击圆圈关闭" : "当前有游戏加速 · 点击圆圈先断开")
+    : "未连接 · 点击圆圈开启全局代理";
+
+  const pill = $("#proxyStatusPill");
+  pill.classList.toggle("on", connected);
+  pill.querySelector("span").textContent = connected ? "已连接" : "未连接";
+
+  const mode = status.settings?.mode || "tun";
+  $$("#proxyModeSwitch button").forEach((button) => button.classList.toggle("active", button.dataset.mode === mode));
+  $("#proxyMode").textContent = mode === "tun" ? "TUN" : "系统代理";
+
+  const select = $("#proxyNodeSelect");
+  const signature = status.nodes.map((node) => node.name).join("\\u0001");
+  if (select.dataset.signature !== signature) {
+    const options = ['<option value="">自动选择（最低延迟）</option>'];
+    for (const node of status.nodes) options.push('<option value="' + escapeHtml(node.name) + '">' + escapeHtml(node.name) + "</option>");
+    select.innerHTML = options.join("");
+    select.dataset.signature = signature;
+  }
+  if (document.activeElement !== select) select.value = status.selected || "";
+  select.disabled = Boolean(state.busy || status.busy || status.warming);
+
+  const node = selectedNode();
+  $("#proxyNode").textContent = node ? node.name : connected ? "AUTO 自动选择" : "自动选择";
+  const latency = node?.latency?.avg ?? null;
+  const latencyNode = $("#proxyLatency");
+  latencyNode.textContent = formatMs(latency);
+  latencyNode.className = latencyClass(latency);
+  $("#proxyPort").textContent = status.settings?.mixedPort || "--";
+  $("#proxyWarning").hidden = Boolean(status.subscription?.count);
+}
+
+async function refreshStatus() {
+  state.status = await api("/api/status");
+  render();
+}
+
+async function withBusy(label, task) {
+  state.busy = label;
+  render();
+  try {
+    await task();
+  } catch (error) {
+    if (error.code === "ELEVATION_REQUIRED") {
+      toast("TUN 模式需要管理员权限：请用 start-admin.bat 启动，或切换到「系统代理」后重试。");
+    } else {
+      toast(error.message || String(error));
+    }
+  } finally {
+    state.busy = null;
+    render();
+    try { await refreshStatus(); } catch {}
+  }
+}
+
+async function toggleProxy() {
+  const status = state.status;
+  if (!status) return;
+  if (status.connected) {
+    await withBusy("disconnect", async () => {
+      await api("/api/disconnect", {});
+      toast("代理已关闭", true);
+    });
+    return;
+  }
+  if (!status.subscription?.count) {
+    toast("还没有节点订阅，请先到设置里导入订阅链接。");
+    return;
+  }
+  await withBusy("connect", async () => {
+    await api("/api/connect", { mode: status.settings.mode, global: true });
+    toast("全局代理已开启", true);
+  });
+}
+
+async function setMode(mode) {
+  try {
+    await api("/api/settings", { mode });
+    toast(mode === "tun" ? "已切换为 TUN 模式" : "已切换为系统代理模式", true);
+    await refreshStatus();
+  } catch (error) {
+    toast(error.message || String(error));
+  }
+}
+
+async function setNode(value) {
+  try {
+    await api("/api/select", { node: value });
+    await refreshStatus();
+    toast(value ? "已选择节点：" + value : "已切换为自动选择", true);
+  } catch (error) {
+    toast(error.message || String(error));
+  }
+}
+
+function bind() {
+  $("#vpnCircle").addEventListener("click", toggleProxy);
+  $$("#proxyModeSwitch button").forEach((button) => button.addEventListener("click", () => setMode(button.dataset.mode)));
+  $("#proxyNodeSelect").addEventListener("change", (event) => setNode(event.target.value));
+}
+
+async function boot() {
+  bind();
+  try { await refreshStatus(); } catch (error) { toast("无法连接本地服务：" + error.message); }
+  const poll = async () => {
+    try { await refreshStatus(); } catch {}
+    window.setTimeout(poll, 2500);
+  };
+  window.setTimeout(poll, 2500);
+}
+
+boot();

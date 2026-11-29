@@ -69,6 +69,7 @@ export class AcceleratorApp {
       : null;
     this.warming = false;
     this.activeGame = null;
+    this.globalProxy = false;
     this.steamCache = null;
     this.gamesCache = null;
     this.connected = false;
@@ -100,13 +101,13 @@ export class AcceleratorApp {
     try { fs.appendFileSync(APP_LOG, "[" + entry.time + "] [" + level + "] " + entry.line + "\n"); } catch {}
   }
 
-  buildConfig(mode = this.settings.mode, extraProcesses = [], profile = null) {
+  buildConfig(mode = this.settings.mode, extraProcesses = [], profile = null, globalProxy = false) {
     const gameProcesses = [...new Set([...(this.settings.gameProcesses || []), ...extraProcesses])];
     return buildMihomoConfig({
       nodes: this.nodes,
       mode,
       testUrl: this.settings.testUrl,
-      settings: { ...this.settings, gameProcesses, profile, secret: this.secret },
+      settings: { ...this.settings, gameProcesses, profile, globalProxy, secret: this.secret },
     });
   }
 
@@ -159,6 +160,7 @@ export class AcceleratorApp {
       connected: this.connected,
       selected: this.selected,
       activeGame: this.activeGame,
+      globalProxy: this.globalProxy,
       mode: this.settings.mode,
       subscription: this.subscription,
       nodes: this.nodes.map((node) => ({
@@ -291,12 +293,15 @@ export class AcceleratorApp {
     const mode = options.mode === "tun" ? "tun" : "system";
     const game = options.gameId ? getGame(options.gameId) : options.profile === "steam" ? getGame("steam") : null;
     const profile = game ? gameProfile(game.id) : null;
+    const globalProxy = options.global === true;
     const previousGame = this.activeGame;
+    const previousGlobal = this.globalProxy;
     this.activeGame = game ? { id: game.id, name: game.name } : null;
+    this.globalProxy = globalProxy;
     this.busy = "connect";
     this.lastError = null;
     try {
-      const config = this.buildConfig(mode, [], profile);
+      const config = this.buildConfig(mode, [], profile, globalProxy);
       await this.core.start(config, { mode });
       const target = options.node && this.nodes.some((node) => node.name === options.node) ? options.node : "AUTO";
       await this.core.select("GAME", target);
@@ -318,6 +323,7 @@ export class AcceleratorApp {
       return this.status();
     } catch (error) {
       this.activeGame = previousGame;
+      this.globalProxy = previousGlobal;
       this.lastError = error.message;
       this.log("连接失败: " + error.message, "error");
       try { await this.core.stop(); } catch {}
@@ -338,6 +344,7 @@ export class AcceleratorApp {
       this.connected = false;
       this.selected = null;
       this.activeGame = null;
+      this.globalProxy = false;
       this.selector.reset();
       this.proxyCache = { at: 0, value: getSystemProxy() };
       this.log("已断开连接");
@@ -483,6 +490,9 @@ export class AcceleratorApp {
       if (["mixedPort", "controlPort", "autoInterval", "samples", "switchMargin", "tunMtu", "urlTestInterval", "tolerance"].includes(key)) {
         const numeric = Number(value);
         if (!Number.isFinite(numeric) || numeric < 0) throw new Error("设置项 " + key + " 必须是数字");
+        if ((key === "mixedPort" || key === "controlPort") && (!Number.isInteger(numeric) || numeric < 1024 || numeric > 65535)) {
+          throw new Error("端口必须填写 1024–65535 之间的整数");
+        }
         this.settings[key] = numeric;
       } else {
         this.settings[key] = value;
@@ -507,6 +517,7 @@ export class AcceleratorApp {
           mode: this.settings.mode,
           node: this.selected || undefined,
           gameId: this.activeGame?.id,
+          global: this.globalProxy,
         });
       }
     }

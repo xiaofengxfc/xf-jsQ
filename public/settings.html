@@ -17,6 +17,7 @@
       </a>
       <nav class="main-nav">
         <a href="/">加速</a>
+        <a href="/proxy">代理</a>
         <a class="active" href="/settings">设置</a>
       </nav>
       <div class="top-actions">
@@ -78,6 +79,14 @@
               <div><dt>本地端口</dt><dd>--</dd></div>
               <div><dt>运行时长</dt><dd>--</dd></div>
             </dl>
+            <label class="field compact port-field">
+              <span>本地代理端口</span>
+              <div class="port-input-row">
+                <input id="mixedPortInput" type="number" min="1024" max="65535" step="1" />
+                <button class="btn" id="savePortBtn" type="button">保存</button>
+              </div>
+              <small class="port-hint">修改后会自动重启内核，正在加速的连接会短暂中断。</small>
+            </label>
             <a class="link" href="/api/config" target="_blank" rel="noreferrer">查看生成的 mihomo 配置 ↗</a>
           </section>
         </aside>
