@@ -38,11 +38,23 @@ function findMihomoExe(rootDir) {
   const queue = [rootDir];
   while (queue.length > 0) {
     const current = queue.shift();
-    for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
-      const full = path.join(current, entry.name);
-      if (entry.isDirectory()) {
+    let entries;
+    try {
+      entries = fs.readdirSync(current);
+    } catch {
+      continue;
+    }
+    for (const name of entries) {
+      const full = path.join(current, name);
+      let stat;
+      try {
+        stat = fs.statSync(full);
+      } catch {
+        continue;
+      }
+      if (stat.isDirectory()) {
         queue.push(full);
-      } else if (entry.isFile() && /^mihomo[^/\\]*\.exe$/i.test(entry.name)) {
+      } else if (stat.isFile() && /^mihomo.*\.exe$/i.test(name)) {
         return full;
       }
     }
@@ -64,7 +76,13 @@ export async function ensureCore(log = () => {}) {
   const result = spawnSync("powershell", ["-NoProfile", "-Command", "Expand-Archive -LiteralPath '" + zipPath + "' -DestinationPath '" + dir + "' -Force"], { encoding: "utf8", windowsHide: true, timeout: 120000 });
   if (result.status !== 0) throw new Error("内核解压失败: " + (result.stderr || result.stdout));
   const downloaded = findMihomoExe(dir);
-  if (!downloaded) throw new Error("内核解压后没有找到 mihomo.exe");
+  if (!downloaded) {
+    let listing = "";
+    try {
+      listing = fs.readdirSync(dir, { recursive: true }).slice(0, 40).join(" | ");
+    } catch {}
+    throw new Error("内核解压后没有找到 mihomo.exe" + (listing ? "（目录内容: " + listing + "）" : ""));
+  }
   const target = path.join(dir, "mihomo.exe");
   if (downloaded !== target) fs.copyFileSync(downloaded, target);
   fs.rmSync(zipPath, { force: true });
