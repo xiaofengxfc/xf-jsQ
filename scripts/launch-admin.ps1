@@ -4,14 +4,16 @@ Set-Location $root
 
 $listener = Get-NetTCPConnection -LocalPort 8787 -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
 if ($listener) {
-  $process = Get-Process -Id $listener.OwningProcess -ErrorAction SilentlyContinue
-  if ($process -and $process.ProcessName -match "^node") {
-    Write-Host "关闭旧控制台进程 $($process.Id) ..."
-    & taskkill.exe /PID $process.Id /T /F | Out-Null
+  $process = Get-CimInstance Win32_Process -Filter "ProcessId=$($listener.OwningProcess)" -ErrorAction SilentlyContinue
+  $commandLine = if ($process) { [string]$process.CommandLine } else { "" }
+  if ($commandLine -match "src[\\/]index\.js") {
+    Write-Host "Closing old accelerator process $($listener.OwningProcess) ..."
+    & taskkill.exe /PID $listener.OwningProcess /T /F | Out-Null
     Start-Sleep -Seconds 1
   } else {
-    Write-Host "端口 8787 被 $($process.ProcessName) 占用，请先关闭该程序。"
-    Read-Host "按回车退出"
+    $name = if ($process) { $process.Name } else { "unknown" }
+    Write-Host "Port 8787 is occupied by $name. Close that program first."
+    Read-Host "Press Enter to exit"
     exit 1
   }
 }
