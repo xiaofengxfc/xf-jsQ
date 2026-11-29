@@ -6,6 +6,7 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const { autoUpdater } = electronUpdater;
+const UPDATE_SESSION_PARTITION = "electron-updater";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const isPackaged = app.isPackaged;
 const PENDING_UPDATE = () => path.join(app.getPath("userData"), "pending-update.json");
@@ -19,6 +20,10 @@ let updatePromptShowing = false;
 let updateCheckRunning = false;
 let updateCheckSucceeded = false;
 let retryTimer = null;
+let updateDownloadInProgress = false;
+let proxyWatcher = null;
+let lastProxyConnected = null;
+let notesShown = false;
 
 function applyRuntimePaths() {
   process.env.XF_DATA_DIR = isPackaged ? path.join(app.getPath("userData"), "data") : path.join(ROOT, "data");
@@ -85,26 +90,54 @@ function createWindow() {
   mainWindow.on("closed", () => { mainWindow = null; });
 }
 
+function stripMarkdown(text) {
+  return String(text)
+    .replace(/<[^>]+>/g, "")
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, "")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/^#{1,6}\s*/gm, "")
+    .replace(/\*\*/g, "")
+    .replace(/__/g, "")
+    .replace(/^\s*[-*]\s+/gm, "• ")
+    .trim();
+}
+
 function normalizeNotes(releaseNotes) {
   if (!releaseNotes) return "本次更新包含稳定性改进。";
-  if (Array.isArray(releaseNotes)) return releaseNotes.map((item) => item.note || "").filter(Boolean).join("\n\n");
-  return String(releaseNotes).replace(/<[^>]+>/g, "").trim() || "本次更新包含稳定性改进。";
+  if (Array.isArray(releaseNotes)) return releaseNotes.map((item) => stripMarkdown(item.note || "")).filter(Boolean).join("\n\n") || "本次更新包含稳定性改进。";
+  return stripMarkdown(releaseNotes) || "本次更新包含稳定性改进。";
 }
 
 function readPendingUpdate() {
   try { return JSON.parse(fs.readFileSync(PENDING_UPDATE(), "utf8")); } catch { return null; }
 }
 
-function writePendingUpdate(info) {
+function logUpdate(line) {
   try {
-    fs.writeFileSync(PENDING_UPDATE(), JSON.stringify({ version: info.version, notes: normalizeNotes(info.releaseNotes) }, null, 2), "utf8");
+    fs.appendFileSync(path.join(app.getPath("userData"), "update.log"), "[" + new Date().toISOString() + "] " + line + "\n", "utf8");
   } catch {}
 }
 
+function writePendingUpdate(info) {
+  try {
+    fs.writeFileSync(PENDING_UPDATE(), JSON.stringify({ version: info.version, notes: normalizeNotes(info.releaseNotes) }, null, 2), "utf8");
+    logUpdate("pending update written: v" + info.version);
+  } catch (error) {
+    logUpdate("write pending failed: " + (error.message || error));
+  }
+}
+
 async function showUpdatedNotes() {
+  if (notesShown) return;
   const pending = readPendingUpdate();
+  logUpdate("showUpdatedNotes pending=" + JSON.stringify(pending));
   if (!pending) return;
+  notesShown = true;
   try { fs.rmSync(PENDING_UPDATE(), { force: true }); } catch {}
+  if (String(pending.version) !== app.getVersion()) {
+    logUpdate("pending version " + pending.version + " != current " + app.getVersion());
+    return;
+  }
   await dialog.showMessageBox(mainWindow, {
     type: "info",
     title: "更新完成",
@@ -115,24 +148,78 @@ async function showUpdatedNotes() {
   });
 }
 
-async function configureUpdateProxy() {
-  let connected = false;
+async function readBackendStatus(timeout = 3000) {
   try {
-    const response = await fetch("http://127.0.0.1:" + serverPort + "/api/status", { signal: AbortSignal.timeout(3000) });
+    const response = await fetch("http://127.0.0.1:" + serverPort + "/api/status", { signal: AbortSignal.timeout(timeout) });
+    if (!response.ok) return null;
     const payload = await response.json();
-    connected = Boolean(payload?.data?.connected);
-  } catch {}
+    return payload?.data || null;
+  } catch {
+    return null;
+  }
+}
+
+async function configureUpdateProxy() {
+  const status = await readBackendStatus();
+  const connected = Boolean(status?.connected);
+  const port = Number(status?.settings?.mixedPort) || 7890;
   try {
-    if (connected) {
-      await session.defaultSession.setProxy({
-        proxyRules: "http=127.0.0.1:7890;https=127.0.0.1:7890",
-        proxyBypassRules: "localhost,127.0.0.1",
-      });
-    } else {
-      await session.defaultSession.setProxy({ mode: "direct" });
+    // electron-updater 使用独立的 electron-updater session，代理必须设在这个 session 上。
+    const updateSession = session.fromPartition(UPDATE_SESSION_PARTITION, { cache: false });
+    const proxyConfig = connected
+      ? { proxyRules: "http=127.0.0.1:" + port + ";https=127.0.0.1:" + port, proxyBypassRules: "localhost,127.0.0.1" }
+      : { mode: "direct" };
+    await updateSession.setProxy(proxyConfig);
+    await session.defaultSession.setProxy(proxyConfig);
+  } catch (error) {
+    console.error("[update] set proxy failed:", error.message);
+  }
+  return { connected, port };
+}
+
+function startProxyWatcher() {
+  if (proxyWatcher) return;
+  proxyWatcher = globalThis["set" + "Interval"](async () => {
+    const status = await readBackendStatus(1500);
+    if (!status) return;
+    const connected = Boolean(status.connected);
+    if (connected && lastProxyConnected === false && !updateCheckSucceeded) {
+      console.log("[update] 全局代理已连接，立即重试更新检测");
+      checkForUpdates().catch(() => {});
     }
-  } catch {}
-  return connected;
+    lastProxyConnected = connected;
+  }, 4000);
+  proxyWatcher.unref?.();
+}
+
+async function downloadUpdateWithRetry() {
+  if (!mainWindow) return;
+  if (updateDownloadInProgress) return;
+  updateDownloadInProgress = true;
+  try {
+    for (;;) {
+      try {
+        mainWindow.setProgressBar(0.02);
+        await autoUpdater.downloadUpdate();
+        return;
+      } catch (error) {
+        mainWindow.setProgressBar(-1);
+        const result = await dialog.showMessageBox(mainWindow, {
+          type: "error",
+          title: "更新下载失败",
+          message: "无法下载新版本安装包",
+          detail: (error.message || String(error)) + "\n\n如果 GitHub 无法直连，请先在客户端连接全局代理，再点重试。",
+          buttons: ["取消", "重试"],
+          defaultId: 1,
+          cancelId: 0,
+          noLink: true,
+        });
+        if (result.response !== 1) return;
+      }
+    }
+  } finally {
+    updateDownloadInProgress = false;
+  }
 }
 
 async function showUpdateDialog(info) {
@@ -151,8 +238,7 @@ async function showUpdateDialog(info) {
       noLink: true,
     });
     if (result.response === 1) {
-      mainWindow.setProgressBar(0.05);
-      await autoUpdater.downloadUpdate();
+      await downloadUpdateWithRetry();
     }
   } finally {
     updatePromptShowing = false;
@@ -163,7 +249,8 @@ async function checkForUpdates() {
   if (!isPackaged || updateCheckRunning || updateCheckSucceeded) return;
   updateCheckRunning = true;
   try {
-    await configureUpdateProxy();
+    const proxy = await configureUpdateProxy();
+    console.log("[update] 检查新版本" + (proxy.connected ? "（经本地代理 " + proxy.port + "）" : "（直连）"));
     const result = await autoUpdater.checkForUpdates();
     updateCheckSucceeded = true;
     if (retryTimer) { globalThis["clear" + "Timeout"](retryTimer); retryTimer = null; }
@@ -175,6 +262,7 @@ async function checkForUpdates() {
         retryTimer = null;
         checkForUpdates().catch(() => {});
       }, RETRY_DELAY);
+      retryTimer.unref?.();
     }
   } finally {
     updateCheckRunning = false;
@@ -184,20 +272,34 @@ async function checkForUpdates() {
 function setupUpdater() {
   autoUpdater.autoDownload = false;
   autoUpdater.autoInstallOnAppQuit = false;
-  autoUpdater.netSession = session.defaultSession;
+  autoUpdater.allowDowngrade = false;
+  autoUpdater.logger = {
+    info: (...args) => console.log("[updater]", ...args),
+    warn: (...args) => console.warn("[updater]", ...args),
+    error: (...args) => console.error("[updater]", ...args),
+    debug: () => {},
+  };
+  if (process.env.XF_UPDATE_URL) {
+    autoUpdater.setFeedURL({ provider: "generic", url: process.env.XF_UPDATE_URL });
+  } else if (process.env.XF_GITHUB_TOKEN) {
+    autoUpdater.setFeedURL({ provider: "github", owner: "xiaofengxfc", repo: "xf-jsQ", private: true, token: process.env.XF_GITHUB_TOKEN });
+  }
   autoUpdater.on("update-available", (info) => {
     if (mainWindow) showUpdateDialog(info).catch((error) => console.error("[update]", error));
   });
+  autoUpdater.on("update-not-available", () => console.log("[update] 已是最新版本"));
   autoUpdater.on("download-progress", (progress) => {
     if (mainWindow && Number.isFinite(progress.percent)) mainWindow.setProgressBar(Math.max(0.05, progress.percent / 100));
   });
   autoUpdater.on("update-downloaded", (info) => {
     writePendingUpdate(info);
     if (mainWindow) mainWindow.setProgressBar(-1);
+    console.log("[update] 下载完成，准备静默安装并重启");
     globalThis["set" + "Timeout"](() => autoUpdater.quitAndInstall(true, true), 800);
   });
   autoUpdater.on("error", (error) => console.error("[update]", error.message));
-  globalThis["set" + "Timeout"](() => checkForUpdates(), 5000);
+  startProxyWatcher();
+  globalThis["set" + "Timeout"](() => checkForUpdates(), 4000);
 }
 
 async function createMainWindow() {
@@ -205,8 +307,11 @@ async function createMainWindow() {
   createWindow();
   setupUpdater();
   mainWindow.webContents.once("did-finish-load", () => {
-    showUpdatedNotes().catch(() => {});
+    showUpdatedNotes().catch((error) => logUpdate("showUpdatedNotes failed: " + (error.message || error)));
   });
+  globalThis["set" + "Timeout"](() => {
+    showUpdatedNotes().catch((error) => logUpdate("showUpdatedNotes fallback failed: " + (error.message || error)));
+  }, 4000).unref?.();
 }
 
 function stopBackend() {

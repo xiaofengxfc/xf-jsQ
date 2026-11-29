@@ -1,0 +1,210 @@
+package com.xiaofengxfc.xfaccelerator
+
+import android.content.Context
+import android.system.Os
+import android.system.OsConstants
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+import java.util.UUID
+
+object MihomoManager {
+    private const val CONTROL_PORT = 9090
+    private const val MIXED_PORT = 7890
+
+    private lateinit var appContext: Context
+    private var dataDir: File? = null
+    private var logFile: File? = null
+    private var pid: Int = 0
+    private var secret: String = ""
+
+    @Volatile
+    var running: Boolean = false
+        private set
+
+    @Volatile
+    var startedAt: Long = 0L
+        private set
+
+    @Volatile
+    var mode: String = "test"
+        private set
+
+    fun init(context: Context) {
+        appContext = context.applicationContext
+        dataDir = File(appContext.filesDir, "mihomo").apply { mkdirs() }
+        logFile = File(appContext.filesDir, "core.log")
+    }
+
+    fun newSecret(): String = UUID.randomUUID().toString().replace("-", "")
+
+    fun binaryPath(): File = File(appContext.applicationInfo.nativeLibraryDir, "libmihomo.so")
+
+    fun start(config: String, tunFd: Int): Boolean {
+        if (!::appContext.isInitialized) throw IllegalStateException("MihomoManager 未初始化")
+        stop()
+        killOrphanCores()
+        val binary = binaryPath()
+        if (!binary.exists()) throw IllegalStateException("未找到 mihomo 内核：" + binary.absolutePath)
+        val dir = dataDir ?: throw IllegalStateException("数据目录未初始化")
+        dir.mkdirs()
+        val configFile = File(dir, "config.yaml")
+        configFile.writeText(config, Charsets.UTF_8)
+        val secretMatch = Regex("secret:\\s*([A-Za-z0-9]+)").find(config)
+        secret = secretMatch?.groupValues?.get(1) ?: ""
+        val log = logFile ?: File(appContext.filesDir, "core.log")
+        try { log.writeText("") } catch (_: Exception) {}
+        val childPid = NativeProcess.spawn(
+            binary.absolutePath,
+            arrayOf("-d", dir.absolutePath, "-f", configFile.absolutePath),
+            tunFd,
+            log.absolutePath
+        )
+        if (childPid <= 0) throw IllegalStateException("mihomo 启动失败（spawn=" + childPid + "）")
+        pid = childPid
+        running = true
+        startedAt = System.currentTimeMillis()
+        mode = if (tunFd > 0) "vpn" else "test"
+        if (!waitReady(25000)) {
+            val tail = readLogTail(6).joinToString(" | ")
+            stop()
+            throw IllegalStateException("内核启动超时" + if (tail.isNotBlank()) "（" + tail + "）" else "")
+        }
+        return true
+    }
+
+    private fun waitReady(timeoutMs: Long): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        var missingSince = 0L
+        while (System.currentTimeMillis() < deadline) {
+            if (!isProcessAlive(pid)) {
+                // posix_spawn 返回后的一小段时间内 /proc/<pid> 可能还不可见，
+                // 不能立刻判定进程已退出，否则会秒报“内核启动超时”。
+                if (missingSince == 0L) missingSince = System.currentTimeMillis()
+                if (System.currentTimeMillis() - missingSince > 1500) return false
+            } else {
+                missingSince = 0L
+            }
+            try {
+                request("/version", timeoutMs = 1500)
+                return true
+            } catch (_: Exception) {
+                Thread.sleep(300)
+            }
+        }
+        return false
+    }
+
+    private fun isProcessAlive(target: Int): Boolean {
+        if (target <= 0) return false
+        return try {
+            val stat = File("/proc/" + target + "/stat").readText()
+            !stat.contains(") Z ")
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun killOrphanCores() {
+        val self = android.os.Process.myPid()
+        val entries = File("/proc").listFiles() ?: return
+        for (entry in entries) {
+            val name = entry.name
+            if (name.isEmpty() || name.any { !it.isDigit() }) continue
+            val target = name.toIntOrNull() ?: continue
+            if (target == self) continue
+            try {
+                val cmdline = File(entry, "cmdline").readText().replace('\u0000', ' ').trim()
+                if (cmdline.contains("libmihomo.so")) {
+                    android.util.Log.i("XFMihomo", "kill orphan core pid=" + target)
+                    Os.kill(target, OsConstants.SIGTERM)
+                }
+            } catch (_: Exception) {
+            }
+        }
+        Thread.sleep(250)
+    }
+
+    fun stop() {
+        val target = pid
+        if (target > 0) {
+            try { Os.kill(target, OsConstants.SIGTERM) } catch (_: Exception) {}
+            val deadline = System.currentTimeMillis() + 2500
+            while (System.currentTimeMillis() < deadline && isProcessAlive(target)) {
+                Thread.sleep(80)
+            }
+            if (isProcessAlive(target)) {
+                try { Os.kill(target, OsConstants.SIGKILL) } catch (_: Exception) {}
+            }
+            // posix_spawn 创建的子进程要由父进程回收，否则会留下僵尸进程。
+            try { NativeProcess.reap(target) } catch (_: Exception) {}
+        }
+        pid = 0
+        running = false
+        startedAt = 0L
+    }
+
+    fun request(path: String, method: String = "GET", body: String? = null, timeoutMs: Int = 6000): String {
+        val connection = URL("http://127.0.0.1:" + CONTROL_PORT + path).openConnection() as HttpURLConnection
+        connection.requestMethod = method
+        connection.connectTimeout = timeoutMs
+        connection.readTimeout = timeoutMs
+        connection.setRequestProperty("Authorization", "Bearer " + secret)
+        connection.setRequestProperty("Content-Type", "application/json")
+        if (body != null) {
+            connection.doOutput = true
+            connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+        }
+        val code = connection.responseCode
+        val text = (if (code in 200..299) connection.inputStream else connection.errorStream)
+            ?.use { it.readBytes().toString(Charsets.UTF_8) } ?: ""
+        connection.disconnect()
+        if (code !in 200..299) {
+            throw IllegalStateException("内核接口 HTTP " + code + (if (text.isNotBlank()) "：" + text.take(160) else ""))
+        }
+        return text
+    }
+
+    fun version(): String? {
+        return try {
+            val body = request("/version", timeoutMs = 2500)
+            Regex("\"version\"\\s*:\\s*\"([^\"]+)\"").find(body)?.groupValues?.get(1)?.removePrefix("v")
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun proxiesJson(): String = request("/proxies")
+
+    fun proxyDelay(name: String, url: String, timeoutMs: Int = 5000): Int {
+        val encoded = URLEncoder.encode(name, "UTF-8").replace("+", "%20")
+        val path = "/proxies/" + encoded + "/delay?url=" + URLEncoder.encode(url, "UTF-8") + "&timeout=" + timeoutMs
+        val body = request(path, timeoutMs = timeoutMs + 4000)
+        val match = Regex("\"delay\"\\s*:\\s*(\\d+)").find(body)
+        val delay = match?.groupValues?.get(1)?.toIntOrNull() ?: -1
+        if (delay <= 0) throw IllegalStateException("无效延迟")
+        return delay
+    }
+
+    fun select(group: String, name: String) {
+        val encoded = URLEncoder.encode(group, "UTF-8").replace("+", "%20")
+        val body = org.json.JSONObject().put("name", name).toString()
+        request("/proxies/" + encoded, "PUT", body, 5000)
+    }
+
+    fun connectionsJson(): String = request("/connections", timeoutMs = 2500)
+
+    fun readLogTail(maxLines: Int = 120): List<String> {
+        return try {
+            val file = logFile ?: return emptyList()
+            if (!file.exists()) return emptyList()
+            file.readLines(Charsets.UTF_8).takeLast(maxLines)
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun controlPort(): Int = CONTROL_PORT
+    fun mixedPort(): Int = MIXED_PORT
+}

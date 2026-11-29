@@ -23,29 +23,132 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Set version from tag
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          if ($tag -match '^v(.+)$') {
+            npm version $Matches[1] --no-git-tag-version --allow-same-version
+          }
+
       - name: Download mihomo core
         run: npm run fetch-core
 
       - name: Build Windows installer
         run: npm run dist:win -- --publish never
 
-      - name: Upload build artifact
+      - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
-          name: xf-accelerator-windows
+          name: windows-dist
           path: |
             dist/*.exe
             dist/latest.yml
             dist/*.blockmap
 
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages
+        run: sdkmanager "ndk;29.0.14206865" "cmake;3.22.1" "build-tools;35.0.0" "platforms;android-35"
+
+      - name: Download mihomo Android core
+        run: npm run fetch-android-core
+
+      - name: Restore Android signing keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "::error::Missing ANDROID_KEYSTORE_BASE64. Configure Android signing secrets in Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+          mkdir -p android/keystore
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > android/keystore/xf-release.jks
+          {
+            echo "storeFile=xf-release.jks"
+            echo "storePassword=$ANDROID_KEYSTORE_PASSWORD"
+            echo "keyAlias=$ANDROID_KEY_ALIAS"
+            echo "keyPassword=$ANDROID_KEY_PASSWORD"
+          } > android/keystore/keystore.properties
+
+      - name: Build Android APK
+        run: |
+          chmod +x android/gradlew
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [ -z "$VERSION" ] || [ "$VERSION" = "$GITHUB_REF_NAME" ]; then VERSION="$(node -p "require('./package.json').version")"; fi
+          cd android
+          ./gradlew assembleRelease -PversionName="$VERSION" --no-daemon
+
+      - name: Upload Android artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: android/app/build/outputs/apk/release/*.apk
+
+  release:
+    needs: [windows, android]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-dist
+          path: release-files
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-apk
+          path: release-files
+
+      - name: Generate Android update metadata
+        run: |
+          node - <<'NODE'
+          const fs = require('fs');
+          const path = require('path');
+          const crypto = require('crypto');
+          const dir = 'release-files';
+          const apk = fs.readdirSync(dir).find((name) => name.endsWith('.apk'));
+          const version = (process.env.GITHUB_REF_NAME || 'v0.4.0').replace(/^v/, '');
+          const file = path.join(dir, apk);
+          const data = fs.readFileSync(file);
+          const sha256 = crypto.createHash('sha256').update(data).digest('hex');
+          fs.writeFileSync(path.join(dir, 'android-latest.json'), JSON.stringify({
+            version,
+            apk,
+            sha256,
+            size: data.length,
+            notes: process.env.RELEASE_NOTES || '本次更新包含稳定性改进。'
+          }, null, 2));
+          NODE
+
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
           name: XF Accelerator ${{ github.ref_name }}
           generate_release_notes: true
           files: |
-            dist/*.exe
-            dist/latest.yml
-            dist/*.blockmap
+            release-files/*.exe
+            release-files/latest.yml
+            release-files/*.blockmap
+            release-files/*.apk
+            release-files/android-latest.json

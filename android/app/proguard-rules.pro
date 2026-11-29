@@ -1,0 +1,2 @@
+-keep class com.xiaofengxfc.xfaccelerator.** { *; }
+-keep class org.yaml.snakeyaml.** { *; }

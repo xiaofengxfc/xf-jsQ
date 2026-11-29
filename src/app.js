@@ -10,7 +10,7 @@ import { backupSystemProxy, clearSystemProxy, getSystemProxy, setSystemProxy } f
 import { browseForExecutable, launchSteam, resolveSteamRoot, steamInfo } from "./steam.js";
 import { detectAllGames, detectGame, gameBrowseFilter, gameProfile, getGame, launchGame, validateGamePath } from "./games.js";
 
-const APP_VERSION = "0.3.0";
+const APP_VERSION = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, "package.json"), "utf8")).version;
 const DATA_DIR = process.env.XF_DATA_DIR ? path.resolve(process.env.XF_DATA_DIR) : path.join(PROJECT_ROOT, "data");
 const SETTINGS_FILE = path.join(DATA_DIR, "settings.json");
 const NODES_FILE = path.join(DATA_DIR, "nodes.json");

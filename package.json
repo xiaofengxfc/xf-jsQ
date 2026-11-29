@@ -1,6 +1,6 @@
 {
   "name": "xf-accelerator",
-  "version": "0.3.0",
+  "version": "0.4.1",
   "private": true,
   "type": "module",
   "description": "基于 mihomo 内核的节点游戏加速器：游戏库、自动路径检测、自动测速选优",
@@ -12,13 +12,19 @@
     "test": "node --test test/*.test.js",
     "fetch-core": "node scripts/fetch-core.js",
     "dist:win": "electron-builder --win nsis",
-    "dist:dir": "electron-builder --win dir"
+    "dist:dir": "electron-builder --win dir",
+    "fetch-android-core": "node scripts/fetch-android-core.mjs",
+    "dist:android": "node scripts/build-android.mjs",
+    "dist:all": "npm run dist:win && npm run dist:android"
   },
   "build": {
     "appId": "com.xiaofengxfc.xfaccelerator",
     "productName": "XF Accelerator",
     "copyright": "Copyright © 2026 xiaofengxfc",
-    "directories": { "output": "dist", "buildResources": "build" },
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
     "asar": false,
     "files": [
       "electron/**/*",
@@ -27,10 +33,24 @@
       "package.json"
     ],
     "extraResources": [
-      { "from": "core", "to": "core", "filter": ["mihomo.exe", "wintun.dll"] }
+      {
+        "from": "core",
+        "to": "core",
+        "filter": [
+          "mihomo.exe",
+          "wintun.dll"
+        ]
+      }
     ],
     "win": {
-      "target": [{ "target": "nsis", "arch": ["x64"] }],
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
       "icon": "build/icon.ico"
     },
     "nsis": {
@@ -43,7 +63,11 @@
       "artifactName": "XF-Accelerator-Setup-${version}.${ext}"
     },
     "publish": [
-      { "provider": "github", "owner": "xiaofengxfc", "repo": "xf-jsQ" }
+      {
+        "provider": "github",
+        "owner": "xiaofengxfc",
+        "repo": "xf-jsQ"
+      }
     ]
   },
   "dependencies": {

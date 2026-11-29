@@ -7,3 +7,12 @@ shots/
 *.log
 _sub_raw.txt
 dist/
+android/.gradle/
+android/.idea/
+android/.kotlin/
+android/build/
+android/app/build/
+android/app/.cxx/
+android/local.properties
+android/keystore/
+android/app/src/main/jniLibs/arm64-v8a/libmihomo.so

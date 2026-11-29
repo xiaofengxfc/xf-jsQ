@@ -40,7 +40,33 @@
 npm run dist:win
 ```
 
-生成 `dist/XF-Accelerator-Setup-0.3.0.exe`。安装包内置 mihomo 内核，启动时自动检查 GitHub Releases；有新版本时弹窗展示 release notes，点「下载应用」后自动安装并重启，更新完成后再展示一次介绍。检测和下载更新时，如果全局代理已连接，会走本机 7890 端口。
+生成 `dist/XF-Accelerator-Setup-0.4.1.exe`。安装包内置 mihomo 内核，启动时自动检查 GitHub Releases；有新版本时弹窗展示 release notes，按钮从左到右是「稍后更新」「下载应用」。点「下载应用」后静默安装并自动重启，重启后展示一次新版本介绍。检测和下载更新时，如果全局代理已连接，会走本机代理端口；连接代理后如果之前检测失败，会立即重试。
+
+## Android 客户端
+
+安卓端是独立原生客户端（Kotlin + WebView + mihomo Android 内核 + VpnService），支持订阅导入、节点测速、手动/自动选节点和全局加速。
+
+```bash
+npm run fetch-android-core   # 下载 mihomo Android 内核到 jniLibs
+npm run dist:android         # 生成 release APK
+```
+
+产物：`android/app/build/outputs/apk/release/app-release.apk`（arm64-v8a，Android 8.0+）。
+
+自动更新流程与桌面端一致：启动后检测 GitHub Release，弹窗展示更新介绍，底部左侧「稍后更新」、右侧「下载应用」。下载完成后先检查「安装未知应用」权限：没有权限时弹窗引导去系统设置；允许后拉起系统安装器覆盖安装，安装完成再次打开客户端会展示新版本介绍。
+
+当前仓库如果是私有的，匿名请求读不到 Release：可以在客户端「设置 → GitHub Token」里填一个只读 Token；公开仓库不需要填。
+
+## 自动更新与发布
+
+推送 `v0.4.1` 这类 tag 会触发 `.github/workflows/release.yml`，同时构建 Windows NSIS 安装包和 Android APK，并把以下文件发布到同一个 GitHub Release：
+
+- `XF-Accelerator-Setup-0.4.1.exe` + `latest.yml` + blockmap（electron-updater 使用）
+- `app-release.apk`（Android 客户端使用）
+
+Windows 端使用 electron-updater 的 GitHub provider；Android 端直接请求 GitHub Releases API。两端都会在全局代理连接后重试检测，避免进入程序时没有 VPN、连不上 GitHub 的情况。
+
+发布前需要在仓库 `Settings → Secrets and variables → Actions` 配置 Android 签名：`ANDROID_KEYSTORE_BASE64`（keystore 文件的 Base64）、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`。keystore 本身不提交到仓库。
 
 ## 游戏列表
 
@@ -83,6 +109,7 @@ src/core.js          内核下载/启动/停止、API 封装
 src/latency.js       TCP 探测、代理延迟、自动选路
 src/app.js           应用状态机
 src/server.js        REST API + 静态文件
+android/             Android 客户端（Kotlin + VpnService + mihomo 内核）
 test/                单元测试
 ```
 
