@@ -34,6 +34,22 @@ export function corePath() {
   return candidates.find((candidate) => fs.existsSync(candidate)) || null;
 }
 
+function findMihomoExe(rootDir) {
+  const queue = [rootDir];
+  while (queue.length > 0) {
+    const current = queue.shift();
+    for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+      const full = path.join(current, entry.name);
+      if (entry.isDirectory()) {
+        queue.push(full);
+      } else if (entry.isFile() && /^mihomo[^/\\]*\.exe$/i.test(entry.name)) {
+        return full;
+      }
+    }
+  }
+  return null;
+}
+
 export async function ensureCore(log = () => {}) {
   const existing = corePath();
   if (existing) return existing;
@@ -47,11 +63,12 @@ export async function ensureCore(log = () => {}) {
   fs.writeFileSync(zipPath, Buffer.from(await response.arrayBuffer()));
   const result = spawnSync("powershell", ["-NoProfile", "-Command", "Expand-Archive -LiteralPath '" + zipPath + "' -DestinationPath '" + dir + "' -Force"], { encoding: "utf8", windowsHide: true, timeout: 120000 });
   if (result.status !== 0) throw new Error("内核解压失败: " + (result.stderr || result.stdout));
-  const downloaded = fs.readdirSync(dir).find((name) => name.startsWith("mihomo") && name.endsWith(".exe"));
+  const downloaded = findMihomoExe(dir);
   if (!downloaded) throw new Error("内核解压后没有找到 mihomo.exe");
-  fs.renameSync(path.join(dir, downloaded), path.join(dir, "mihomo.exe"));
+  const target = path.join(dir, "mihomo.exe");
+  if (downloaded !== target) fs.copyFileSync(downloaded, target);
   fs.rmSync(zipPath, { force: true });
-  return path.join(dir, "mihomo.exe");
+  return target;
 }
 
 export async function ensureGeoData(dataDir = path.join(PROJECT_ROOT, "data"), log = () => {}) {
