@@ -1,0 +1,8 @@
+node_modules/
+core/*.zip
+core/*.exe
+core/*.dll
+data/
+shots/
+*.log
+_sub_raw.txt

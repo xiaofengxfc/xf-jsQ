@@ -1,0 +1,269 @@
+import { spawn, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import YAML from "yaml";
+
+export const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const CORE_VERSION = "1.19.34";
+
+let adminCache = null;
+
+export function isAdmin() {
+  if (adminCache !== null) return adminCache;
+  const result = spawnSync(
+    "powershell",
+    ["-NoProfile", "-NonInteractive", "-Command", "([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)"],
+    { encoding: "utf8", windowsHide: true, timeout: 15000 }
+  );
+  adminCache = String(result.stdout || "").trim().toLowerCase() === "true";
+  return adminCache;
+}
+
+export function corePath() {
+  const candidates = [
+    path.join(PROJECT_ROOT, "core", "mihomo.exe"),
+    path.join(PROJECT_ROOT, "core", "mihomo"),
+    path.join(PROJECT_ROOT, "core", "mihomo-windows-amd64-compatible.exe"),
+  ];
+  return candidates.find((candidate) => fs.existsSync(candidate)) || null;
+}
+
+export async function ensureCore(log = () => {}) {
+  const existing = corePath();
+  if (existing) return existing;
+  const dir = path.join(PROJECT_ROOT, "core");
+  fs.mkdirSync(dir, { recursive: true });
+  const zipPath = path.join(dir, "mihomo.zip");
+  const url = "https://github.com/MetaCubeX/mihomo/releases/download/v" + CORE_VERSION + "/mihomo-windows-amd64-compatible-v" + CORE_VERSION + ".zip";
+  log("下载 mihomo 内核: " + url);
+  const response = await fetch(url, { signal: AbortSignal.timeout(300000) });
+  if (!response.ok) throw new Error("内核下载失败: HTTP " + response.status);
+  fs.writeFileSync(zipPath, Buffer.from(await response.arrayBuffer()));
+  const result = spawnSync("powershell", ["-NoProfile", "-Command", "Expand-Archive -LiteralPath '" + zipPath + "' -DestinationPath '" + dir + "' -Force"], { encoding: "utf8", windowsHide: true, timeout: 120000 });
+  if (result.status !== 0) throw new Error("内核解压失败: " + (result.stderr || result.stdout));
+  const downloaded = fs.readdirSync(dir).find((name) => name.startsWith("mihomo") && name.endsWith(".exe"));
+  if (!downloaded) throw new Error("内核解压后没有找到 mihomo.exe");
+  fs.renameSync(path.join(dir, downloaded), path.join(dir, "mihomo.exe"));
+  fs.rmSync(zipPath, { force: true });
+  return path.join(dir, "mihomo.exe");
+}
+
+export async function ensureGeoData(dataDir = path.join(PROJECT_ROOT, "data"), log = () => {}) {
+  const target = path.join(dataDir, "geoip.metadb");
+  try {
+    if (fs.existsSync(target) && fs.statSync(target).size > 1000000) return target;
+  } catch {}
+  fs.mkdirSync(dataDir, { recursive: true });
+  const urls = [
+    "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.metadb",
+    "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.metadb",
+  ];
+  for (const url of urls) {
+    try {
+      log("下载 GeoIP 数据库: " + url);
+      const response = await fetch(url, { signal: AbortSignal.timeout(180000) });
+      if (!response.ok) throw new Error("HTTP " + response.status);
+      fs.writeFileSync(target, Buffer.from(await response.arrayBuffer()));
+      log("GeoIP 数据库就绪");
+      return target;
+    } catch (error) {
+      log("GeoIP 下载失败: " + error.message);
+    }
+  }
+  throw new Error("GeoIP 数据库下载失败，请手动下载 geoip.metadb 放到 data 目录");
+}
+
+export async function ensureWintun(log = () => {}) {
+  const target = path.join(PROJECT_ROOT, "core", "wintun.dll");
+  if (fs.existsSync(target)) return target;
+  const dir = path.join(PROJECT_ROOT, "core");
+  const zipPath = path.join(dir, "wintun.zip");
+  const extractDir = path.join(dir, "wintun-temp");
+  log("下载 Wintun 驱动（TUN 模式需要）");
+  const response = await fetch("https://www.wintun.net/builds/wintun-0.14.1.zip", { signal: AbortSignal.timeout(180000) });
+  if (!response.ok) throw new Error("Wintun 下载失败: HTTP " + response.status);
+  fs.writeFileSync(zipPath, Buffer.from(await response.arrayBuffer()));
+  fs.rmSync(extractDir, { recursive: true, force: true });
+  const result = spawnSync("powershell", ["-NoProfile", "-Command", "Expand-Archive -LiteralPath '" + zipPath + "' -DestinationPath '" + extractDir + "' -Force"], { encoding: "utf8", windowsHide: true, timeout: 120000 });
+  if (result.status !== 0) throw new Error("Wintun 解压失败: " + (result.stderr || result.stdout));
+  const source = path.join(extractDir, "wintun", "bin", "amd64", "wintun.dll");
+  if (!fs.existsSync(source)) throw new Error("Wintun 压缩包结构异常");
+  fs.copyFileSync(source, target);
+  fs.rmSync(zipPath, { force: true });
+  fs.rmSync(extractDir, { recursive: true, force: true });
+  log("Wintun 驱动就绪");
+  return target;
+}
+
+export class MihomoCore {
+  constructor(options = {}) {
+    this.dataDir = options.dataDir || path.join(PROJECT_ROOT, "data");
+    this.exe = options.exe || corePath();
+    this.child = null;
+    this.port = 9090;
+    this.secret = "";
+    this.logs = [];
+    this.logStream = null;
+    this.startedAt = null;
+    this.mode = null;
+    this.configPath = null;
+    fs.mkdirSync(this.dataDir, { recursive: true });
+  }
+
+  get running() {
+    return Boolean(this.child && this.child.exitCode === null && !this.child.killed);
+  }
+
+  get pid() {
+    return this.child?.pid || null;
+  }
+
+  pushLog(line, level = "core") {
+    let text = String(line).trimEnd();
+    const match = text.match(/level=(\w+)\s+msg="(.*)"$/);
+    if (match) text = "[" + match[1] + "] " + match[2];
+    const entry = { time: new Date().toISOString(), level, line: text };
+    if (!entry.line) return;
+    this.logs.push(entry);
+    if (this.logs.length > 600) this.logs.splice(0, this.logs.length - 600);
+    if (this.logStream) this.logStream.write("[" + entry.time + "] " + entry.line + "\n");
+  }
+
+  async start(config, options = {}) {
+    if (!this.exe || !fs.existsSync(this.exe)) {
+      this.exe = await ensureCore((line) => this.pushLog(line, "info"));
+    }
+    if (options.mode === "tun" && !isAdmin()) {
+      const error = new Error("TUN 模式需要管理员权限，请用「管理员启动」重新打开控制台");
+      error.code = "ELEVATION_REQUIRED";
+      throw error;
+    }
+    await ensureGeoData(this.dataDir, (line) => this.pushLog(line, "info"));
+    if (options.mode === "tun") await ensureWintun((line) => this.pushLog(line, "info"));
+    await this.stop();
+    this.port = Number(config["external-controller"]?.split(":")[1]) || 9090;
+    this.secret = config.secret || "";
+    this.mode = options.mode || "system";
+    this.configPath = path.join(this.dataDir, "config.yaml");
+    fs.writeFileSync(this.configPath, YAML.stringify(config, { lineWidth: 0 }), "utf8");
+    this.logStream = fs.createWriteStream(path.join(this.dataDir, "core.log"), { flags: "a" });
+    this.pushLog("启动内核: " + this.exe + " (mode=" + this.mode + ")");
+    const child = spawn(this.exe, ["-d", this.dataDir, "-f", this.configPath], {
+      cwd: PROJECT_ROOT,
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    this.child = child;
+    this.startedAt = Date.now();
+    child.stdout.on("data", (chunk) => String(chunk).split(/\r?\n/).forEach((line) => this.pushLog(line)));
+    child.stderr.on("data", (chunk) => String(chunk).split(/\r?\n/).forEach((line) => this.pushLog(line, "stderr")));
+    child.on("exit", (code, signal) => {
+      this.pushLog("内核退出 code=" + code + " signal=" + signal, code === 0 ? "info" : "error");
+      this.child = null;
+      this.startedAt = null;
+      if (this.logStream) {
+        this.logStream.end();
+        this.logStream = null;
+      }
+    });
+    try {
+      await this.waitReady(options.timeout ?? 20000);
+    } catch (error) {
+      const tail = this.logs.slice(-8).map((item) => item.line).join(" | ");
+      await this.stop();
+      throw new Error("内核启动失败: " + error.message + (tail ? "（" + tail + "）" : ""));
+    }
+    this.pushLog("内核就绪，控制端口 127.0.0.1:" + this.port);
+    return this;
+  }
+
+  async waitReady(timeout = 20000) {
+    const deadline = Date.now() + timeout;
+    let lastError = null;
+    while (Date.now() < deadline) {
+      if (!this.running) throw new Error("进程已退出");
+      try {
+        await this.request("/version", { timeout: 2000 });
+        return true;
+      } catch (error) {
+        lastError = error;
+        await new Promise((resolve) => setTimeout(resolve, 300));
+      }
+    }
+    throw new Error("等待 API 超时" + (lastError ? ": " + lastError.message : ""));
+  }
+
+  async stop() {
+    const child = this.child;
+    if (!child) return;
+    this.pushLog("停止内核 pid=" + child.pid, "info");
+    try {
+      spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
+    } catch {
+      try { child.kill("SIGKILL"); } catch {}
+    }
+    await new Promise((resolve) => {
+      if (child.exitCode !== null) return resolve();
+      const timer = setTimeout(resolve, 3000);
+      child.once("exit", () => { clearTimeout(timer); resolve(); });
+    });
+    this.child = null;
+    this.startedAt = null;
+    if (this.logStream) {
+      this.logStream.end();
+      this.logStream = null;
+    }
+  }
+
+  async request(endpoint, options = {}) {
+    const response = await fetch("http://127.0.0.1:" + this.port + endpoint, {
+      method: options.method || "GET",
+      headers: {
+        Authorization: "Bearer " + this.secret,
+        "Content-Type": "application/json",
+        ...(options.headers || {}),
+      },
+      body: options.body ? JSON.stringify(options.body) : undefined,
+      signal: AbortSignal.timeout(options.timeout ?? 8000),
+    });
+    const text = await response.text();
+    let payload = null;
+    try { payload = text ? JSON.parse(text) : null; } catch { payload = text; }
+    if (!response.ok) {
+      const message = payload?.message || payload?.error || ("HTTP " + response.status);
+      throw new Error(message);
+    }
+    return payload;
+  }
+
+  version() {
+    return this.request("/version", { timeout: 3000 });
+  }
+
+  proxies() {
+    return this.request("/proxies");
+  }
+
+  async proxyDelay(name, url, timeout = 3000) {
+    const endpoint = "/proxies/" + encodeURIComponent(name) + "/delay?url=" + encodeURIComponent(url) + "&timeout=" + timeout;
+    const payload = await this.request(endpoint, { timeout: timeout + 4000 });
+    if (!payload || typeof payload.delay !== "number" || payload.delay <= 0) throw new Error("无效延迟");
+    return payload.delay;
+  }
+
+  async select(group, name) {
+    await this.request("/proxies/" + encodeURIComponent(group), { method: "PUT", body: { name } });
+  }
+
+  async selection(group) {
+    const payload = await this.request("/proxies/" + encodeURIComponent(group), { timeout: 3000 });
+    return payload?.now || null;
+  }
+
+  async connectionCount() {
+    const payload = await this.request("/connections", { timeout: 3000 });
+    const list = payload?.connections;
+    return Array.isArray(list) ? list.length : 0;
+  }
+}

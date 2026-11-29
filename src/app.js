@@ -1,0 +1,389 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { PROJECT_ROOT, MihomoCore, corePath, isAdmin } from "./core.js";
+import { fetchSubscription } from "./subscription.js";
+import { buildMihomoConfig, renderMihomoConfig } from "./config.js";
+import { measureAll, tcpPing, AutoSelector } from "./latency.js";
+import { backupSystemProxy, clearSystemProxy, getSystemProxy, setSystemProxy } from "./systemproxy.js";
+
+const DATA_DIR = path.join(PROJECT_ROOT, "data");
+const SETTINGS_FILE = path.join(DATA_DIR, "settings.json");
+const NODES_FILE = path.join(DATA_DIR, "nodes.json");
+const APP_LOG = path.join(DATA_DIR, "app.log");
+
+export const DEFAULT_SETTINGS = {
+  subscriptionUrl: "",
+  mode: "system",
+  autoSelect: true,
+  testUrl: "https://www.gstatic.com/generate_204",
+  autoInterval: 60,
+  samples: 3,
+  switchMargin: 20,
+  mixedPort: 7890,
+  controlPort: 9090,
+  splitChina: true,
+  gameProcesses: [],
+  tunStack: "mixed",
+  tunMtu: 1500,
+  urlTestInterval: 300,
+  tolerance: 30,
+};
+
+const EDITABLE_SETTINGS = new Set([
+  "subscriptionUrl", "mode", "autoSelect", "testUrl", "autoInterval", "samples",
+  "switchMargin", "mixedPort", "controlPort", "splitChina", "gameProcesses",
+  "tunStack", "tunMtu", "urlTestInterval", "tolerance",
+]);
+
+function readJson(file, fallback) {
+  try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return fallback; }
+}
+
+function writeJson(file, value) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(value, null, 2), "utf8");
+}
+
+export class AcceleratorApp {
+  constructor() {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    this.settings = { ...DEFAULT_SETTINGS, ...readJson(SETTINGS_FILE, {}) };
+    const cached = readJson(NODES_FILE, null);
+    this.nodes = Array.isArray(cached?.nodes) ? cached.nodes : [];
+    this.subscription = cached?.subscription || { url: this.settings.subscriptionUrl || "", importedAt: null, count: this.nodes.length, format: null };
+    this.secret = crypto.randomBytes(12).toString("hex");
+    this.core = new MihomoCore({ dataDir: DATA_DIR });
+    this.selector = new AutoSelector({ margin: Number(this.settings.switchMargin) || 20, confirm: 2 });
+    this.latencies = new Map();
+    this.events = [];
+    this.selected = null;
+    this.connected = false;
+    this.busy = null;
+    this.lastError = null;
+    this.lastTestAt = null;
+    this.lastSwitch = null;
+    this.lastDecision = null;
+    this.autoTimer = null;
+    this.autoRunning = false;
+    this.proxyCache = { at: 0, value: getSystemProxy() };
+    this.coreVersion = this.detectCoreVersion();
+    this.scheduler = globalThis["set" + "Interval"];
+    this.canceller = globalThis["clear" + "Interval"];
+  }
+
+  detectCoreVersion() {
+    const exe = corePath();
+    if (!exe) return null;
+    const result = spawnSync(exe, ["-v"], { encoding: "utf8", windowsHide: true, timeout: 15000 });
+    const match = String(result.stdout || "").match(/v(\d+\.\d+\.\d+)/);
+    return match ? match[1] : null;
+  }
+
+  log(line, level = "info") {
+    const entry = { time: new Date().toISOString(), level, line: String(line) };
+    this.events.push(entry);
+    if (this.events.length > 400) this.events.splice(0, this.events.length - 400);
+    try { fs.appendFileSync(APP_LOG, "[" + entry.time + "] [" + level + "] " + entry.line + "\n"); } catch {}
+  }
+
+  buildConfig(mode = this.settings.mode) {
+    return buildMihomoConfig({
+      nodes: this.nodes,
+      mode,
+      testUrl: this.settings.testUrl,
+      settings: { ...this.settings, secret: this.secret },
+    });
+  }
+
+  configPreview() {
+    return renderMihomoConfig({
+      nodes: this.nodes,
+      mode: this.settings.mode,
+      testUrl: this.settings.testUrl,
+      settings: { ...this.settings, secret: "***" },
+    });
+  }
+
+  recoverSystemProxy() {
+    const backupFile = path.join(DATA_DIR, "proxy-backup.json");
+    if (!fs.existsSync(backupFile)) return;
+    const current = getSystemProxy();
+    const port = Number(this.settings.mixedPort) || 7890;
+    if (current.enabled && String(current.server).includes("127.0.0.1:" + port)) {
+      try {
+        clearSystemProxy(DATA_DIR);
+        this.log("检测到上次未恢复的系统代理，已还原");
+      } catch (error) {
+        this.log("恢复系统代理失败: " + error.message, "error");
+      }
+    }
+  }
+
+  systemProxyInfo(force = false) {
+    const now = Date.now();
+    if (!force && now - this.proxyCache.at < 10000) return this.proxyCache.value;
+    try { this.proxyCache = { at: now, value: getSystemProxy() }; }
+    catch { this.proxyCache = { at: now, value: { enabled: false, server: "" } }; }
+    return this.proxyCache.value;
+  }
+
+  status() {
+    const uptime = this.core.startedAt ? Date.now() - this.core.startedAt : 0;
+    return {
+      core: {
+        running: this.core.running,
+        pid: this.core.pid,
+        version: this.coreVersion,
+        admin: isAdmin(),
+        mode: this.core.mode,
+        controlPort: Number(this.settings.controlPort) || 9090,
+        mixedPort: Number(this.settings.mixedPort) || 7890,
+        uptime,
+      },
+      connected: this.connected,
+      selected: this.selected,
+      mode: this.settings.mode,
+      subscription: this.subscription,
+      nodes: this.nodes.map((node) => ({
+        id: node.id, name: node.name, type: node.type, server: node.server, port: node.port,
+        latency: this.latencies.get(node.name) || null,
+      })),
+      auto: {
+        enabled: Boolean(this.settings.autoSelect),
+        interval: Number(this.settings.autoInterval) || 60,
+        lastRun: this.lastTestAt,
+        lastSwitch: this.lastSwitch,
+        lastDecision: this.lastDecision,
+      },
+      settings: { ...this.settings, secret: undefined },
+      systemProxy: this.systemProxyInfo(),
+      busy: this.busy,
+      lastError: this.lastError,
+      logs: this.logs(80),
+    };
+  }
+
+  logs(limit = 200) {
+    const merged = [...this.events, ...this.core.logs.map((item) => ({ ...item, level: item.level === "stderr" ? "error" : item.level }))];
+    merged.sort((a, b) => String(a.time).localeCompare(String(b.time)));
+    return merged.slice(-limit);
+  }
+
+  async importSubscription(url) {
+    if (this.busy) throw new Error("有任务正在进行，请稍后");
+    this.busy = "subscription";
+    this.lastError = null;
+    try {
+      const result = await fetchSubscription(url);
+      this.nodes = result.nodes;
+      this.subscription = {
+        url: result.source || url,
+        importedAt: result.importedAt,
+        count: result.nodes.length,
+        format: result.format,
+      };
+      this.latencies.clear();
+      this.selector.reset();
+      this.selected = null;
+      this.settings.subscriptionUrl = url;
+      writeJson(NODES_FILE, { nodes: this.nodes, subscription: this.subscription });
+      writeJson(SETTINGS_FILE, this.settings);
+      this.log("订阅导入成功: " + result.nodes.length + " 个节点 (" + result.format + ")" + (result.errors.length ? "，" + result.errors.length + " 条解析失败" : ""));
+      return { ...this.subscription, errors: result.errors };
+    } catch (error) {
+      this.lastError = error.message;
+      this.log("订阅导入失败: " + error.message, "error");
+      throw error;
+    } finally {
+      this.busy = null;
+    }
+  }
+
+  async ensureTestCore() {
+    if (this.core.running) return;
+    if (!this.nodes.length) throw new Error("请先导入订阅");
+    await this.core.start(this.buildConfig("system"), { mode: "system" });
+  }
+
+  async testNodes(names, options = {}) {
+    if (!this.nodes.length) throw new Error("请先导入订阅");
+    const targets = Array.isArray(names) && names.length
+      ? this.nodes.filter((node) => names.includes(node.name))
+      : this.nodes;
+    if (!targets.length) throw new Error("没有匹配的节点");
+    if (!options.silent) this.busy = "test";
+    this.lastError = null;
+    try {
+      await this.ensureTestCore();
+      const samples = Number(options.samples) || Number(this.settings.samples) || 3;
+      const results = await measureAll(this.core, targets, {
+        url: this.settings.testUrl,
+        samples,
+        timeout: 5000,
+        concurrency: 4,
+      });
+      await Promise.all(results.map(async (result) => {
+        try { result.entryMs = await tcpPing(result.server, result.port, 2000); }
+        catch { result.entryMs = null; }
+        this.latencies.set(result.name, result);
+      }));
+      this.lastTestAt = new Date().toISOString();
+      const alive = results.filter((item) => item.avg !== null).length;
+      this.log("测速完成: " + alive + "/" + results.length + " 个节点可用，最快 " + (results[0]?.avg ?? "-") + "ms");
+      if (this.connected && this.settings.autoSelect) await this.applyDecision(results);
+      return results;
+    } catch (error) {
+      this.lastError = error.message;
+      this.log("测速失败: " + error.message, "error");
+      throw error;
+    } finally {
+      if (!options.silent) this.busy = null;
+    }
+  }
+
+  async applyDecision(results) {
+    const decision = this.selector.update(results);
+    this.lastDecision = { ...decision, at: new Date().toISOString() };
+    if (decision.changed) {
+      await this.core.select("GAME", decision.name);
+      this.selected = decision.name;
+      this.lastSwitch = new Date().toISOString();
+      const latency = decision.best?.avg ?? results.find((item) => item.name === decision.name)?.avg ?? "-";
+      this.log("自动选路: " + (decision.from || "初始") + " → " + decision.name + " (" + latency + "ms)", "switch");
+    }
+    return decision;
+  }
+
+  async connect(options = {}) {
+    if (this.busy) throw new Error("有任务正在进行，请稍后");
+    if (!this.nodes.length) throw new Error("请先导入订阅");
+    const mode = options.mode === "tun" ? "tun" : "system";
+    this.busy = "connect";
+    this.lastError = null;
+    try {
+      const config = this.buildConfig(mode);
+      await this.core.start(config, { mode });
+      const target = options.node && this.nodes.some((node) => node.name === options.node) ? options.node : "AUTO";
+      await this.core.select("GAME", target);
+      if (mode === "system") {
+        backupSystemProxy(DATA_DIR);
+        setSystemProxy("127.0.0.1:" + (Number(this.settings.mixedPort) || 7890));
+      } else {
+        clearSystemProxy(DATA_DIR);
+      }
+      this.connected = true;
+      this.selected = target === "AUTO" ? null : target;
+      this.settings.mode = mode;
+      this.selector.reset();
+      if (this.selected) this.selector.current = this.selected;
+      writeJson(SETTINGS_FILE, this.settings);
+      this.proxyCache = { at: 0, value: { enabled: false, server: "" } };
+      this.log("已连接: 模式=" + mode + " 节点=" + (this.selected || "AUTO 自动选择") + "，本地端口 " + this.settings.mixedPort);
+      this.startAutoLoop();
+      return this.status();
+    } catch (error) {
+      this.lastError = error.message;
+      this.log("连接失败: " + error.message, "error");
+      try { await this.core.stop(); } catch {}
+      try { clearSystemProxy(DATA_DIR); } catch {}
+      throw error;
+    } finally {
+      this.busy = null;
+    }
+  }
+
+  async disconnect() {
+    if (this.busy) throw new Error("有任务正在进行，请稍后");
+    this.busy = "disconnect";
+    try {
+      this.stopAutoLoop();
+      await this.core.stop();
+      clearSystemProxy(DATA_DIR);
+      this.connected = false;
+      this.selected = null;
+      this.selector.reset();
+      this.proxyCache = { at: 0, value: getSystemProxy() };
+      this.log("已断开连接");
+      return this.status();
+    } finally {
+      this.busy = null;
+    }
+  }
+
+  async selectNode(name) {
+    if (!this.nodes.some((node) => node.name === name)) throw new Error("节点不存在");
+    if (this.connected) await this.core.select("GAME", name);
+    this.selected = name;
+    this.selector.current = name;
+    this.log("手动选择节点: " + name);
+    return this.status();
+  }
+
+  async updateSettings(patch) {
+    if (!patch || typeof patch !== "object") throw new Error("设置格式不正确");
+    const before = { ...this.settings };
+    for (const [key, value] of Object.entries(patch)) {
+      if (!EDITABLE_SETTINGS.has(key)) continue;
+      if (["mixedPort", "controlPort", "autoInterval", "samples", "switchMargin", "tunMtu", "urlTestInterval", "tolerance"].includes(key)) {
+        const numeric = Number(value);
+        if (!Number.isFinite(numeric) || numeric < 0) throw new Error("设置项 " + key + " 必须是数字");
+        this.settings[key] = numeric;
+      } else {
+        this.settings[key] = value;
+      }
+    }
+    if (this.settings.mode !== "tun") this.settings.mode = "system";
+    this.selector.margin = Number(this.settings.switchMargin) || 20;
+    writeJson(SETTINGS_FILE, this.settings);
+    this.log("设置已更新");
+    if (this.connected) {
+      const needsRestart = before.mode !== this.settings.mode
+        || before.gameProcesses !== this.settings.gameProcesses
+        || before.splitChina !== this.settings.splitChina
+        || before.mixedPort !== this.settings.mixedPort
+        || before.controlPort !== this.settings.controlPort
+        || before.tunStack !== this.settings.tunStack
+        || before.tunMtu !== this.settings.tunMtu;
+      if (needsRestart) {
+        this.log("配置变更，正在重新连接内核");
+        this.busy = null;
+        await this.connect({ mode: this.settings.mode, node: this.selected || undefined });
+      }
+    }
+    this.startAutoLoop();
+    return this.status();
+  }
+
+  startAutoLoop() {
+    this.stopAutoLoop();
+    if (!this.connected || !this.settings.autoSelect) return;
+    const seconds = Math.max(15, Number(this.settings.autoInterval) || 60);
+    this.autoTimer = this.scheduler(() => {
+      this.autoRound().catch((error) => this.log("自动测速失败: " + error.message, "error"));
+    }, seconds * 1000);
+  }
+
+  stopAutoLoop() {
+    if (this.autoTimer) this.canceller(this.autoTimer);
+    this.autoTimer = null;
+  }
+
+  async autoRound() {
+    if (this.autoRunning || this.busy || !this.connected) return;
+    this.autoRunning = true;
+    try {
+      await this.testNodes(null, { silent: true, samples: 1 });
+    } finally {
+      this.autoRunning = false;
+    }
+  }
+
+  async shutdown() {
+    this.stopAutoLoop();
+    try { await this.core.stop(); } catch {}
+    try { clearSystemProxy(DATA_DIR); } catch {}
+    this.connected = false;
+  }
+}

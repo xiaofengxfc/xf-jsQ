@@ -1,0 +1,126 @@
+import net from "node:net";
+
+export function tcpPing(host, port, timeout = 3000) {
+  return new Promise((resolve, reject) => {
+    const started = performance.now();
+    const socket = net.connect({ host, port });
+    let settled = false;
+    const finish = (error) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      if (error) reject(error);
+      else resolve(Math.round(performance.now() - started));
+    };
+    socket.setTimeout(timeout);
+    socket.once("connect", () => finish(null));
+    socket.once("timeout", () => finish(new Error("TCP 连接超时")));
+    socket.once("error", (error) => finish(error));
+  });
+}
+
+function stats(values, failures, samples) {
+  if (!values.length) {
+    return { min: null, avg: null, max: null, jitter: null, loss: 1, score: Number.POSITIVE_INFINITY };
+  }
+  const min = Math.min(...values);
+  const max = Math.max(...values);
+  const avg = Math.round(values.reduce((sum, value) => sum + value, 0) / values.length);
+  let jitter = 0;
+  if (values.length > 1) {
+    let total = 0;
+    for (let index = 1; index < values.length; index += 1) total += Math.abs(values[index] - values[index - 1]);
+    jitter = Math.round(total / (values.length - 1));
+  }
+  return {
+    min,
+    avg,
+    max,
+    jitter,
+    loss: Number((failures / samples).toFixed(2)),
+    score: Math.round(avg + jitter * 1.5 + (failures / samples) * 800),
+  };
+}
+
+export async function measureNode(core, node, options = {}) {
+  const samples = Math.max(1, Number(options.samples) || 3);
+  const url = options.url || "https://www.gstatic.com/generate_204";
+  const timeout = Number(options.timeout) || 5000;
+  const values = [];
+  let failures = 0;
+  for (let index = 0; index < samples; index += 1) {
+    try {
+      values.push(await core.proxyDelay(node.name, url, timeout));
+    } catch {
+      failures += 1;
+    }
+  }
+  const result = stats(values, failures, samples);
+  return { name: node.name, type: node.type, server: node.server, port: node.port, samples, ...result };
+}
+
+export async function measureAll(core, nodes, options = {}) {
+  const concurrency = Math.max(1, Number(options.concurrency) || 4);
+  const queue = [...nodes];
+  const results = [];
+  const worker = async () => {
+    while (queue.length) {
+      const node = queue.shift();
+      if (!node) return;
+      try {
+        results.push(await measureNode(core, node, options));
+      } catch (error) {
+        results.push({ name: node.name, type: node.type, server: node.server, port: node.port, samples: options.samples || 3, min: null, avg: null, max: null, jitter: null, loss: 1, score: Number.POSITIVE_INFINITY, error: error.message });
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, nodes.length) }, worker));
+  results.sort((a, b) => a.score - b.score);
+  return results;
+}
+
+export class AutoSelector {
+  constructor(options = {}) {
+    this.margin = Number(options.margin) || 20;
+    this.confirm = Math.max(1, Number(options.confirm) || 2);
+    this.current = null;
+    this.candidate = null;
+  }
+
+  reset() {
+    this.current = null;
+    this.candidate = null;
+  }
+
+  update(results) {
+    const usable = results
+      .filter((item) => Number.isFinite(item.score) && item.avg !== null)
+      .sort((a, b) => a.score - b.score);
+    if (!usable.length) return { changed: false, reason: "no-data" };
+    const best = usable[0];
+    if (!this.current) {
+      this.current = best.name;
+      this.candidate = null;
+      return { changed: true, name: best.name, from: null, reason: "initial", best };
+    }
+    if (best.name === this.current) {
+      this.candidate = null;
+      return { changed: false, current: this.current, best };
+    }
+    const currentResult = usable.find((item) => item.name === this.current);
+    const gain = currentResult ? currentResult.score - best.score : Number.POSITIVE_INFINITY;
+    if (gain >= this.margin) {
+      if (this.candidate?.name === best.name) this.candidate.count += 1;
+      else this.candidate = { name: best.name, count: 1 };
+      if (this.candidate.count >= this.confirm) {
+        const from = this.current;
+        this.current = best.name;
+        this.candidate = null;
+        return { changed: true, name: best.name, from, reason: "better", gain, best };
+      }
+      return { changed: false, pending: { ...this.candidate }, best };
+    }
+    this.candidate = null;
+    return { changed: false, current: this.current, best };
+  }
+}

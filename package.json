@@ -1,0 +1,19 @@
+{
+  "name": "xf-accelerator",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "基于 mihomo 内核的游戏加速器：全协议节点、自动测速选优、TUN/系统代理双模",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node --test test/*.test.js",
+    "fetch-core": "node scripts/fetch-core.js"
+  },
+  "dependencies": {
+    "yaml": "^2.9.1"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

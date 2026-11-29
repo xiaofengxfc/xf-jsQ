@@ -1,0 +1,115 @@
+import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const PUBLIC_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "public");
+
+const MIME = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".ico": "image/x-icon",
+};
+
+async function readBody(request) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of request) {
+    size += chunk.length;
+    if (size > 2 * 1024 * 1024) throw new Error("请求体过大");
+    chunks.push(chunk);
+  }
+  if (!chunks.length) return {};
+  const text = Buffer.concat(chunks).toString("utf8");
+  try { return JSON.parse(text); } catch { throw new Error("请求体不是合法 JSON"); }
+}
+
+function sendJson(response, status, payload) {
+  const body = JSON.stringify(payload);
+  response.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    "Content-Length": Buffer.byteLength(body),
+  });
+  response.end(body);
+}
+
+function serveStatic(response, pathname) {
+  const relative = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
+  const filePath = path.resolve(PUBLIC_DIR, relative);
+  if (!filePath.startsWith(PUBLIC_DIR + path.sep)) {
+    response.writeHead(403);
+    response.end("Forbidden");
+    return;
+  }
+  fs.readFile(filePath, (error, data) => {
+    if (error) {
+      response.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+      response.end("Not found");
+      return;
+    }
+    response.writeHead(200, {
+      "Content-Type": MIME[path.extname(filePath)] || "application/octet-stream",
+      "Cache-Control": "no-store",
+      "Content-Length": data.length,
+    });
+    response.end(data);
+  });
+}
+
+export function createServer(app) {
+  return http.createServer(async (request, response) => {
+    const url = new URL(request.url, "http://127.0.0.1");
+    const pathname = url.pathname;
+    if (!pathname.startsWith("/api/")) {
+      serveStatic(response, pathname);
+      return;
+    }
+    try {
+      if (request.method === "GET" && pathname === "/api/status") {
+        return sendJson(response, 200, { ok: true, data: app.status() });
+      }
+      if (request.method === "GET" && pathname === "/api/logs") {
+        return sendJson(response, 200, { ok: true, data: app.logs(Number(url.searchParams.get("limit")) || 300) });
+      }
+      if (request.method === "GET" && pathname === "/api/config") {
+        response.writeHead(200, { "Content-Type": "text/yaml; charset=utf-8", "Cache-Control": "no-store" });
+        return response.end(app.configPreview());
+      }
+      if (request.method === "POST" && pathname === "/api/subscription") {
+        const body = await readBody(request);
+        return sendJson(response, 200, { ok: true, data: await app.importSubscription(body.url) });
+      }
+      if (request.method === "POST" && pathname === "/api/test") {
+        const body = await readBody(request);
+        return sendJson(response, 200, { ok: true, data: await app.testNodes(body.names, { samples: body.samples }) });
+      }
+      if (request.method === "POST" && pathname === "/api/connect") {
+        const body = await readBody(request);
+        return sendJson(response, 200, { ok: true, data: await app.connect({ mode: body.mode, node: body.node }) });
+      }
+      if (request.method === "POST" && pathname === "/api/disconnect") {
+        return sendJson(response, 200, { ok: true, data: await app.disconnect() });
+      }
+      if (request.method === "POST" && pathname === "/api/select") {
+        const body = await readBody(request);
+        return sendJson(response, 200, { ok: true, data: await app.selectNode(body.node) });
+      }
+      if (request.method === "POST" && pathname === "/api/settings") {
+        const body = await readBody(request);
+        return sendJson(response, 200, { ok: true, data: await app.updateSettings(body) });
+      }
+      sendJson(response, 404, { ok: false, error: "接口不存在" });
+    } catch (error) {
+      sendJson(response, error.code === "ELEVATION_REQUIRED" ? 403 : 400, {
+        ok: false,
+        error: error.message || String(error),
+        code: error.code || null,
+      });
+    }
+  });
+}
