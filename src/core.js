@@ -73,9 +73,13 @@ export async function ensureCore(log = () => {}) {
   const response = await fetch(url, { signal: AbortSignal.timeout(300000) });
   if (!response.ok) throw new Error("内核下载失败: HTTP " + response.status);
   fs.writeFileSync(zipPath, Buffer.from(await response.arrayBuffer()));
-  const result = spawnSync("powershell", ["-NoProfile", "-Command", "Expand-Archive -LiteralPath '" + zipPath + "' -DestinationPath '" + dir + "' -Force"], { encoding: "utf8", windowsHide: true, timeout: 120000 });
-  if (result.status !== 0) throw new Error("内核解压失败: " + (result.stderr || result.stdout));
-  const downloaded = findMihomoExe(dir);
+  const tarResult = spawnSync("tar", ["-xf", zipPath, "-C", dir], { encoding: "utf8", windowsHide: true, timeout: 120000 });
+  let downloaded = tarResult.status === 0 ? findMihomoExe(dir) : null;
+  if (!downloaded) {
+    const archiveResult = spawnSync("powershell", ["-NoProfile", "-Command", "Expand-Archive -LiteralPath '" + zipPath + "' -DestinationPath '" + dir + "' -Force"], { encoding: "utf8", windowsHide: true, timeout: 120000 });
+    if (archiveResult.status !== 0) throw new Error("内核解压失败: " + (archiveResult.stderr || archiveResult.stdout || tarResult.stderr || tarResult.stdout));
+    downloaded = findMihomoExe(dir);
+  }
   if (!downloaded) {
     let listing = "";
     try {
