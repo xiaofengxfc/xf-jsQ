@@ -188,12 +188,15 @@ export class MihomoCore {
     await this.stop();
     // 上一次异常退出可能留下没被回收的内核进程：它占着端口，新内核就会绑定失败，
     // 而对外只表现为"等待 API 超时"，用户看到的则是连上了却打不开网页。
-    await this.reapStaleCores();
+    const survivors = await this.reapStaleCores();
     const mixed = Number(config["mixed-port"]) || 0;
     const busy = this.busyPorts([mixed, this.controlPortOf(config), 1053]);
     if (busy.length) {
-      const error = new Error("本地端口被占用: " + busy.join("、") + "，请关闭占用该端口的程序后重试");
-      error.code = "PORT_IN_USE";
+      const reason = survivors.length
+        ? "上一次用管理员权限启动的内核还在占用 " + busy.join("、") + "，请用「管理员启动」重新打开控制台，或在任务管理器结束 mihomo.exe"
+        : "本地端口被占用: " + busy.join("、") + "，请关闭占用该端口的程序后重试";
+      const error = new Error(reason);
+      error.code = survivors.length ? "STALE_CORE_ELEVATED" : "PORT_IN_USE";
       throw error;
     }
     this.port = Number(config["external-controller"]?.split(":")[1]) || 9090;
@@ -250,17 +253,24 @@ export class MihomoCore {
     return busy;
   }
 
-  /** 结束上一次残留的内核进程（只动本程序使用的 mihomo）。 */
+  /**
+   * 结束上一次残留的内核进程（只动本程序使用的 mihomo）。
+   * 用管理员权限启动过的旧内核，普通权限的 taskkill 会 Access denied：
+   * 这时不能假装清理成功，要把进程号返回给上层，给出"请用管理员重启控制台"的提示。
+   */
   async reapStaleCores() {
     const result = spawnSync("tasklist", ["/FI", "IMAGENAME eq mihomo.exe", "/FO", "CSV", "/NH"], { encoding: "utf8", windowsHide: true, timeout: 8000 });
     const pids = [...String(result.stdout || "").matchAll(/"(mihomo\.exe)","(\d+)"/gi)].map((m) => m[2]);
     const alive = pids.filter((pid) => String(this.child?.pid || "") !== pid);
-    if (!alive.length) return;
+    if (!alive.length) return [];
     this.pushLog("清理残留内核进程: " + alive.join(","), "info");
     for (const pid of alive) {
       spawnSync("taskkill", ["/PID", pid, "/T", "/F"], { windowsHide: true, stdio: "ignore" });
     }
-    await new Promise((resolve) => setTimeout(resolve, 500));
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    const after = spawnSync("tasklist", ["/FI", "IMAGENAME eq mihomo.exe", "/FO", "CSV", "/NH"], { encoding: "utf8", windowsHide: true, timeout: 8000 });
+    const survivors = [...String(after.stdout || "").matchAll(/"(mihomo\.exe)","(\d+)"/gi)].map((m) => m[2]);
+    return survivors.filter((pid) => String(this.child?.pid || "") !== pid);
   }
 
   async waitReady(timeout = 20000) {
