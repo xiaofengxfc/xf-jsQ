@@ -3,7 +3,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const PUBLIC_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "public");
+const ROOT_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
+const PUBLIC_DIR = path.join(ROOT_DIR, "public");
+// shared/ 是两端共用的浏览器模块，手机端用的是它的构建副本。
+const SHARED_DIR = path.join(ROOT_DIR, "shared");
 
 const MIME = {
   ".html": "text/html; charset=utf-8",
@@ -39,9 +42,13 @@ function sendJson(response, status, payload) {
 }
 
 function serveStatic(response, pathname) {
-  const relative = pathname === "/" ? "index.html" : pathname === "/settings" || pathname === "/settings/" ? "settings.html" : pathname === "/proxy" || pathname === "/proxy/" ? "proxy.html" : pathname.replace(/^\/+/, "");
-  const filePath = path.resolve(PUBLIC_DIR, relative);
-  if (!filePath.startsWith(PUBLIC_DIR + path.sep)) {
+  const shared = pathname.startsWith("/shared/");
+  const baseDir = shared ? SHARED_DIR : PUBLIC_DIR;
+  const relative = shared
+    ? pathname.slice("/shared/".length)
+    : pathname === "/" ? "index.html" : pathname === "/settings" || pathname === "/settings/" ? "settings.html" : pathname === "/proxy" || pathname === "/proxy/" ? "proxy.html" : pathname.replace(/^\/+/, "");
+  const filePath = path.resolve(baseDir, relative);
+  if (!filePath.startsWith(baseDir + path.sep)) {
     response.writeHead(403);
     response.end("Forbidden");
     return;

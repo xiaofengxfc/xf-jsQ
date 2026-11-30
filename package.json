@@ -14,7 +14,8 @@
     "dist:win": "electron-builder --win nsis",
     "dist:dir": "electron-builder --win dir",
     "fetch-android-core": "node scripts/fetch-android-core.mjs",
-    "dist:android": "node scripts/build-android.mjs",
+    "sync-shared": "node scripts/sync-shared.mjs",
+    "dist:android": "npm run sync-shared && node scripts/build-android.mjs",
     "dist:all": "npm run dist:win && npm run dist:android"
   },
   "build": {
