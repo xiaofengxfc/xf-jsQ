@@ -160,7 +160,8 @@ function renderGames() {
 function renderAccelScreen(status) {
   const screen = $("#accelScreen");
   if (!screen) return;
-  const connectedNow = Boolean(status?.connected);
+  // activeGame 只有"按游戏加速"时才有值；全局代理（代理页）不该弹游戏加速页。
+  const connectedNow = Boolean(status?.connected) && Boolean(status?.activeGame);
   // 每次新连接（从未连接变为已连接）都重新展示一次全屏页。
   if (connectedNow && !state.wasConnected) state.accelDismissed = false;
   state.wasConnected = connectedNow;

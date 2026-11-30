@@ -29,6 +29,10 @@ object AppController {
         private set
     val latencies = ConcurrentHashMap<String, NodeLatency>()
 
+    /** 本次连接的范围：global 表示整机加速，game 表示只加速 gamePackages 里的应用。 */
+    @Volatile var activeScope: String = "global"
+        private set
+
     @Volatile var connected: Boolean = false
         private set
     @Volatile var connecting: Boolean = false
@@ -182,6 +186,8 @@ object AppController {
             .put("version", BuildConfig.VERSION_NAME)
             .put("connected", connected)
             .put("connecting", connecting)
+            // scope 是本次连接的运行时状态（global/game），放在顶层给界面判断用。
+            .put("scope", if (connected) activeScope else "global")
             .put("selected", selected ?: JSONObject.NULL)
             .put("busy", busy ?: JSONObject.NULL)
             .put("lastError", lastError ?: JSONObject.NULL)
@@ -200,7 +206,6 @@ object AppController {
                 JSONObject()
                     .put("autoSelect", prefs.autoSelect)
                     .put("autoInterval", prefs.autoInterval)
-                    .put("accelScope", prefs.accelScope)
                     .put("gamePackages", org.json.JSONArray(GameScanner.selected(appContext, prefs)))
                     .put("pinned", prefs.pinnedNode)
                     .put("lastTestAt", lastTestAt)
@@ -437,9 +442,10 @@ object AppController {
         }.apply { isDaemon = true }.start()
     }
 
-    fun connectVpn(tunFd: Int) {
+    fun connectVpn(tunFd: Int, scope: String = "global") {
         setBusy("connect")
         connecting = true
+        activeScope = if (scope == "game") "game" else "global"
         lastError = null
         try {
             if (nodes.isEmpty()) throw IllegalStateException("还没有导入节点订阅")
@@ -455,7 +461,7 @@ object AppController {
             connecting = false
             prefs.selectedNode = selected ?: ""
             if (selected != null) runCatching { MihomoManager.select("GAME", selected!!) }
-            log("全局加速已连接: " + (selected ?: "自动选择"))
+            log((if (activeScope == "game") "游戏加速已连接: " else "全局加速已连接: ") + (selected ?: "自动选择"))
         } catch (error: Exception) {
             stopTunnel()
             connected = false
@@ -555,7 +561,8 @@ object AppController {
         } finally {
             connected = false
             connecting = false
-            log("全局加速已断开")
+            activeScope = "global"
+            log("加速已断开")
         }
     }
 
@@ -590,8 +597,7 @@ object AppController {
     }
 
     fun updateSettings(body: JSONObject): JSONObject {
-        // 先把本次请求里的改动都解析出来，再统一校验。
-        // 之前是先处理 accelScope 再存勾选，导致“选中游戏 + 立即加速”会误报“请先勾选”。
+        // 加速范围不再是设置项：范围由连接入口决定，这里只保存“要加速哪些游戏”。
         var incomingGames: List<String>? = null
         if (body.has("gamePackages")) {
             // 兼容传数组或单个字符串两种情况，避免误判成"没勾选"。
@@ -612,24 +618,9 @@ object AppController {
             }
             incomingGames = list
         }
-        var incomingScope: String? = null
-        if (body.has("accelScope")) {
-            incomingScope = if (body.optString("accelScope") == "selected") "selected" else "all"
-        }
-
-        val effectiveGames = incomingGames ?: GameScanner.selected(appContext, prefs)
-        val effectiveScope = incomingScope ?: prefs.accelScope
-        if (effectiveScope == "selected" && effectiveGames.isEmpty()) {
-            throw IllegalStateException("请先勾选要加速的游戏")
-        }
-
         if (incomingGames != null) {
             GameScanner.saveSelection(prefs, incomingGames)
             log("已选 " + incomingGames.size + " 个游戏:" + incomingGames.joinToString(","))
-        }
-        if (incomingScope != null) {
-            prefs.accelScope = incomingScope
-            log("加速范围已切换为: " + if (incomingScope == "selected") "仅选中的游戏" else "全局加速")
         }
         if (body.has("autoSelect")) prefs.autoSelect = body.optBoolean("autoSelect", prefs.autoSelect)
         if (body.has("subscriptionUrl")) prefs.subscriptionUrl = body.optString("subscriptionUrl", prefs.subscriptionUrl)

@@ -37,40 +37,11 @@ function buildDns(settings, tunEnabled) {
   };
 }
 
-// 国内常驻域名：直连更快，也不会因为走了代理而出现区域/风控问题。
-const CHINA_DOMAINS = [
-  "cn",
-  "qq.com",
-  "tencent.com",
-  "weixin.qq.com",
-  "bilibili.com",
-  "163.com",
-  "126.net",
-  "taobao.com",
-  "tmall.com",
-  "jd.com",
-  "baidu.com",
-  "aliyun.com",
-  "alicdn.com",
-  "mi.com",
-  "huawei.com",
-  "douyin.com",
-  "zhihu.com",
-  "csdn.net",
-];
-
 function offlineRules() {
   return [
     "DOMAIN-SUFFIX,msftconnecttest.com,DIRECT",
     "DOMAIN-SUFFIX,msftncsi.com,DIRECT",
   ];
-}
-
-function chinaRules(settings) {
-  const rules = [];
-  for (const domain of CHINA_DOMAINS) rules.push("DOMAIN-SUFFIX," + domain + ",DIRECT");
-  if (settings.splitChina !== false) rules.push("GEOIP,CN,DIRECT");
-  return rules;
 }
 
 // 游戏进程白名单：选中游戏的 profile 进程优先，其次用户在设置里自定义的进程。
@@ -80,46 +51,31 @@ function profileProcesses(profile, settings) {
   return [...new Set([...fromProfile, ...fromSettings].map((name) => String(name || "").trim()).filter(Boolean))];
 }
 
+/**
+ * 规则由"从哪个页面点的加速"决定，不再由设置项决定：
+ * - 代理页 / 控制中心磁贴：globalProxy=true，除私网外全部走 GAME；
+ * - 游戏页：只把该游戏的进程与域名送进 GAME，其余一律 DIRECT。
+ * 之前游戏页也用 MATCH,GAME 收尾，等于非游戏流量一起被代理，
+ * 表现就是"只选了一个游戏，整机都在加速"。
+ */
 function buildRules(settings) {
   const rules = [];
   const profile = settings.profile;
 
-  // 全局代理页：只有"一个都不放过"的语义才会无条件 GAME。
   if (settings.globalProxy) {
     rules.push(...PRIVATE_RULES);
     rules.push("MATCH,GAME");
     return rules;
   }
 
-  // TUN 模式接管了整机流量，如果不做国内分流，访问国内网站也会绕一圈代理，
-  // 既慢又容易被风控，表现为"连上了但很多网站打不开"。
-  const tunEnabled = settings.mode === "tun";
-
-  if (tunEnabled) {
-    // 私网与探测域名必须最早判定，否则会被后面的 MATCH 卷进代理。
-    rules.push(...PRIVATE_RULES);
-    rules.push(...offlineRules());
-    for (const name of profileProcesses(profile, settings)) rules.push("PROCESS-NAME," + name + ",GAME");
-    if (profile) {
-      for (const domain of profile.domains || []) rules.push("DOMAIN-SUFFIX," + domain + ",GAME");
-    }
-    rules.push(...chinaRules(settings));
-    rules.push("MATCH,GAME");
-    return rules;
-  }
-
-  // 系统代理模式：只有主动读系统代理的程序（浏览器、商店、启动器）会进来，
-  // 游戏客户端多数无视系统代理。所以这里必须对进来的流量整体加速，
-  // 但国内域名与私网仍然直连，避免"开了加速反而打不开网页"。
-  const systemProcesses = profileProcesses(profile, settings);
-  for (const name of systemProcesses) rules.push("PROCESS-NAME," + name + ",GAME");
+  // 私网与探测域名先判定：游戏客户端做局域网联机时不该被卷进代理。
+  rules.push(...PRIVATE_RULES);
+  rules.push(...offlineRules());
+  for (const name of profileProcesses(profile, settings)) rules.push("PROCESS-NAME," + name + ",GAME");
   if (profile) {
     for (const domain of profile.domains || []) rules.push("DOMAIN-SUFFIX," + domain + ",GAME");
   }
-  rules.push(...PRIVATE_RULES);
-  rules.push(...offlineRules());
-  rules.push(...chinaRules(settings));
-  rules.push("MATCH,GAME");
+  rules.push("MATCH,DIRECT");
   return rules;
 }
 

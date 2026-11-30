@@ -141,7 +141,10 @@ class MihomoTileService : TileService() {
         return try {
             ContextCompat.startForegroundService(
                 this,
-                Intent(this, MihomoVpnService::class.java).setAction(MihomoVpnService.ACTION_START)
+                Intent(this, MihomoVpnService::class.java)
+                    .setAction(MihomoVpnService.ACTION_START)
+                    // 磁贴等同于代理页：一律全局代理。
+                    .putExtra(MihomoVpnService.EXTRA_SCOPE, "global")
             )
             true
         } catch (error: Exception) {

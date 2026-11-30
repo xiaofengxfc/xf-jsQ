@@ -7,13 +7,16 @@ const nodes = [
   { name: "B", type: "hysteria2", server: "2.2.2.2", port: 443, proxy: { name: "B", type: "hysteria2", server: "2.2.2.2", port: 443, password: "y" } },
 ];
 
+const steamProfile = { id: "steam", name: "Steam", processes: ["steam.exe", "steamwebhelper.exe"], domains: ["steampowered.com"] };
+
 test("系统代理模式关闭 TUN", () => {
   const config = buildMihomoConfig({ nodes, mode: "system", settings: { secret: "s" } });
   assert.equal(config.tun.enable, false);
   assert.equal(config["proxy-groups"][0].name, "AUTO");
   assert.equal(config["proxy-groups"][0].type, "url-test");
   assert.deepEqual(config["proxy-groups"][0].proxies, ["A", "B"]);
-  assert.equal(config.rules.at(-1), "MATCH,GAME");
+  // 没有游戏、也不是全局代理时没有任何流量该进代理。
+  assert.equal(config.rules.at(-1), "MATCH,DIRECT");
 });
 
 test("TUN 模式开启虚拟网卡和 fake-ip", () => {
@@ -27,35 +30,36 @@ test("生成的 YAML 可包含中文与 emoji 节点名", () => {
   const text = renderMihomoConfig({ nodes: [{ ...nodes[0], name: "🇭🇰 香港节点" }], mode: "system", settings: {} });
   assert.match(text, /香港节点/);
 });
-test("TUN 模式按游戏进程分流，其余非国内流量走加速", () => {
-  const profile = { id: "steam", name: "Steam", processes: ["steam.exe", "steamwebhelper.exe"], domains: ["steampowered.com"] };
-  const config = buildMihomoConfig({ nodes, mode: "tun", settings: { profile, secret: "s" } });
+
+test("游戏页加速只放行该游戏的进程与域名，其余直连", () => {
+  const config = buildMihomoConfig({ nodes, mode: "tun", settings: { profile: steamProfile, secret: "s" } });
   assert.ok(config.rules.includes("PROCESS-NAME,steam.exe,GAME"));
+  assert.ok(config.rules.includes("PROCESS-NAME,steamwebhelper.exe,GAME"));
   assert.ok(config.rules.includes("DOMAIN-SUFFIX,steampowered.com,GAME"));
-  // TUN 接管整机流量，国内仍然直连，境外走加速，否则会出现"连上但打不开网站"。
-  assert.ok(config.rules.includes("GEOIP,CN,DIRECT"));
-  assert.equal(config.rules.at(-1), "MATCH,GAME");
+  // TUN 接管整机流量，非游戏流量必须显式直连，否则等于整机加速。
+  assert.equal(config.rules.at(-1), "MATCH,DIRECT");
+  assert.ok(!config.rules.includes("MATCH,GAME"));
 });
 
-test("系统代理模式不再用 MATCH,DIRECT 把浏览器直连打死", () => {
-  const profile = { id: "steam", name: "Steam", processes: ["steam.exe", "steamwebhelper.exe"], domains: ["steampowered.com"] };
-  const config = buildMihomoConfig({ nodes, mode: "system", settings: { profile, secret: "s" } });
-  // 系统代理只会收到主动读代理的程序（浏览器/商店），直连它们等于所有网页都打不开。
-  assert.equal(config.rules.at(-1), "MATCH,GAME");
+test("系统代理模式也只加速游戏，浏览器等其它程序直连", () => {
+  const config = buildMihomoConfig({ nodes, mode: "system", settings: { profile: steamProfile, secret: "s" } });
   assert.ok(config.rules.includes("PROCESS-NAME,steam.exe,GAME"));
-  assert.ok(!config.rules.includes("MATCH,DIRECT"));
+  assert.equal(config.rules.at(-1), "MATCH,DIRECT");
 });
 
-test("系统代理模式仍然放行私网与国内站点", () => {
-  const config = buildMihomoConfig({ nodes, mode: "system", settings: { secret: "s" } });
-  assert.ok(config.rules.includes("IP-CIDR,192.168.0.0/16,DIRECT,no-resolve"));
-  assert.ok(config.rules.includes("DOMAIN-SUFFIX,cn,DIRECT"));
-  assert.ok(config.rules.includes("GEOIP,CN,DIRECT"));
+test("游戏模式仍然放行私网", () => {
+  const config = buildMihomoConfig({ nodes, mode: "tun", settings: { profile: steamProfile, secret: "s" } });
+  const lastPrivate = config.rules.findIndex((rule) => rule === "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve");
+  const firstGame = config.rules.findIndex((rule) => rule.startsWith("PROCESS-NAME,"));
+  assert.ok(lastPrivate >= 0, "缺私网直连规则");
+  // 私网规则必须排在进程规则之前，否则局域网联机流量会被卷进代理。
+  assert.ok(lastPrivate < firstGame, "私网规则应早于游戏进程规则");
 });
 
-test("全局代理模式不再按国内分流", () => {
+test("全局代理模式（代理页）一切走代理且不按国内分流", () => {
   const config = buildMihomoConfig({ nodes, mode: "tun", settings: { globalProxy: true, secret: "s" } });
   assert.equal(config.rules.at(-1), "MATCH,GAME");
+  assert.ok(!config.rules.includes("MATCH,DIRECT"));
   assert.ok(!config.rules.some((rule) => rule === "GEOIP,CN,DIRECT"));
 });
 
@@ -64,5 +68,13 @@ test("单个游戏按进程分流且不串到 Steam 域名", () => {
   const config = buildMihomoConfig({ nodes, mode: "tun", settings: { profile, secret: "s" } });
   assert.ok(config.rules.includes("PROCESS-NAME,cs2.exe,GAME"));
   assert.ok(!config.rules.some((rule) => rule.startsWith("DOMAIN-SUFFIX,steampowered")));
-  assert.equal(config.rules.at(-1), "MATCH,GAME");
+  assert.equal(config.rules.at(-1), "MATCH,DIRECT");
+});
+
+test("同一份设置下，全局与游戏配置只有兜底规则不同", () => {
+  const game = buildMihomoConfig({ nodes, mode: "system", settings: { profile: steamProfile, secret: "s" } });
+  const global = buildMihomoConfig({ nodes, mode: "system", settings: { profile: steamProfile, globalProxy: true, secret: "s" } });
+  assert.equal(game.rules.at(-1), "MATCH,DIRECT");
+  assert.equal(global.rules.at(-1), "MATCH,GAME");
+  assert.ok(global.rules.length < game.rules.length);
 });

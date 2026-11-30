@@ -39,6 +39,8 @@ class MainActivity : Activity() {
 
     private lateinit var webView: WebView
     private var pendingVpnRequest = false
+    /** 授权完成后要用的连接范围：global = 整机，game = 只加速选中的应用。 */
+    private var pendingScope = "global"
     private var receiverRegistered = false
 
     private val receiver = object : BroadcastReceiver() {
@@ -119,7 +121,7 @@ class MainActivity : Activity() {
                 if (url.startsWith("xf://")) {
                     val action = url.removePrefix("xf://").substringBefore('?')
                     when (action) {
-                        "connect" -> requestVpnAndConnect()
+                        "connect" -> requestVpnAndConnect(request?.url?.getQueryParameter("scope") ?: "global")
                         "disconnect" -> startService(Intent(this@MainActivity, MihomoVpnService::class.java).setAction(MihomoVpnService.ACTION_STOP))
                         "check-update" -> UpdateManager.check(this@MainActivity, manual = true)
                         "open" -> {
@@ -143,8 +145,8 @@ class MainActivity : Activity() {
 
     inner class Bridge {
         @JavascriptInterface
-        fun connect() {
-            runOnUiThread { requestVpnAndConnect() }
+        fun connect(scope: String) {
+            runOnUiThread { requestVpnAndConnect(scope) }
         }
 
         @JavascriptInterface
@@ -203,7 +205,9 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun requestVpnAndConnect() {
+    /** scope 由入口决定：代理页/磁贴传 global，游戏页传 game。 */
+    private fun requestVpnAndConnect(scope: String = "global") {
+        pendingScope = if (scope == "game") "game" else "global"
         if (AppController.nodes.isEmpty()) {
             Toast.makeText(this, "请先在设置里导入节点订阅", Toast.LENGTH_SHORT).show()
             return
@@ -221,7 +225,9 @@ class MainActivity : Activity() {
         try {
             ContextCompat.startForegroundService(
                 this,
-                Intent(this, MihomoVpnService::class.java).setAction(MihomoVpnService.ACTION_START)
+                Intent(this, MihomoVpnService::class.java)
+                    .setAction(MihomoVpnService.ACTION_START)
+                    .putExtra(MihomoVpnService.EXTRA_SCOPE, pendingScope)
             )
         } catch (error: Exception) {
             Toast.makeText(this, "启动加速服务失败：" + (error.message ?: ""), Toast.LENGTH_LONG).show()
@@ -262,7 +268,8 @@ class MainActivity : Activity() {
     private fun handleLaunchIntent() {
         if (intent?.getBooleanExtra(EXTRA_CONNECT, false) != true) return
         intent.removeExtra(EXTRA_CONNECT)
-        requestVpnAndConnect()
+        // 磁贴没有页面上下文，统一按全局代理连接。
+        requestVpnAndConnect("global")
     }
 
     private fun handleOpenUpdateIntent() {

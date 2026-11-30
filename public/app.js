@@ -132,10 +132,7 @@ function renderChrome() {
   adminPill.classList.toggle("warn", !core.admin);
   adminPill.querySelector("span").textContent = core.admin ? "管理员权限" : "普通权限 · TUN 不可用";
 
-  const button = $("#connectBtn");
-  button.disabled = Boolean(state.localBusy || status.busy);
-  button.classList.toggle("disconnect", status.connected);
-  button.innerHTML = state.localBusy === "connect" ? "<span>连接中…</span>" : status.connected ? "<span>断开加速</span>" : "<span>连接加速</span>";
+  // 设置页不再提供连接按钮：加速入口只有游戏页和代理页。
 
   // 订阅链接是多条了，只有在输入框为空时才回填，避免不断覆盖用户正在输入的内容。
   if (!$("#subUrl").value) $("#subUrl").value = status.settings.subscriptionUrl || "";
@@ -310,18 +307,7 @@ async function runTest(notify = true) {
 }
 
 function bind() {
-  $("#connectBtn").addEventListener("click", async () => {
-    const status = currentStatus();
-    if (!status) return;
-    if (status.connected) {
-      await withBusy("disconnect", () => api("/api/disconnect", {}));
-      toast("已断开加速", true);
-      return;
-    }
-    await withBusy("connect", () => api("/api/connect", { mode: selectedMode(), node: status.selected || undefined }));
-    toast(selectedMode() === "tun" ? "TUN 加速已启动" : "系统代理已启用", true);
-  });
-
+  // 加速入口只保留游戏页和代理页；设置页不再提供连接按钮。
   $("#importBtn").addEventListener("click", async () => {
     const url = $("#subUrl").value.trim();
     if (!url) return toast("请先填写订阅链接");

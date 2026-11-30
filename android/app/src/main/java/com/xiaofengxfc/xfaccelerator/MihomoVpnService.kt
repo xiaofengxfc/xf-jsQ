@@ -19,6 +19,9 @@ class MihomoVpnService : VpnService() {
         const val ACTION_STATE = "com.xiaofengxfc.xfaccelerator.action.STATE"
         const val EXTRA_STATE = "state"
         const val EXTRA_MESSAGE = "message"
+
+        /** 本次连接范围：global = 整机加速，game = 只加速选中的应用。 */
+        const val EXTRA_SCOPE = "scope"
         const val NOTIFICATION_ID = 1001
         private const val CHANNEL_ID = "xf_vpn"
         private const val TAG = "XFVpnService"
@@ -72,7 +75,9 @@ class MihomoVpnService : VpnService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val action = intent?.action ?: ACTION_START
-        Log.i(TAG, "onStartCommand action=" + action)
+        // 范围跟着这次启动走：代理页/磁贴传 global，游戏页传 game，不再读设置项。
+        val scope = if (intent?.getStringExtra(EXTRA_SCOPE) == "game") "game" else "global"
+        Log.i(TAG, "onStartCommand action=" + action + " scope=" + scope)
         if (action == ACTION_STOP) {
             stopVpn()
             return START_NOT_STICKY
@@ -92,17 +97,16 @@ class MihomoVpnService : VpnService() {
                     .addAddress("198.18.0.1", 30)
                     .addRoute("0.0.0.0", 0)
                     .addDnsServer("1.1.1.1")
-                    .addDisallowedApplication(packageName)
                     .setBlocking(false)
-                applyScope(builder)
+                applyScope(builder, scope)
                 val iface = builder.establish()
                     ?: throw IllegalStateException("VPN 建立失败，请检查是否允许了 VPN 权限")
                 // detachFd 把 TUN fd 的所有权直接交给 mihomo，避免 ParcelFileDescriptor 生命周期干扰。
                 val tunFd = iface.detachFd()
                 vpnInterface = ParcelFileDescriptor.adoptFd(tunFd)
                 notifyState("connecting", "正在启动加速内核…")
-                AppController.connectVpn(tunFd)
-                val scopeText = if (AppController.prefs.accelScope == "selected") {
+                AppController.connectVpn(tunFd, scope)
+                val scopeText = if (scope == "game") {
                     val games = GameScanner.selected(this, AppController.prefs).size
                     "仅加速 " + games + " 个游戏"
                 } else {
@@ -120,29 +124,52 @@ class MihomoVpnService : VpnService() {
     }
 
     /**
-     * 按用户选择决定加速范围：
-     * all      = 全局加速，除本应用外所有流量进 VPN；
-     * selected = 只把勾选的游戏放进 VPN，其他应用保持直连。
-     * 用 addAllowedApplication 而不是在 tun2socks 里做分包，是因为 TUN 层拿不到可靠的包名。
+     * 按本次连接的范围决定谁进 VPN：
+     * global = 全局加速，除本应用外所有流量进 VPN；
+     * game   = 只把勾选的游戏放进 VPN，其他应用保持直连。
+     * 范围由入口决定（代理页/磁贴 = global，游戏页 = game），不是用户设置项。
+     *
+     * 注意 allowed 与 disallowed 不能混用：先 addDisallowedApplication 再
+     * addAllowedApplication 会抛 "addDisallowedApplication already called"，
+     * 之前"仅加速游戏"就是这样静默退化成全局的。
      */
-    private fun applyScope(builder: Builder) {
-        val scope = AppController.prefs.accelScope
-        AppController.log("加速范围: " + if (scope == "selected") "仅选中的游戏" else "全局")
-        if (scope != "selected") return
+    private fun applyScope(builder: Builder, scope: String) {
+        if (scope != "game") {
+            AppController.log("加速范围: 全局")
+            excludeSelf(builder)
+            return
+        }
         val selectedIds = GameScanner.selected(this, AppController.prefs)
         // 勾选存的是游戏库 id，这里换算成本机实际安装的包名。
         val games = selectedIds.mapNotNull { id -> GameLibrary.packageFor(this, id) }
         if (games.isEmpty()) {
             // 没勾选或勾选的游戏都没装时，退化成全局加速，而不是让连接直接失败。
             AppController.log("没有可加速的游戏，本次按全局加速连接", "info")
+            excludeSelf(builder)
             return
         }
+        AppController.log("加速范围: 仅选中的游戏（" + games.size + " 个）")
+        var added = 0
         for (pkg in games) {
             try {
                 builder.addAllowedApplication(pkg)
+                added++
             } catch (error: Exception) {
                 AppController.log("跳过无法加入的包: " + pkg + " (" + (error.message ?: "") + ")", "error")
             }
+        }
+        if (added == 0) {
+            // 一个都没加进去时 VPN 会变成"全部应用"，和用户预期相反，必须留痕。
+            AppController.log("所有游戏包都没能加入 VPN，本次按全局加速连接", "error")
+        }
+    }
+
+    /** 全局加速时把本应用排除在外，避免内核和更新请求自己绕进 VPN。 */
+    private fun excludeSelf(builder: Builder) {
+        try {
+            builder.addDisallowedApplication(packageName)
+        } catch (error: Exception) {
+            AppController.log("排除本应用失败: " + (error.message ?: ""), "error")
         }
     }
 

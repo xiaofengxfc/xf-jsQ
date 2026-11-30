@@ -121,10 +121,10 @@ function renderUnsafe() {
 
   $("#autoSelect").checked = Boolean(status.settings?.autoSelect);
 
-  const scope = status.settings?.accelScope === "selected" ? "selected" : "all";
-  $$("#scopeSwitch button").forEach((button) => {
-    button.classList.toggle("active", button.dataset.scope === (scope === "selected" ? "games" : "all"));
-  });
+  // 加速范围不再是设置项：代理页/磁贴连全局，游戏页连单个游戏，这里只做展示。
+  const activeScope = status.scope === "game" ? "game" : "global";
+  const scopeModeText = $("#scopeMode");
+  if (scopeModeText) scopeModeText.textContent = connected ? (activeScope === "game" ? "仅加速选中的游戏" : "全局代理") : "未连接";
   // 服务端历史版本可能把包名列表序列化成字符串，这里统一归一成数组，
   // 否则一次类型不符就会让整个 render 抛错，节点列表也跟着空白。
   const rawPicked = status.settings?.gamePackages;
@@ -134,9 +134,9 @@ function renderUnsafe() {
       ? rawPicked.split(",").map((item) => item.trim()).filter(Boolean)
       : [];
   $("#gameCount").textContent = picked.length + " 个";
-  $("#scopeHint").textContent = scope === "selected"
-    ? "只把勾选的游戏放进加速通道，其他应用直连"
-    : "全局加速：所有应用都走加速通道";
+  $("#scopeHint").textContent = connected && activeScope === "game"
+    ? "正在只加速选中的游戏，其它应用保持直连"
+    : "在这里加速只影响选中的那个游戏，其它应用保持直连；需要整机加速请去「代理」页。";
   $("#gameEmpty").hidden = state.games.length > 0;
   renderGames(picked);
 
@@ -256,8 +256,15 @@ function renderAccelBar(pickedList) {
   if (!game) { bar.hidden = true; return; }
   bar.hidden = false;
   $("#accelName").textContent = game.name;
-  const accelerating = Boolean(state.status?.connected) && pickedList.includes(game.id);
-  $("#accelState").textContent = accelerating ? "加速中 · 可以直接启动游戏" : "已安装 · 可加速";
+  // 只有"这次连接就是为这个游戏建立的"才算加速中；全局代理时 gamePackages 里
+  // 仍留着上次选中的游戏，只看 connected 会把它误显示成正在加速。
+  const gameScope = state.status?.scope === "game";
+  const accelerating = Boolean(state.status?.connected) && gameScope && pickedList.includes(game.id);
+  $("#accelState").textContent = accelerating
+    ? "加速中 · 可以直接启动游戏"
+    : state.status?.connected
+      ? "当前是全局代理 · 点「立即加速」改为只加速此游戏"
+      : "已安装 · 可加速";
   const btn = $("#accelBtn");
   // 加速成功后同一个位置变成「启动游戏」，这就是用户要的"开始游戏"入口。
   btn.textContent = accelerating ? "启动游戏" : "立即加速";
@@ -278,7 +285,8 @@ function pickedGameEntry() {
 function renderAccelScreen(status) {
   const screen = $("#accelScreen");
   if (!screen) return;
-  const connected = Boolean(status?.connected);
+  // 全局代理不是"某个游戏在加速"，不该弹这个游戏的全屏加速页。
+  const connected = Boolean(status?.connected) && status?.scope === "game";
   // 新一次连接开始时重置"已收起"，让加速成功后能自动展示；同一次会话内收起后保持关闭。
   if (connected && !state.wasConnected) state.accelDismissed = false;
   state.wasConnected = connected;
@@ -361,14 +369,23 @@ async function acceleratePicked() {
   button.textContent = "启动中…";
   try {
     // gamePackages 必须是数组，服务端按数组解析。
-    await api("/api/settings", { gamePackages: [id], accelScope: "selected" });
+    // gamePackages 只存"要加速哪些游戏"，范围由入口决定，不再写 accelScope。
+    await api("/api/settings", { gamePackages: [id] });
     const status = await api("/api/status");
     state.status = status;
     $("#gameList").dataset.key = "";
     render();
     state.accelDismissed = false;
-    nativeAction(status.connected ? "disconnect" : "connect");
-    toast(status.connected ? "已切换加速游戏" : "正在为 " + ($("#accelName").textContent || "该游戏") + " 建立加速…");
+    const gameName = $("#accelName").textContent || "该游戏";
+    if (status.connected) {
+      // 已经连着（可能是全局代理），先断开，等状态回落再按游戏范围重连。
+      state.pendingGameConnect = true;
+      nativeAction("disconnect");
+      toast("正在从当前连接切换到只加速 " + gameName + "…");
+    } else {
+      nativeAction("connect", "game");
+      toast("正在为 " + gameName + " 建立加速…");
+    }
     state.accelScreenOpen = false;
   } catch (error) {
     toast(error.message || String(error));
@@ -424,18 +441,6 @@ async function scanGames() {
     if (button) { button.disabled = false; button.textContent = "刷新"; }
   }
 }
-async function setScope(scope) {
-  try {
-    state.status = await api("/api/settings", { accelScope: scope });
-    render();
-    toast(scope === "selected" ? "已切换为仅加速游戏" : "已切换为全局加速", true);
-    if (scope === "selected" && state.games.length === 0) await scanGames();
-  } catch (error) {
-    toast(error.message || String(error));
-    render();
-  }
-}
-
 function escapeHtml(value) {
   return String(value ?? "").replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char]));
 }
@@ -443,6 +448,11 @@ function escapeHtml(value) {
 async function refresh() {
   try {
     state.status = await api("/api/status");
+    // 从全局连接切到游戏加速：断开完成后自动按 game 范围重连一次。
+    if (!state.status.connected && state.pendingGameConnect) {
+      state.pendingGameConnect = false;
+      nativeAction("connect", "game");
+    }
     render();
   } catch (error) {
     // 本地服务尚未就绪时保持界面，下一次轮询会恢复
@@ -468,18 +478,19 @@ async function selectNode(name) {
   }
 }
 
-function nativeAction(action) {
+function nativeAction(action, scope) {
   try {
     const bridge = window.XFNative;
+    const mode = scope === "game" ? "game" : "global";
     if (bridge) {
-      if (action === "connect") bridge.connect();
+      if (action === "connect") bridge.connect(mode);
       else if (action === "disconnect") bridge.disconnect();
       else if (action === "check-update") bridge.checkUpdate();
       else if (action.startsWith("open:")) bridge.openUrl(action.substring(5));
       else if (action.startsWith("launch:")) bridge.launchGame(action.substring(7));
       return;
     }
-    window.location.href = "xf://" + action;
+    window.location.href = "xf://" + action + (action === "connect" ? "?scope=" + mode : "");
   } catch (error) {
     toast(String(error));
   }
@@ -498,8 +509,9 @@ async function toggleConnect() {
     toast("请先导入节点订阅");
     return;
   }
-  nativeAction("connect");
-  toast("正在建立 VPN 连接…");
+  // 代理页（VPN 圆圈）一键就是全局代理。
+  nativeAction("connect", "global");
+  toast("正在建立全局代理…");
 }
 
 async function runTest() {
@@ -603,7 +615,7 @@ function bind() {
   $("#accelBtn").addEventListener("click", () => {
     const picked = state.status?.settings?.gamePackages;
     const pickedList = Array.isArray(picked) ? picked : [];
-    if (state.status?.connected && state.pickedGame && pickedList.includes(state.pickedGame)) {
+    if (state.status?.connected && state.status?.scope === "game" && state.pickedGame && pickedList.includes(state.pickedGame)) {
       nativeAction("launch:" + state.pickedGame);
     } else {
       acceleratePicked();
@@ -617,9 +629,6 @@ function bind() {
     state.gameQuery = event.target.value;
     $("#gameList").dataset.key = "";
     render();
-  });
-  $$("#scopeSwitch button").forEach((button) => {
-    button.addEventListener("click", () => setScope(button.dataset.scope === "games" ? "selected" : "all"));
   });
   $("#autoSelect").addEventListener("change", async (event) => {
     try {

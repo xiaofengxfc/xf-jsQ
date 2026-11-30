@@ -101,7 +101,12 @@ export function createServer(app) {
       }
       if (request.method === "POST" && pathname === "/api/connect") {
         const body = await readBody(request);
-        return sendJson(response, 200, { ok: true, data: await app.connect({ mode: body.mode, node: body.node, gameId: body.gameId, profile: body.profile }) });
+        // global 必须原样转发：代理页靠它走全局，之前这里丢掉字段，
+        // 导致代理页其实按"游戏分流"建连，只是规则兜底成了全量代理。
+        return sendJson(response, 200, {
+          ok: true,
+          data: await app.connect({ mode: body.mode, node: body.node, gameId: body.gameId, profile: body.profile, global: body.global === true }),
+        });
       }
       if (request.method === "GET" && pathname === "/api/games") {
         return sendJson(response, 200, { ok: true, data: app.getGames() });

@@ -5,6 +5,11 @@ import android.content.Context
 class AppPrefs(context: Context) {
     private val prefs = context.getSharedPreferences("xf_settings", Context.MODE_PRIVATE)
 
+    init {
+        // 旧版本用 accelScope 选择加速范围，现在范围由连接入口决定，顺手清掉遗留键。
+        prefs.edit().remove("accelScope").apply()
+    }
+
     var subscriptionUrl: String
         get() = prefs.getString("subscriptionUrl", "") ?: ""
         set(value) = prefs.edit().putString("subscriptionUrl", value).apply()
@@ -25,11 +30,6 @@ class AppPrefs(context: Context) {
     var gamePackages: String
         get() = prefs.getString("gamePackages", "") ?: ""
         set(value) = prefs.edit().putString("gamePackages", value).apply()
-
-    /** 加速范围：all 表示全局加速，selected 表示只加速勾选的游戏。 */
-    var accelScope: String
-        get() = prefs.getString("accelScope", "all") ?: "all"
-        set(value) = prefs.edit().putString("accelScope", value).apply()
 
     /** 自动测速间隔（秒），到点后重测并刷新延迟。 */
     var autoInterval: Int
