@@ -718,3 +718,48 @@ tr.dead .lat-bar { display: none; }
 .sub-count { font-size: 11px; color: var(--muted); white-space: nowrap; }
 .sub-row .link-btn { font-size: 11px; padding: 0 2px; }
 .sub-remove { color: #dc2626; }
+/* ---------- 电脑端全屏加速页（与手机端一致的观感） ---------- */
+.accel-screen { position: fixed; inset: 0; z-index: 90; display: flex; align-items: center; justify-content: center;
+  background: radial-gradient(1200px 600px at 50% -10%, #e8efff 0%, #f5f7fb 45%, #ffffff 100%); }
+.accel-card { position: relative; width: min(520px, 88vw); padding: 34px 34px 28px; border-radius: 28px; text-align: center;
+  background: rgba(255,255,255,.92); border: 1px solid var(--line); box-shadow: 0 24px 70px rgba(16,24,40,.16); }
+.accel-close { position: absolute; top: 14px; right: 16px; width: 36px; height: 36px; border-radius: 50%;
+  border: 1px solid var(--line); background: #fff; color: var(--text-2); font-size: 20px; line-height: 1;
+  cursor: pointer; display: grid; place-items: center; box-shadow: 0 4px 12px rgba(16,24,40,.08); }
+.accel-close:hover { background: #f3f6fb; }
+.accel-status { display: inline-flex; align-items: center; gap: 6px; padding: 5px 12px; border-radius: 999px;
+  background: rgba(14,159,110,.1); color: #0e9f6e; font-size: 12px; font-weight: 600; }
+.accel-status i { width: 7px; height: 7px; border-radius: 50%; background: #0e9f6e; }
+.accel-icon { width: 96px; height: 96px; border-radius: 24px; object-fit: cover; margin: 18px auto 12px; display: block;
+  box-shadow: 0 14px 32px rgba(16,24,40,.16); background: #eef2f8; }
+.accel-card h2 { margin: 0; font-size: 22px; font-weight: 700; letter-spacing: -.01em; }
+.accel-sub { margin: 6px 0 22px; color: var(--muted); font-size: 13px; }
+.accel-node-row { display: flex; align-items: center; justify-content: space-between; gap: 14px; text-align: left;
+  padding: 14px 16px; border: 1px solid var(--line); border-radius: 16px; background: #fbfcfe; }
+.accel-node-label { display: block; font-size: 11px; color: var(--muted); margin-bottom: 3px; }
+.accel-node-row strong { font-size: 13.5px; font-weight: 650; }
+.accel-node-side { display: flex; align-items: center; gap: 10px; }
+.accel-node-side em { font-style: normal; font-size: 13px; font-weight: 650; color: var(--text-2); }
+.accel-node-select { max-width: 190px; height: 34px; padding: 0 8px; border: 1px solid var(--line); border-radius: 10px;
+  background: #fff; font-size: 12px; font-family: inherit; color: var(--text-2); }
+.accel-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 22px; }
+.accel-actions .btn.big { height: 48px; border-radius: 14px; font-size: 14px; font-weight: 600; }
+.accel-hint { margin: 14px 0 0; font-size: 11.5px; color: var(--dim); }
+/* 电脑端游戏卡片：改为与手机端一致的竖向卡片 */
+.game-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(132px, 1fr)); gap: 12px; }
+.game-card { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 16px 10px 13px;
+  border: 1px solid var(--line); border-radius: 18px; background: #fff; text-align: center; cursor: pointer;
+  transition: border-color .15s, transform .12s, box-shadow .15s; }
+.game-card .game-icon { width: 58px; height: 58px; border-radius: 16px; object-fit: cover; box-shadow: 0 6px 16px rgba(16,24,40,.12); }
+.game-card .game-info { display: flex; flex-direction: column; gap: 2px; align-items: center; min-width: 0; width: 100%; }
+.game-card .game-info strong { font-size: 12.5px; font-weight: 650; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.game-card .game-info small { font-size: 10.5px; color: var(--muted); }
+.install-badge { display: none; }
+/* 主界面常驻的加速状态条：关闭全屏页后仍能看到并点回来 */
+.accel-pill-bar { display: flex; align-items: center; gap: 10px; width: 100%; margin-bottom: 14px; padding: 12px 16px;
+  border: 1px solid #cfe9dd; border-radius: 14px; background: linear-gradient(90deg, #eefaf4 0%, #f7fdfa 100%);
+  color: #0e9f6e; font-size: 13px; font-weight: 600; font-family: inherit; cursor: pointer; text-align: left; }
+.accel-pill-bar i { width: 8px; height: 8px; border-radius: 50%; background: #0e9f6e; flex: none; }
+.accel-pill-bar em { margin-left: auto; font-style: normal; font-size: 12px; color: #3f7f68; font-weight: 500; }
+.accel-pill-bar:hover { border-color: #a9dcc7; }
+.accel-screen { cursor: default; }

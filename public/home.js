@@ -11,6 +11,7 @@ const state = {
   busy: null,
   pendingAction: null,
   categorySignature: "",
+  accelOpen: false,
 };
 
 function escapeHtml(value) {
@@ -150,15 +151,53 @@ function renderGames() {
     return '<button class="game-card ' + (active ? "selected" : "") + '" data-game="' + escapeHtml(game.id) + '">'
       + '<img class="game-icon" src="' + escapeHtml(game.icon || "/icon.svg") + '" alt="" onerror="this.onerror=null;this.src=\'/icon.svg\'" />'
       + '<span class="game-info"><strong>' + escapeHtml(game.name) + "</strong><small>" + escapeHtml(game.category) + "</small></span>"
-      + '<span class="install-badge ' + (game.installed ? "ok" : "") + '">' + (game.installed ? "已安装" : "未安装") + "</span>"
       + "</button>";
   }).join("");
+}
+
+function renderAccelScreen(status) {
+  const screen = $("#accelScreen");
+  if (!screen) return;
+  if (!status?.connected) {
+    screen.hidden = true;
+    state.accelOpen = false;
+    const pill = $("#accelPill");
+    if (pill) pill.hidden = true;
+    return;
+  }
+  const game = state.games.find((item) => item.id === state.selectedId);
+  $("#accelIcon").src = game?.icon || "/icon.svg";
+  $("#accelGameName").textContent = game?.name || "加速中";
+  const nodeName = status.selected || "自动选择（最低延迟）";
+  $("#accelNodeName").textContent = nodeName;
+  const node = status.nodes.find((item) => item.name === status.selected);
+  const best = status.nodes.filter((item) => item.latency?.avg != null).sort((a, b) => a.latency.avg - b.latency.avg)[0];
+  const latency = node?.latency?.avg ?? best?.latency?.avg ?? null;
+  const latNode = $("#accelNodeLatency");
+  latNode.textContent = latency == null ? "--" : Math.round(latency) + " ms";
+  latNode.className = latency == null ? "" : latency < 100 ? "good" : latency < 200 ? "mid" : "bad";
+  const picker = $("#accelNodeSelect");
+  const signature = status.nodes.map((item) => item.name).join("\u0001");
+  if (picker.dataset.signature !== signature) {
+    picker.dataset.signature = signature;
+    picker.innerHTML = '<option value="">自动选择（最低延迟）</option>' + status.nodes
+      .map((item) => '<option value="' + escapeHtml(item.name) + '">' + escapeHtml(item.name) + "</option>").join("");
+  }
+  if (document.activeElement !== picker) picker.value = status.selected || "";
+  if (state.accelOpen) screen.hidden = false;
+  // 关闭全屏页后，主界面仍要能看到当前加速状态，并能点回来。
+  const pill = $("#accelPill");
+  if (pill) {
+    pill.hidden = false;
+    $("#accelPillGame").textContent = (game?.name || "加速中") + " · 加速中";
+  }
 }
 
 function render() {
   renderHeader();
   renderSelected();
   renderGames();
+  renderAccelScreen(state.status);
 }
 
 async function refreshStatus() {
@@ -255,8 +294,14 @@ async function accelerate() {
       gameId: game.id,
       node: $("#nodeSelect").value || undefined,
     });
+    // 加速成功后直接进入全屏加速页，和手机端一致。
+    state.accelOpen = true;
     toast(game.name + " 加速已开启", true);
   });
+  if (state.status?.connected) {
+    $("#accelScreen").hidden = false;
+    renderAccelScreen(state.status);
+  }
 }
 
 async function play() {
@@ -333,6 +378,46 @@ async function setMode(mode) {
 }
 
 function bind() {
+  // 退出全屏加速页：只是收起界面，加速继续跑。
+  const closeAccelScreen = () => {
+    $("#accelScreen").hidden = true;
+    state.accelOpen = false;
+  };
+  // 只有关闭按钮和 Esc 能退出；点页面空白处不退出，避免误触。
+  $("#accelClose").addEventListener("click", closeAccelScreen);
+  $("#accelScreen").addEventListener("click", (event) => event.stopPropagation());
+  window.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && state.accelOpen) closeAccelScreen();
+  });
+  $("#accelStop").addEventListener("click", async () => {
+    try {
+      await api("/api/disconnect");
+      state.accelOpen = false;
+      $("#accelScreen").hidden = true;
+      await refreshStatus();
+      toast("已结束加速", true);
+    } catch (error) { toast(error.message); }
+  });
+  $("#accelStartGame").addEventListener("click", async () => {
+    // 启动游戏不影响加速：全屏页保持打开，加速状态继续。
+    await play();
+    state.accelOpen = true;
+    $("#accelScreen").hidden = false;
+    renderAccelScreen(state.status);
+  });
+  $("#accelPill").addEventListener("click", () => {
+    if (!state.status?.connected) return;
+    state.accelOpen = true;
+    $("#accelScreen").hidden = false;
+    renderAccelScreen(state.status);
+  });
+  $("#accelNodeSelect").addEventListener("change", async (event) => {
+    try {
+      await api("/api/select", { node: event.target.value });
+      await refreshStatus();
+      toast(event.target.value ? "已切换到 " + event.target.value : "已切换为自动选择", true);
+    } catch (error) { toast(error.message); }
+  });
   $("#accelerateBtn").addEventListener("click", accelerate);
   $("#playBtn").addEventListener("click", play);
   $("#detectPathBtn").addEventListener("click", detectPath);

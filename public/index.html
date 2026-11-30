@@ -46,6 +46,10 @@
         </div>
       </section>
 
+      <button class="accel-pill-bar" id="accelPill" hidden>
+        <i></i><span id="accelPillGame">加速中</span><em>查看加速详情 →</em>
+      </button>
+
       <div class="warning-banner" id="subscriptionWarning" hidden>
         <span>还没有导入节点订阅，先去设置里添加一条订阅链接。</span>
         <a href="/settings">去设置 →</a>
@@ -117,6 +121,33 @@
         <button class="btn primary" id="savePathBtn">保存并继续</button>
       </div>
       <p class="modal-hint">路径只保存在本机 data/settings.json，不会上传。</p>
+    </div>
+  </div>
+
+  <div class="accel-screen" id="accelScreen" hidden>
+    <div class="accel-card">
+      <button class="accel-close" id="accelClose" aria-label="关闭">×</button>
+      <div class="accel-status"><i></i><span>加速中</span></div>
+      <img class="accel-icon" id="accelIcon" src="/icon.svg" alt="" />
+      <h2 id="accelGameName">--</h2>
+      <p class="accel-sub" id="accelSubtitle">游戏流量已走加速通道</p>
+
+      <div class="accel-node-row">
+        <div>
+          <span class="accel-node-label">当前节点</span>
+          <strong id="accelNodeName">自动选择</strong>
+        </div>
+        <div class="accel-node-side">
+          <em id="accelNodeLatency">--</em>
+          <select id="accelNodeSelect" class="accel-node-select"></select>
+        </div>
+      </div>
+
+      <div class="accel-actions">
+        <button class="btn big" id="accelStop">结束加速</button>
+        <button class="btn primary big" id="accelStartGame">开始游戏</button>
+      </div>
+      <p class="accel-hint">切换节点会立即生效；「开始游戏」会直接启动已配置的游戏。</p>
     </div>
   </div>
 
