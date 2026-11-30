@@ -108,16 +108,8 @@
         <div class="cat-bar" id="catBar"></div>
         <p class="biu-hint" id="scopeHint">在这里加速只影响选中的那个游戏，其它应用保持直连；需要整机加速请去「代理」页。</p>
 
-        <div class="biu-grid" id="gameList"></div>
+        <div class="game-list" id="gameList"></div>
         <div class="empty" id="gameEmpty">正在读取游戏库…</div>
-        <div class="accel-bar" id="accelBar" hidden>
-          <span class="accel-thumb" id="accelThumb"></span>
-          <div class="accel-info"><strong id="accelName">--</strong><small id="accelState">已就绪</small></div>
-          <div class="accel-actions">
-            <button class="ghost-btn small" id="stopBtn" hidden>断开</button>
-            <button class="primary-btn small" id="accelBtn">立即加速</button>
-          </div>
-        </div>
       </section>
 
       <section class="page" id="page-settings">
@@ -189,31 +181,43 @@
   </div>
   <div class="accel-screen" id="accelScreen" hidden>
     <div class="accel-top">
-      <button class="accel-close" id="accelClose" aria-label="返回">‹</button>
+      <button class="accel-back" id="accelClose" aria-label="返回">‹</button>
+      <div class="accel-head">
+        <span class="accel-head-icon" id="accelIcon"></span>
+        <strong id="accelGameName">--</strong>
+      </div>
       <span class="accel-pill"><i></i>加速中</span>
     </div>
+
     <div class="accel-hero">
-      <div class="accel-icon" id="accelIcon"></div>
-      <h2 id="accelGameName">--</h2>
-      <p id="accelSubtitle">游戏流量已走加速通道</p>
+      <span class="accel-orb"></span>
+      <span class="accel-orb-ring"></span>
     </div>
-    <div class="accel-node card" id="accelNodeCard">
-      <div class="accel-node-main">
-        <span class="accel-node-label">当前节点</span>
-        <strong id="accelNodeName">自动选择</strong>
+
+    <div class="accel-card">
+      <div class="accel-engine"><i>⚡</i>XF 内核 · mihomo</div>
+      <div class="accel-meta"><span id="accelNetwork">--</span><em>/</em><span id="accelUptime">00:00:00</span></div>
+      <div class="accel-metrics">
+        <div class="metric"><span>实时延迟</span><strong id="accelNodeLatency">--</strong><em>ms</em></div>
+        <div class="metric value-sm"><span>出口节点</span><strong id="accelNodeName">自动选择</strong></div>
       </div>
-      <div class="accel-node-side">
-        <span class="accel-node-lat" id="accelNodeLatency">--</span>
-        <button class="link-btn" id="changeNode">切换</button>
+      <div class="accel-chart">
+        <span>网络走势</span>
+        <svg viewBox="0 0 100 32" preserveAspectRatio="none" aria-hidden="true">
+          <polyline id="accelSpark" points="" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
       </div>
+      <button class="accel-node-link" id="changeNode">切换节点</button>
     </div>
-    <label class="accel-auto card">
-      <div><strong>自动选择最低延迟</strong><small>持续测速，自动切到最快节点</small></div>
+
+    <label class="accel-auto-row">
+      <span>自动选择最低延迟</span>
       <input type="checkbox" id="accelAuto" />
     </label>
+
     <div class="accel-bottom">
-      <button class="ghost-btn wide" id="accelStop">结束加速</button>
-      <button class="primary-btn wide" id="accelStartGame">开始游戏</button>
+      <button class="accel-stop" id="accelStop">停止加速</button>
+      <button class="accel-open" id="accelStartGame">打开游戏</button>
     </div>
   </div>
 

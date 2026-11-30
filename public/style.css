@@ -883,3 +883,20 @@ tr.dead .lat-bar { display: none; }
   .rail-item { min-width: 84px; }
   .biu-stage { padding: 24px; min-height: 320px; }
 }
+
+/* 加速页统计区（照 biubiu：引擎 + 网络/时长 + 延迟/丢包 + 走势） */
+.accel-engine { display: flex; align-items: center; justify-content: center; gap: 7px; margin-top: 10px; font-size: 14px; font-weight: 700; }
+.accel-engine i { font-style: normal; color: var(--accent); }
+.accel-meta { display: flex; justify-content: center; gap: 6px; margin-top: 5px; color: var(--muted); font-size: 11.5px; }
+.accel-meta em { font-style: normal; opacity: .6; }
+.accel-metrics { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 18px 0 14px; padding: 16px; border: 1px solid var(--line); border-radius: 18px; background: #fbfcfe; text-align: center; }
+.accel-metrics > div { display: flex; flex-direction: column; align-items: center; gap: 4px; }
+.accel-metrics span { color: var(--muted); font-size: 11px; }
+.accel-metrics strong { font-size: 38px; font-weight: 750; letter-spacing: -.04em; line-height: 1; }
+.accel-metrics em { font-style: normal; color: var(--muted); font-size: 12px; }
+.accel-metrics strong.good { color: var(--green); }
+.accel-metrics strong.mid { color: var(--amber); }
+.accel-metrics strong.bad { color: var(--red); }
+.accel-chart { display: flex; flex-direction: column; gap: 6px; margin-bottom: 14px; padding: 12px 14px; border: 1px dashed var(--line); border-radius: 16px; color: var(--accent); }
+.accel-chart > span { color: var(--muted); font-size: 11px; }
+.accel-chart svg { width: 100%; height: 52px; }

@@ -127,7 +127,20 @@
       <div class="accel-status"><i></i><span>加速中</span></div>
       <img class="accel-icon" id="accelIcon" src="/icon.svg" alt="" />
       <h2 id="accelGameName">--</h2>
-      <p class="accel-sub" id="accelSubtitle">游戏流量已走加速通道</p>
+      <div class="accel-engine"><i>⚡</i>XF 内核 · mihomo</div>
+      <div class="accel-meta"><span id="accelNetwork">已连接</span><em>/</em><span id="accelUptime">00:00:00</span></div>
+
+      <div class="accel-metrics">
+        <div><span>实时延迟</span><strong id="accelLatency">--</strong><em>ms</em></div>
+        <div><span>丢包率</span><strong id="accelLoss">--</strong></div>
+      </div>
+
+      <div class="accel-chart">
+        <span>网络走势</span>
+        <svg viewBox="0 0 100 32" preserveAspectRatio="none" aria-hidden="true">
+          <polyline id="accelSpark" points="" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
+      </div>
 
       <div class="accel-node-row">
         <div>
@@ -135,16 +148,15 @@
           <strong id="accelNodeName">自动选择</strong>
         </div>
         <div class="accel-node-side">
-          <em id="accelNodeLatency">--</em>
           <select id="accelNodeSelect" class="accel-node-select"></select>
         </div>
       </div>
 
       <div class="accel-actions">
-        <button class="btn big" id="accelStop">结束加速</button>
-        <button class="btn primary big" id="accelStartGame">开始游戏</button>
+        <button class="btn big" id="accelStop">停止加速</button>
+        <button class="btn primary big" id="accelStartGame">打开游戏</button>
       </div>
-      <p class="accel-hint">切换节点会立即生效；「开始游戏」会直接启动已配置的游戏。</p>
+      <p class="accel-hint">切换节点会立即生效；「打开游戏」会直接启动已配置的游戏。</p>
     </div>
   </div>
 

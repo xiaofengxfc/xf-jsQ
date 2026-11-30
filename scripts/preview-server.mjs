@@ -31,17 +31,20 @@ const GAMES = [
   { id: "palworld", name: "幻兽帕鲁", short: "帕", category: "开放世界", installed: true, icon: "/game-icons/palworld.png" },
 ];
 
+let tick = 0;
 function status(scenario) {
+  tick += 1;
+  const wave = Math.round(7 * Math.sin(tick / 2));
   const base = {
     connected: false, connecting: false, busy: null, warming: false,
     nodes: [
-      { name: "HK-01 VLESS 优选", type: "vless", server: "hk01.example.com", port: 443, latency: { avg: 68 } },
-      { name: "JP-02 Hysteria2", type: "hysteria2", server: "jp02.example.com", port: 443, latency: { avg: 92 } },
-      { name: "SG-03 Trojan", type: "trojan", server: "sg03.example.com", port: 443, latency: { avg: 135 } },
+      { name: "HK-01 VLESS 优选", type: "vless", server: "hk01.example.com", port: 443, latency: { avg: 68 + wave, min: 61, max: 92, jitter: 4, loss: 0, score: 74 } },
+      { name: "JP-02 Hysteria2", type: "hysteria2", server: "jp02.example.com", port: 443, latency: { avg: 92, min: 84, max: 120, jitter: 7, loss: 0.01, score: 110 } },
+      { name: "SG-03 Trojan", type: "trojan", server: "sg03.example.com", port: 443, latency: { avg: 135, min: 121, max: 180, jitter: 12, loss: 0.03, score: 160 } },
     ],
     selected: "", subscription: { count: 12, url: "https://example.com/sub", format: "clash" },
     settings: { mode: "tun", gamePackages: ["cs2"], mixedPort: 7890, autoSelect: true, lastTestAt: Date.now() },
-    core: { running: true, version: "1.19.0", admin: true },
+    core: { running: true, version: "1.19.0", admin: true, uptime: 23 * 1000 },
     stats: { download: 3145728, upload: 524288 },
     version: "0.4.1", activeGame: null, globalProxy: false, subscriptions: [], logs: [],
   };

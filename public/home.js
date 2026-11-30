@@ -3,6 +3,7 @@ import { createApi } from "/shared/api-client.js";
 import {
   escapeHtml, formatLatency, latencyTone, categoriesOf, filterGames, selectGame, gameById,
   acceleratingGameId, accelerateScope, isAccelerating, chipHtml, railItemHtml, nodeSignature, currentNode,
+  formatDuration, formatLoss, sparklinePoints, networkLabel,
 } from "/shared/game-library.js";
 
 const $ = (selector) => document.querySelector(selector);
@@ -21,6 +22,7 @@ const state = {
   accelOpen: false,
   stopping: false,
   accelDismissed: false,
+  latencyHistory: [],
 };
 
 const formatMs = (value) => formatLatency(value);
@@ -163,7 +165,10 @@ function renderAccelScreen(status) {
   // 只有"按游戏加速"才进全屏页；全局代理在代理页看，不弹这里。
   const activeId = acceleratingGameId(status);
   const connectedNow = Boolean(activeId);
-  if (connectedNow && !state.wasConnected) state.accelDismissed = false;
+  if (connectedNow && !state.wasConnected) {
+    state.accelDismissed = false;
+    state.latencyHistory = [];
+  }
   state.wasConnected = connectedNow;
   const pill = $("#accelPill");
   if (!connectedNow) {
@@ -177,14 +182,19 @@ function renderAccelScreen(status) {
   $("#accelIcon").src = game?.icon || "/icon.svg";
   $("#accelScreen").style.setProperty("--art", "url('" + (game?.icon || "/icon.svg") + "')");
   $("#accelGameName").textContent = game?.name || "加速中";
-  const nodeName = status.selected || "自动选择（最低延迟）";
-  $("#accelNodeName").textContent = nodeName;
-  const node = status.nodes.find((item) => item.name === status.selected);
-  const best = status.nodes.filter((item) => item.latency?.avg != null).sort((a, b) => a.latency.avg - b.latency.avg)[0];
-  const latency = node?.latency?.avg ?? best?.latency?.avg ?? null;
-  const latNode = $("#accelNodeLatency");
-  latNode.textContent = latency == null ? "--" : Math.round(latency) + " ms";
-  latNode.className = latency == null ? "" : latency < 100 ? "good" : latency < 200 ? "mid" : "bad";
+  $("#accelNodeName").textContent = status.selected || "自动选择（最低延迟）";
+  const active = currentNode(status);
+  const latency = active?.latency?.avg ?? null;
+  if (latency != null) {
+    state.latencyHistory = state.latencyHistory.concat(Math.round(latency)).slice(-24);
+  }
+  const latNode = $("#accelLatency");
+  latNode.textContent = latency == null ? "--" : String(Math.round(latency));
+  latNode.className = latencyClass(latency);
+  $("#accelLoss").textContent = formatLoss(active?.latency?.loss);
+  $("#accelSpark").setAttribute("points", sparklinePoints(state.latencyHistory));
+  $("#accelNetwork").textContent = networkLabel(navigator.connection) || "已连接";
+  $("#accelUptime").textContent = formatDuration(status.core?.uptime || 0);
   const picker = $("#accelNodeSelect");
   const signature = nodeSignature(status.nodes);
   if (picker.dataset.signature !== signature) {

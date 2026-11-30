@@ -114,6 +114,58 @@ export function railItemHtml(game, { selected = false, accelerating = false } = 
     + "</button>";
 }
 
+/** 加速时长：毫秒 → 00:00:23。 */
+export function formatDuration(ms) {
+  const total = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const seconds = total % 60;
+  const pad = (value) => String(value).padStart(2, "0");
+  return pad(hours) + ":" + pad(minutes) + ":" + pad(seconds);
+}
+
+/** 丢包率：0.02 → "2%"。 */
+export function formatLoss(value) {
+  if (value === null || value === undefined || !Number.isFinite(Number(value))) return "--";
+  return Math.round(Number(value) * 100) + "%";
+}
+
+/** 延迟采样 → SVG polyline points，viewBox 默认 100×32。 */
+export function sparklinePoints(values, { width = 100, height = 32, ceiling = 0 } = {}) {
+  const list = (values || []).map(Number).filter((value) => Number.isFinite(value) && value >= 0);
+  if (list.length < 2) return "";
+  const top = ceiling > 0 ? ceiling : Math.max(...list, 1) * 1.2;
+  const step = width / (list.length - 1);
+  return list.map((value, index) => {
+    const x = Math.round(index * step * 10) / 10;
+    const y = Math.round((height - Math.min(1, value / top) * height) * 10) / 10;
+    return x + "," + y;
+  }).join(" ");
+}
+
+/** 浏览器给出的网络类型；页面上显示成 Wi-Fi / 移动网络。 */
+export function networkLabel(connection) {
+  if (!connection) return "";
+  if (connection.type === "wifi") return "Wi-Fi";
+  if (connection.type === "cellular") return "移动网络";
+  return connection.effectiveType ? String(connection.effectiveType).toUpperCase() : "";
+}
+
+/** 手机端「我的游戏」：横向大卡片（游戏图做底、左侧图标与名称、右侧加速胶囊）。 */
+export function rowItemHtml(game, { selected = false, accelerating = false } = {}) {
+  const icon = escapeHtml(game.icon || FALLBACK_ICON);
+  return '<button type="button" class="game-row'
+    + (selected ? " selected" : "") + (accelerating ? " accelerating" : "") + '"'
+    + ' data-game="' + escapeHtml(game.id) + '"'
+    + " style=\"--art:url('" + icon + "')\">"
+    + '<span class="row-icon"><img src="' + icon + '" alt="" loading="lazy"'
+    + " onerror=\"this.onerror=null;this.src='" + FALLBACK_ICON + "'\" /></span>"
+    + '<span class="row-info"><strong>' + escapeHtml(game.name) + "</strong>"
+    + "<small>" + escapeHtml(game.category || "") + "</small></span>"
+    + '<span class="row-action">' + (accelerating ? "打开游戏" : "加速") + "</span>"
+    + "</button>";
+}
+
 /** 手机端栅格：图标 + 名称，加速中带角标。 */
 export function gridItemHtml(game, { selected = false, accelerating = false } = {}) {
   return '<button type="button" class="game-tile'

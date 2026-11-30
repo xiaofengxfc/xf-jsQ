@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import {
   escapeHtml, formatLatency, latencyTone, categoriesOf, filterGames, selectGame,
   accelerateScope, acceleratingGameId, isAccelerating, nodeSignature, bestNode,
-  railItemHtml, gridItemHtml,
+  railItemHtml, gridItemHtml, rowItemHtml, formatDuration, formatLoss, sparklinePoints, networkLabel,
 } from "../shared/game-library.js";
 
 const GAMES = [
@@ -96,4 +96,44 @@ test("卡片刻画带上选中态、加速态并转义名称", () => {
   assert.match(tile, /game-tile accelerating/);
   assert.match(tile, /加速中/);
   assert.match(tile, /data-game="x"/);
+});
+
+test("加速时长与丢包率格式化", () => {
+  assert.equal(formatDuration(0), "00:00:00");
+  assert.equal(formatDuration(23000), "00:00:23");
+  assert.equal(formatDuration(3661000), "01:01:01");
+  assert.equal(formatDuration(null), "00:00:00");
+  assert.equal(formatLoss(0), "0%");
+  assert.equal(formatLoss(0.026), "3%");
+  assert.equal(formatLoss(null), "--");
+});
+
+test("走势采样点始终落在画布内", () => {
+  assert.equal(sparklinePoints([42]), "", "少于两个采样点不画");
+  const points = sparklinePoints([10, 20, 30], { width: 100, height: 32 }).split(" ");
+  assert.equal(points.length, 3);
+  assert.equal(points[0], "0,23.1", "最低值按比例落点，不贴底");
+  const ys = points.map((point) => Number(point.split(",")[1]));
+  assert.ok(ys[0] > ys[1] && ys[1] > ys[2], "延迟越高画得越高");
+  for (const point of points) {
+    const [x, y] = point.split(",").map(Number);
+    assert.ok(x >= 0 && x <= 100, "x 越界: " + point);
+    assert.ok(y >= 0 && y <= 32, "y 越界: " + point);
+  }
+  assert.match(sparklinePoints([1, 2, 3], { ceiling: 100 }), /^0,31\.7 50,31\.4 100,31/);
+});
+
+test("网络类型文案", () => {
+  assert.equal(networkLabel({ type: "wifi" }), "Wi-Fi");
+  assert.equal(networkLabel({ type: "cellular" }), "移动网络");
+  assert.equal(networkLabel({ effectiveType: "4g" }), "4G");
+  assert.equal(networkLabel(null), "");
+});
+
+test("手机端大卡片带底图、选中态与加速胶囊", () => {
+  const html = rowItemHtml({ id: "cs2", name: "CS2", category: "FPS", icon: "/i.png" }, { selected: true, accelerating: true });
+  assert.match(html, /class="game-row selected accelerating"/);
+  assert.match(html, /style="--art:url\('\/i\.png'\)"/);
+  assert.match(html, /打开游戏/);
+  assert.match(html, /FPS/);
 });
