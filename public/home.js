@@ -190,8 +190,14 @@ function renderAccelScreen(status) {
       .map((item) => '<option value="' + escapeHtml(item.name) + '">' + escapeHtml(item.name) + "</option>").join("");
   }
   if (document.activeElement !== picker) picker.value = status.selected || "";
-  // 用户主动收起后保持关闭（dismissed），直到再次打开或重新加速。
-  screen.hidden = !(state.accelOpen && !state.stopping && !state.accelDismissed);
+  // 和手机端一致：连上就展示；用户主动收起或正在结束时保持关闭。
+  if (state.stopping || state.accelDismissed) {
+    state.accelOpen = false;
+    screen.hidden = true;
+  } else {
+    state.accelOpen = true;
+    screen.hidden = false;
+  }
   // 关闭全屏页后，主界面仍要能看到当前加速状态，并能点回来。
   const pill = $("#accelPill");
   if (pill) {
