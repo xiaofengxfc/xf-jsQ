@@ -51,7 +51,7 @@ function status(scenario, state) {
     settings: { mode: "tun", gamePackages: ["cs2"], mixedPort: 7890, autoSelect: state.autoSelect, pinned: state.pinned, lastTestAt: Date.now() },
     core: { running: true, version: "1.19.0", admin: true, uptime: 23 * 1000 },
     stats: { download: 3145728, upload: 524288 },
-    version: "0.4.1", activeGame: null, globalProxy: false, subscriptions: [], logs: [],
+    version: "0.4.2", activeGame: null, globalProxy: false, subscriptions: [], logs: [],
   };
   if (scenario === "game") {
     const active = GAMES.find((game) => game.id === state.activeGameId) || GAMES[0];

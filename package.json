@@ -1,6 +1,6 @@
 {
   "name": "xf-accelerator",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "private": true,
   "type": "module",
   "description": "基于 mihomo 内核的节点游戏加速器：游戏库、自动路径检测、自动测速选优",
