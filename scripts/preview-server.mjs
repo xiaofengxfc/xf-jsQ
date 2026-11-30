@@ -1,0 +1,130 @@
+// 本地预览服务：用假数据渲染两端界面，只用于看设计/截图，不碰真实内核。
+// 用法：node scripts/preview-server.mjs --mode android|desktop --port 5181
+import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const PUBLIC_DIR = path.join(ROOT, "public");
+const SHARED_DIR = path.join(ROOT, "shared");
+const ANDROID_WWW = path.join(ROOT, "android", "app", "src", "main", "assets", "www");
+
+const MIME = {
+  ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8", ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon", ".webp": "image/webp",
+};
+
+const GAMES = [
+  { id: "cs2", name: "CS2", short: "CS2", category: "FPS", installed: true, icon: "/game-icons/cs2.png" },
+  { id: "lol", name: "英雄联盟", short: "LOL", category: "MOBA", installed: true, icon: "/game-icons/lol.png" },
+  { id: "genshin", name: "原神", short: "原", category: "开放世界", installed: true, icon: "/game-icons/genshin.png" },
+  { id: "valorant", name: "无畏契约", short: "VAL", category: "FPS", installed: true, icon: "/game-icons/valorant.png" },
+  { id: "pubg", name: "PUBG", short: "PUBG", category: "战术竞技", installed: true, icon: "/game-icons/pubg.png" },
+  { id: "apex", name: "APEX 英雄", short: "APEX", category: "FPS", installed: true, icon: "/game-icons/apex.png" },
+  { id: "zzz", name: "绝区零", short: "绝", category: "动作", installed: true, icon: "/game-icons/zzz.png" },
+  { id: "starrail", name: "崩坏：星穹铁道", short: "星", category: "回合制", installed: true, icon: "/game-icons/starrail.png" },
+  { id: "dota2", name: "DOTA2", short: "D2", category: "MOBA", installed: true, icon: "/game-icons/dota2.png" },
+  { id: "naraka", name: "永劫无间", short: "永", category: "动作竞技", installed: true, icon: "/game-icons/naraka.png" },
+  { id: "overwatch", name: "守望先锋", short: "OW", category: "FPS", installed: true, icon: "/game-icons/overwatch.png" },
+  { id: "palworld", name: "幻兽帕鲁", short: "帕", category: "开放世界", installed: true, icon: "/game-icons/palworld.png" },
+];
+
+function status(scenario) {
+  const base = {
+    connected: false, connecting: false, busy: null, warming: false,
+    nodes: [
+      { name: "HK-01 VLESS 优选", type: "vless", server: "hk01.example.com", port: 443, latency: { avg: 68 } },
+      { name: "JP-02 Hysteria2", type: "hysteria2", server: "jp02.example.com", port: 443, latency: { avg: 92 } },
+      { name: "SG-03 Trojan", type: "trojan", server: "sg03.example.com", port: 443, latency: { avg: 135 } },
+    ],
+    selected: "", subscription: { count: 12, url: "https://example.com/sub", format: "clash" },
+    settings: { mode: "tun", gamePackages: ["cs2"], mixedPort: 7890, autoSelect: true, lastTestAt: Date.now() },
+    core: { running: true, version: "1.19.0", admin: true },
+    stats: { download: 3145728, upload: 524288 },
+    version: "0.4.1", activeGame: null, globalProxy: false, subscriptions: [], logs: [],
+  };
+  if (scenario === "game") {
+    return { ...base, connected: true, scope: "game", activeGame: { id: "cs2", name: "CS2" } };
+  }
+  if (scenario === "global") {
+    return { ...base, connected: true, scope: "global", globalProxy: true };
+  }
+  return { ...base, scope: "idle" };
+}
+
+function serveFile(response, filePath) {
+  fs.readFile(filePath, (error, data) => {
+    if (error) {
+      response.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+      response.end("Not found");
+      return;
+    }
+    response.writeHead(200, {
+      "Content-Type": MIME[path.extname(filePath).toLowerCase()] || "application/octet-stream",
+      "Cache-Control": "no-store",
+      "Content-Length": data.length,
+    });
+    response.end(data);
+  });
+}
+
+export function startPreview({ mode = "desktop", port = 5181 } = {}) {
+  let currentScenario = "idle";
+  const server = http.createServer((request, response) => {
+    const url = new URL(request.url, "http://127.0.0.1");
+    const pathname = url.pathname;
+    if (pathname === "/frame") {
+      const width = Number(url.searchParams.get("w") || 390);
+      const height = Number(url.searchParams.get("h") || 844);
+      const src = url.searchParams.get("src") || "/";
+      const scenario = url.searchParams.get("scenario") || "idle";
+      // 先切好状态再挂 iframe，页面加载时拿到的就是目标场景。
+      const html = "<!doctype html><meta charset=utf-8><style>html,body{margin:0;background:#eef1f6}"
+        + "iframe{border:0;display:block;width:" + width + "px;height:" + height + "px;background:#fff}</style>"
+        + '<iframe id="f" src="about:blank"></iframe>'
+        + "<script>fetch('/api/__scenario?name=" + encodeURIComponent(scenario) + "')"
+        + ".then(function(){document.getElementById('f').src='" + src.replace(/'/g, "\\'") + "'})</script>";
+      response.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+      return response.end(html);
+    }
+    if (pathname === "/api/__scenario") {
+      currentScenario = url.searchParams.get("name") || "idle";
+      response.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+      return response.end(JSON.stringify({ ok: true, data: currentScenario }));
+    }
+    if (pathname.startsWith("/api/")) {
+      const scenario = url.searchParams.get("scenario") || currentScenario;
+      if (pathname === "/api/status") {
+        const body = JSON.stringify({ ok: true, data: status(scenario) });
+        response.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+        return response.end(body);
+      }
+      if (pathname === "/api/games") {
+        // 手机端读 data.games，电脑端读 data 本身是数组。
+        const body = JSON.stringify({ ok: true, data: mode === "android" ? { games: GAMES } : GAMES });
+        response.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+        return response.end(body);
+      }
+      response.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+      return response.end(JSON.stringify({ ok: true, data: {} }));
+    }
+    if (pathname.startsWith("/game-icons/")) return serveFile(response, path.join(PUBLIC_DIR, pathname.slice(1)));
+    if (pathname.startsWith("/shared/")) return serveFile(response, path.join(SHARED_DIR, pathname.slice("/shared/".length)));
+    const baseDir = mode === "android" ? ANDROID_WWW : PUBLIC_DIR;
+    const relative = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
+    const filePath = path.resolve(baseDir, relative);
+    if (!filePath.startsWith(baseDir + path.sep)) { response.writeHead(403); return response.end("Forbidden"); }
+    return serveFile(response, filePath);
+  });
+  return new Promise((resolve) => server.listen(port, "127.0.0.1", () => resolve({ server, port })));
+}
+
+const args = process.argv.slice(2);
+if (args.includes("--run")) {
+  const mode = args[args.indexOf("--mode") + 1] || "desktop";
+  const port = Number(args[args.indexOf("--port") + 1] || 5181);
+  const { port: actual } = await startPreview({ mode, port });
+  console.log("preview " + mode + " http://127.0.0.1:" + actual + "/");
+}

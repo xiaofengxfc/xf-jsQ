@@ -121,7 +121,7 @@ export function gridItemHtml(game, { selected = false, accelerating = false } = 
     + '" data-game="' + escapeHtml(game.id) + '">'
     + iconTag(game, "tile-icon")
     + '<strong class="tile-name">' + escapeHtml(game.name) + "</strong>"
-    + '<em class="tile-badge">' + (accelerating ? "加速中" : "未加速") + "</em>"
+    + (accelerating ? '<em class="tile-badge">加速中</em>' : "")
     + "</button>";
 }
 

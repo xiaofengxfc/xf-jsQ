@@ -1,19 +1,15 @@
+// 游戏库逻辑两端共用：唯一源在 shared/，由 npm run sync-shared 复制到 assets/www/shared/。
+import { createApi } from "./shared/api-client.js";
+import {
+  escapeHtml, formatLatency, latencyTone, categoriesOf, filterGames, gameById,
+  acceleratingGameId, accelerateScope, isAccelerating, chipHtml, gridItemHtml, currentNode,
+} from "./shared/game-library.js";
+
 const $ = (selector) => document.querySelector(selector);
 const $$ = (selector) => Array.from(document.querySelectorAll(selector));
+const api = createApi();
 const state = { status: null, tab: "home", busy: false, games: [], scanning: false, gameCategory: "全部", gameQuery: "", pickedGame: null, accelScreenOpen: false, nodeSheetOpen: false, stopping: false, accelDismissed: false };
 let toastTimer = null;
-
-async function api(path, body) {
-  const response = await fetch(path, {
-    method: body === undefined ? "GET" : "POST",
-    headers: body === undefined ? {} : { "Content-Type": "application/json" },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-  let payload = null;
-  try { payload = await response.json(); } catch { payload = { ok: false, error: "响应解析失败" }; }
-  if (!response.ok || !payload.ok) throw new Error(payload.error || ("HTTP " + response.status));
-  return payload.data;
-}
 
 function toast(message, ok = false) {
   const node = $("#toast");
@@ -24,30 +20,17 @@ function toast(message, ok = false) {
   toastTimer = setTimeout(() => node.classList.remove("show"), 3200);
 }
 
-function formatMs(value) {
-  return value === null || value === undefined || !Number.isFinite(Number(value)) ? "--" : Math.round(Number(value)) + " ms";
-}
+const formatMs = (value) => formatLatency(value);
 function formatTraffic(bytes) {
   const value = Number(bytes) || 0;
   if (value < 1024 * 1024) return Math.round(value / 1024) + " KB";
   if (value < 1024 * 1024 * 1024) return (value / 1024 / 1024).toFixed(1) + " MB";
   return (value / 1024 / 1024 / 1024).toFixed(2) + " GB";
 }
-function latencyClass(value) {
-  if (value === null || value === undefined) return "";
-  if (value < 100) return "good";
-  if (value < 200) return "mid";
-  return "bad";
-}
+const latencyClass = (value) => (latencyTone(value) === "none" ? "" : latencyTone(value));
+// 选中节点优先；自动选择时用当前实际在用的（最低延迟）节点，否则出口节点会一直显示 "--"。
 function currentLatency(status) {
-  // 选中节点优先；自动选择时用当前实际在用的（最低延迟）节点，
-  // 否则出口节点会一直显示 "--"。
-  const picked = status.selected ? status.nodes.find((item) => item.name === status.selected) : null;
-  if (picked?.latency?.avg != null) return picked.latency.avg;
-  const best = status.nodes
-    .filter((item) => item.latency && item.latency.avg != null)
-    .sort((a, b) => a.latency.avg - b.latency.avg)[0];
-  return best?.latency?.avg ?? null;
+  return currentNode(status)?.latency?.avg ?? null;
 }
 
 function render() {
@@ -122,9 +105,9 @@ function renderUnsafe() {
   $("#autoSelect").checked = Boolean(status.settings?.autoSelect);
 
   // 加速范围不再是设置项：代理页/磁贴连全局，游戏页连单个游戏，这里只做展示。
-  const activeScope = status.scope === "game" ? "game" : "global";
+  const activeScope = accelerateScope(status);
   const scopeModeText = $("#scopeMode");
-  if (scopeModeText) scopeModeText.textContent = connected ? (activeScope === "game" ? "仅加速选中的游戏" : "全局代理") : "未连接";
+  if (scopeModeText) scopeModeText.textContent = activeScope === "idle" ? "未连接" : activeScope === "game" ? "仅加速选中的游戏" : "全局代理";
   // 服务端历史版本可能把包名列表序列化成字符串，这里统一归一成数组，
   // 否则一次类型不符就会让整个 render 抛错，节点列表也跟着空白。
   const rawPicked = status.settings?.gamePackages;
@@ -133,10 +116,14 @@ function renderUnsafe() {
     : typeof rawPicked === "string"
       ? rawPicked.split(",").map((item) => item.trim()).filter(Boolean)
       : [];
+  // 进入游戏页时默认选中"当前正在加速的游戏"，没有就选上次记住的。
+  if (!state.pickedGame) state.pickedGame = acceleratingGameId(status) || picked[0] || null;
   $("#gameCount").textContent = picked.length + " 个";
-  $("#scopeHint").textContent = connected && activeScope === "game"
-    ? "正在只加速选中的游戏，其它应用保持直连"
-    : "在这里加速只影响选中的那个游戏，其它应用保持直连；需要整机加速请去「代理」页。";
+  $("#scopeHint").textContent = activeScope === "global"
+    ? "当前是全局代理（代理页/磁贴开启），在这里点加速会改为只加速选中的游戏。"
+    : activeScope === "game"
+      ? "正在只加速选中的游戏，其它应用保持直连。"
+      : "在这里加速只影响选中的那个游戏，其它应用保持直连；需要整机加速请去「代理」页。";
   $("#gameEmpty").hidden = state.games.length > 0;
   renderGames(picked);
 
@@ -194,17 +181,18 @@ function renderGames(picked) {
   const list = $("#gameList");
   if (!list) return;
   const pickedList = Array.isArray(picked) ? picked : [];
-  const key = state.games.length + "|" + pickedList.join(",") + "|" + state.gameCategory + "|" + state.gameQuery;
   renderCategories();
-  const filtered = state.games.filter((game) => {
-    if (state.gameCategory && state.gameCategory !== "全部" && game.category !== state.gameCategory) return false;
-    const q = state.gameQuery.trim().toLowerCase();
-    if (!q) return true;
-    return game.name.toLowerCase().includes(q) || game.category.toLowerCase().includes(q);
-  });
+  const visible = filterGames(state.games, { query: state.gameQuery, category: state.gameCategory, installedOnly: false });
+  // 只在内容真的变了才重建：两秒一次的轮询不该把点击态和滚动位置打散。
+  const key = [
+    visible.map((game) => game.id).join(","),
+    state.pickedGame || "",
+    acceleratingGameId(state.status) || "",
+    accelerateScope(state.status),
+  ].join("|");
   if (list.dataset.key === key) { renderAccelBar(pickedList); return; }
   list.dataset.key = key;
-  if (!filtered.length) {
+  if (!visible.length) {
     list.innerHTML = "";
     $("#gameEmpty").hidden = false;
     $("#gameEmpty").textContent = state.games.length ? "没有匹配的游戏" : "本机还没有安装游戏库内的游戏";
@@ -212,57 +200,45 @@ function renderGames(picked) {
     return;
   }
   $("#gameEmpty").hidden = true;
-  // 卡片式图标栅格：图标用游戏首字 + 主题色，右下角标已安装。
-  list.innerHTML = filtered.map((game) => {
-    const active = pickedList.includes(game.id);
-    const selected = state.pickedGame === game.id;
-    // 图标用应用自带的官方图标；个别应用没有图标时退回首字色块。
-    const icon = game.icon
-      ? '<span class="game-icon"><img src="' + game.icon + '" alt="" /></span>'
-      : '<span class="game-icon fallback" style="background:' + escapeHtml(game.tone || "#2563eb") + '">' + escapeHtml(game.short || game.name.slice(0, 1)) + '</span>';
-    return '<button class="game-card' + (active ? " active" : "") + (selected ? " selected" : "") + '" data-id="' + escapeHtml(game.id) + '">' +
-      icon +
-      "<strong>" + escapeHtml(game.name) + "</strong>" +
-      "<small>" + escapeHtml(game.category) + "</small>" +
-      "</button>";
-  }).join("");
-  $$("#gameList .game-card").forEach((card) => {
-    card.addEventListener("click", () => pickGame(card.dataset.id));
-  });
+  list.innerHTML = visible.map((game) => gridItemHtml(game, {
+    selected: state.pickedGame === game.id,
+    accelerating: isAccelerating(state.status, game.id),
+  })).join("");
   renderAccelBar(pickedList);
 }
 
 function renderCategories() {
   const bar = $("#catBar");
   if (!bar) return;
-  const cats = ["全部"].concat(Array.from(new Set(state.games.map((game) => game.category))));
-  const key = cats.join(",") + "|" + state.gameCategory;
+  const categories = categoriesOf(state.games);
+  if (!categories.includes(state.gameCategory)) state.gameCategory = "全部";
+  const key = categories.join("|") + "|" + state.gameCategory;
   if (bar.dataset.key === key) return;
   bar.dataset.key = key;
-  bar.innerHTML = cats.map((cat) => '<button class="cat-chip' + (state.gameCategory === cat ? " active" : "") + '" data-cat="' + escapeHtml(cat) + '">' + escapeHtml(cat) + "</button>").join("");
-  $$("#catBar .cat-chip").forEach((chip) => {
-    chip.addEventListener("click", () => {
-      state.gameCategory = chip.dataset.cat;
-      $("#gameList").dataset.key = "";
-      render();
-    });
-  });
+  bar.innerHTML = categories.map((category) => chipHtml(category, category === state.gameCategory)).join("");
 }
 
 function renderAccelBar(pickedList) {
   const bar = $("#accelBar");
   if (!bar) return;
-  const game = state.games.find((item) => item.id === state.pickedGame);
+  const game = gameById(state.games, state.pickedGame) || gameById(state.games, pickedList[0]);
   if (!game) { bar.hidden = true; return; }
+  if (!state.pickedGame) state.pickedGame = game.id;
   bar.hidden = false;
+  const thumb = $("#accelThumb");
+  if (thumb) {
+    thumb.innerHTML = game.icon
+      ? '<img src="' + escapeHtml(game.icon) + '" alt="" />'
+      : "";
+    thumb.hidden = !game.icon;
+  }
   $("#accelName").textContent = game.name;
-  // 只有"这次连接就是为这个游戏建立的"才算加速中；全局代理时 gamePackages 里
+  // 只有"这次连接就是为这个游戏建立的"才算加速中（F3）：全局代理时 gamePackages 里
   // 仍留着上次选中的游戏，只看 connected 会把它误显示成正在加速。
-  const gameScope = state.status?.scope === "game";
-  const accelerating = Boolean(state.status?.connected) && gameScope && pickedList.includes(game.id);
+  const accelerating = isAccelerating(state.status, game.id);
   $("#accelState").textContent = accelerating
     ? "加速中 · 可以直接启动游戏"
-    : state.status?.connected
+    : accelerateScope(state.status) === "global"
       ? "当前是全局代理 · 点「立即加速」改为只加速此游戏"
       : "已安装 · 可加速";
   const btn = $("#accelBtn");
@@ -274,19 +250,17 @@ function renderAccelBar(pickedList) {
 }
 
 function pickedGameEntry() {
-  // 可能通过别处发起连接（例如上次会话还在加速），优先用当前加速的勾选游戏。
-  const picked = state.status?.settings?.gamePackages;
-  const list = Array.isArray(picked) ? picked : [];
-  const id = state.pickedGame || list[0] || null;
-  if (id && !state.pickedGame) state.pickedGame = id;
-  return state.games.find((item) => item.id === id) || null;
+  // 可能通过别处发起连接（例如磁贴还在加速），优先用真正在加速的那个游戏。
+  const game = gameById(state.games, acceleratingGameId(state.status) || state.pickedGame);
+  if (game) state.pickedGame = game.id;
+  return game;
 }
 
 function renderAccelScreen(status) {
   const screen = $("#accelScreen");
   if (!screen) return;
   // 全局代理不是"某个游戏在加速"，不该弹这个游戏的全屏加速页。
-  const connected = Boolean(status?.connected) && status?.scope === "game";
+  const connected = accelerateScope(status) === "game";
   // 新一次连接开始时重置"已收起"，让加速成功后能自动展示；同一次会话内收起后保持关闭。
   if (connected && !state.wasConnected) state.accelDismissed = false;
   state.wasConnected = connected;
@@ -354,9 +328,8 @@ async function switchNode(name) {
   }
 }
 
-async function pickGame(id) {
+function pickGame(id) {
   state.pickedGame = id;
-  $("#gameList").dataset.key = "";
   render();
 }
 
@@ -395,33 +368,6 @@ async function acceleratePicked() {
   }
 }
 
-async function toggleGame(id, pickedList) {
-  const next = pickedList.includes(id) ? pickedList.filter((item) => item !== id) : pickedList.concat(id);
-  try {
-    state.status = await api("/api/settings", { gamePackages: next });
-    render();
-    toast(next.length ? "已加入 " + next.length + " 个游戏" : "已清空加速游戏", true);
-  } catch (error) {
-    toast(error.message || String(error));
-  }
-}
-
-async function saveGames(event) {
-  const picked = $$("#gameList input[type=checkbox]:checked").map((box) => box.dataset.pkg);
-  // 先本地回显，避免等服务端返回时勾选框闪回未选中。
-  if (state.status?.settings) state.status.settings.gamePackages = picked;
-  $("#gameCount").textContent = picked.length + " 个";
-  try {
-    state.status = await api("/api/settings", { gamePackages: picked });
-    $("#gameList").dataset.signature = "";
-    render();
-    toast(picked.length ? "已添加 " + picked.length + " 个游戏" : "已清空游戏列表", true);
-  } catch (error) {
-    toast(error.message || String(error));
-    if (event?.target) event.target.checked = !event.target.checked;
-  }
-}
-
 async function scanGames() {
   if (state.scanning) return;
   state.scanning = true;
@@ -431,7 +377,7 @@ async function scanGames() {
     const data = await api("/api/games");
     state.games = data.games || [];
     state.status = await api("/api/status");
-    $("#gameList").dataset.signature = "";
+    $("#gameList").dataset.key = "";
     render();
     toast(state.games.length ? "本机已安装 " + state.games.length + " 款游戏" : "本机还没有安装游戏库内的游戏", state.games.length > 0);
   } catch (error) {
@@ -441,10 +387,6 @@ async function scanGames() {
     if (button) { button.disabled = false; button.textContent = "刷新"; }
   }
 }
-function escapeHtml(value) {
-  return String(value ?? "").replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char]));
-}
-
 async function refresh() {
   try {
     state.status = await api("/api/status");
@@ -613,13 +555,8 @@ function bind() {
     }
   });
   $("#accelBtn").addEventListener("click", () => {
-    const picked = state.status?.settings?.gamePackages;
-    const pickedList = Array.isArray(picked) ? picked : [];
-    if (state.status?.connected && state.status?.scope === "game" && state.pickedGame && pickedList.includes(state.pickedGame)) {
-      nativeAction("launch:" + state.pickedGame);
-    } else {
-      acceleratePicked();
-    }
+    if (isAccelerating(state.status, state.pickedGame)) nativeAction("launch:" + state.pickedGame);
+    else acceleratePicked();
   });
   $("#stopBtn").addEventListener("click", () => {
     nativeAction("disconnect");
@@ -627,7 +564,17 @@ function bind() {
   });
   $("#gameSearch").addEventListener("input", (event) => {
     state.gameQuery = event.target.value;
-    $("#gameList").dataset.key = "";
+    render();
+  });
+  // 事件委托：列表和分类重建时不用重新绑监听。
+  $("#gameList").addEventListener("click", (event) => {
+    const tile = event.target.closest("[data-game]");
+    if (tile) pickGame(tile.dataset.game);
+  });
+  $("#catBar").addEventListener("click", (event) => {
+    const chip = event.target.closest("[data-category]");
+    if (!chip) return;
+    state.gameCategory = chip.dataset.category;
     render();
   });
   $("#autoSelect").addEventListener("change", async (event) => {
@@ -668,6 +615,9 @@ window.XFOnState = function (stateName, message) {
 
 async function boot() {
   bind();
+  // 支持 ?tab=games 这类深链：便于从磁贴/通知直接落页，也方便本地截图核对。
+  const initialTab = new URLSearchParams(window.location.search).get("tab");
+  if (initialTab && document.getElementById("page-" + initialTab)) switchTab(initialTab);
   await refresh();
   window["set" + "Interval"](refresh, 2000);
   document.addEventListener("visibilitychange", () => {

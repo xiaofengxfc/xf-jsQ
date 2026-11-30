@@ -89,29 +89,29 @@
       </section>
 
       <section class="page" id="page-games">
-        <div class="page-head">
+        <div class="biu-head">
           <div>
             <span class="eyebrow">GAME BOOST</span>
             <h2>游戏加速</h2>
-            <p>从内置游戏库选择，只让选中游戏的流量走加速通道。</p>
           </div>
-          <button class="ghost-btn" id="scanGames">刷新</button>
+          <div class="biu-head-side">
+            <span class="biu-count" id="gameCount">0 个</span>
+            <button class="ghost-btn small" id="scanGames">刷新</button>
+          </div>
         </div>
 
-        <div class="card">
-          <div class="card-head">
-            <div><h3>加速方式</h3><p id="scopeHint">在这里加速只影响选中的那个游戏，其它应用保持直连；需要整机加速请去「代理」页。</p></div>
-          </div>
-          <div class="row"><span>已选游戏</span><strong id="gameCount">0 个</strong></div>
-        </div>
+        <label class="biu-search">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.6-3.6" /></svg>
+          <input id="gameSearch" type="search" placeholder="搜索游戏名 / 分类" autocomplete="off" />
+        </label>
 
-        <div class="search-wrap">
-          <input class="text-input" id="gameSearch" type="search" placeholder="搜索游戏名 / 分类" autocomplete="off" />
-        </div>
         <div class="cat-bar" id="catBar"></div>
-        <div class="game-grid" id="gameList"></div>
+        <p class="biu-hint" id="scopeHint">在这里加速只影响选中的那个游戏，其它应用保持直连；需要整机加速请去「代理」页。</p>
+
+        <div class="biu-grid" id="gameList"></div>
         <div class="empty" id="gameEmpty">正在读取游戏库…</div>
         <div class="accel-bar" id="accelBar" hidden>
+          <span class="accel-thumb" id="accelThumb"></span>
           <div class="accel-info"><strong id="accelName">--</strong><small id="accelState">已就绪</small></div>
           <div class="accel-actions">
             <button class="ghost-btn small" id="stopBtn" hidden>断开</button>
@@ -225,6 +225,6 @@
   </div>
 
   <div class="toast" id="toast"></div>
-  <script src="/app.js"></script>
+  <script type="module" src="/app.js"></script>
 </body>
 </html>
