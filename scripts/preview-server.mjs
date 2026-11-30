@@ -80,12 +80,15 @@ export function startPreview({ mode = "desktop", port = 5181 } = {}) {
       const height = Number(url.searchParams.get("h") || 844);
       const src = url.searchParams.get("src") || "/";
       const scenario = url.searchParams.get("scenario") || "idle";
-      // 先切好状态再挂 iframe，页面加载时拿到的就是目标场景。
+      const click = url.searchParams.get("click") || "";
+      // 先切好状态再挂 iframe，页面加载时拿到的就是目标场景；click 用来验证点选交互。
       const html = "<!doctype html><meta charset=utf-8><style>html,body{margin:0;background:#eef1f6}"
         + "iframe{border:0;display:block;width:" + width + "px;height:" + height + "px;background:#fff}</style>"
         + '<iframe id="f" src="about:blank"></iframe>'
         + "<script>fetch('/api/__scenario?name=" + encodeURIComponent(scenario) + "')"
-        + ".then(function(){document.getElementById('f').src='" + src.replace(/'/g, "\\'") + "'})</script>";
+        + ".then(function(){var f=document.getElementById('f');"
+        + "f.onload=function(){setTimeout(function(){try{var el=f.contentDocument.querySelector('" + click.replace(/'/g, "\\'") + "');if(el)el.click()}catch(e){}},600)};"
+        + "f.src='" + src.replace(/'/g, "\\'") + "'})</script>";
       response.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
       return response.end(html);
     }
