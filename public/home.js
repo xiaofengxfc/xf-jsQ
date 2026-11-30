@@ -12,6 +12,7 @@ const state = {
   pendingAction: null,
   categorySignature: "",
   accelOpen: false,
+  stopping: false,
 };
 
 function escapeHtml(value) {
@@ -184,7 +185,7 @@ function renderAccelScreen(status) {
       .map((item) => '<option value="' + escapeHtml(item.name) + '">' + escapeHtml(item.name) + "</option>").join("");
   }
   if (document.activeElement !== picker) picker.value = status.selected || "";
-  if (state.accelOpen) screen.hidden = false;
+  screen.hidden = !(state.accelOpen && !state.stopping);
   // 关闭全屏页后，主界面仍要能看到当前加速状态，并能点回来。
   const pill = $("#accelPill");
   if (pill) {
@@ -390,13 +391,20 @@ function bind() {
     if (event.key === "Escape" && state.accelOpen) closeAccelScreen();
   });
   $("#accelStop").addEventListener("click", async () => {
+    // 立刻收起并标记"结束中"，避免刷新时又因为 connected 还是 true 而弹回来。
+    state.stopping = true;
+    state.accelOpen = false;
+    $("#accelScreen").hidden = true;
     try {
       await api("/api/disconnect");
-      state.accelOpen = false;
-      $("#accelScreen").hidden = true;
-      await refreshStatus();
       toast("已结束加速", true);
-    } catch (error) { toast(error.message); }
+    } catch (error) {
+      toast(error.message);
+    } finally {
+      state.stopping = false;
+      await refreshStatus();
+      $("#accelScreen").hidden = true;
+    }
   });
   $("#accelStartGame").addEventListener("click", async () => {
     // 启动游戏不影响加速：全屏页保持打开，加速状态继续。

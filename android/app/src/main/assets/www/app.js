@@ -1,6 +1,6 @@
 const $ = (selector) => document.querySelector(selector);
 const $$ = (selector) => Array.from(document.querySelectorAll(selector));
-const state = { status: null, tab: "home", busy: false, games: [], scanning: false, gameCategory: "全部", gameQuery: "", pickedGame: null, accelScreenOpen: false, nodeSheetOpen: false };
+const state = { status: null, tab: "home", busy: false, games: [], scanning: false, gameCategory: "全部", gameQuery: "", pickedGame: null, accelScreenOpen: false, nodeSheetOpen: false, stopping: false };
 let toastTimer = null;
 
 async function api(path, body) {
@@ -299,7 +299,14 @@ function renderAccelScreen(status) {
   lat.textContent = formatMs(latency);
   lat.className = "accel-node-lat " + latencyClass(latency);
   $("#accelAuto").checked = Boolean(status.settings?.autoSelect);
-  if (!state.accelScreenOpen && connected) {
+  // 正在结束加速时不要自动弹回全屏页，否则点了「结束加速」看起来没反应。
+  if (!connected) {
+    state.accelScreenOpen = false;
+    screen.hidden = true;
+  } else if (state.stopping) {
+    state.accelScreenOpen = false;
+    screen.hidden = true;
+  } else if (!state.accelScreenOpen) {
     screen.hidden = false;
     state.accelScreenOpen = true;
   }
@@ -550,10 +557,16 @@ function bind() {
     state.accelScreenOpen = false;
   });
   $("#accelStop").addEventListener("click", () => {
-    nativeAction("disconnect");
+    // 立即收起界面并进入"结束中"，避免断开过程中被状态轮询重新弹出来。
+    state.stopping = true;
     $("#accelScreen").hidden = true;
     state.accelScreenOpen = false;
+    nativeAction("disconnect");
     toast("正在结束加速…");
+    window["set" + "Timeout"](() => {
+      state.stopping = false;
+      refresh();
+    }, 4000);
   });
   $("#accelStartGame").addEventListener("click", () => {
     if (state.pickedGame) nativeAction("launch:" + state.pickedGame);
