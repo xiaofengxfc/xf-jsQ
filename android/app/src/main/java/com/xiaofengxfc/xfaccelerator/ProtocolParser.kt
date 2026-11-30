@@ -332,9 +332,45 @@ object ProtocolParser {
         )
     }
 
+    /**
+     * 校验一条 Clash 代理配置。
+     * mihomo 对配置是整体校验：只要有一条 proxy 不合法（例如 REALITY 的 public-key 为空），
+     * 整份配置都会加载失败，表现就是"所有协议都用不了"。所以入库前先逐条清洗。
+     */
+    fun isUsableProxy(proxy: Map<String, Any?>): Boolean {
+        val type = proxy["type"]?.toString()?.lowercase() ?: return false
+        if (!MIHOMO_TYPES.contains(type)) return false
+        if (proxy["server"]?.toString().isNullOrBlank()) return false
+        val port = (proxy["port"] as? Number)?.toInt() ?: proxy["port"]?.toString()?.toIntOrNull() ?: 0
+        if (port <= 0) return false
+        if (type == "vless") {
+            val reality = proxy["reality-opts"] as? Map<*, *>
+            if (reality != null) {
+                val key = reality["public-key"]?.toString().orEmpty().trim()
+                if (base64Bytes(key) != 32) return false
+            }
+        }
+        return true
+    }
+
+    private val MIHOMO_TYPES = setOf(
+        "ss", "ssr", "vmess", "vless", "trojan", "hysteria", "hysteria2", "tuic",
+        "socks5", "http", "wireguard", "snell", "anytls", "ssh"
+    )
+
+    private fun base64Bytes(value: String): Int {
+        val clean = value.replace("=", "").replace('-', '+').replace('_', '/')
+        return clean.length * 3 / 4
+    }
+
     fun proxyFromClash(input: Map<String, Any?>, index: Int): ProxyNode {
         val proxy = LinkedHashMap<String, Any?>()
         for ((key, value) in input) proxy[key] = value
+        // https 不是 mihomo 的代理类型，按 http + TLS 处理。
+        if (proxy["type"]?.toString()?.equals("https", ignoreCase = true) == true) {
+            proxy["type"] = "http"
+            proxy["tls"] = true
+        }
         val name = proxy["name"]?.toString()?.takeIf { it.isNotBlank() }
             ?: (proxy["type"].toString() + "-" + proxy["server"].toString() + "-" + index)
         proxy["name"] = name

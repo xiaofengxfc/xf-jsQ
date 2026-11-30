@@ -549,24 +549,29 @@ object AppController {
     fun updateSettings(body: JSONObject): JSONObject {
         if (body.has("accelScope")) {
             val scope = if (body.optString("accelScope") == "selected") "selected" else "all"
-            prefs.accelScope = scope
+            // 只有已经勾选了游戏才允许切到"仅加速游戏"，否则给出明确提示。
             if (scope == "selected" && GameScanner.selected(appContext, prefs).isEmpty()) {
                 throw IllegalStateException("请先勾选要加速的游戏")
             }
+            prefs.accelScope = scope
             log("加速范围已切换为: " + if (scope == "selected") "仅选中的游戏" else "全局加速")
         }
         if (body.has("gamePackages")) {
             val array = body.optJSONArray("gamePackages") ?: org.json.JSONArray()
             val list = ArrayList<String>()
             for (i in 0 until array.length()) {
-                val value = array.optString(i)
+                val value = array.optString(i).trim()
                 if (value.isBlank()) continue
-                // 传进来的是游戏库 id 时换算成实际包名；直接给包名也接受。
-                val pkg = GameLibrary.packageFor(appContext, value) ?: value
-                list.add(pkg)
+                // 统一存游戏库 id：界面按 id 比对勾选状态，勾选后重启也不会丢。
+                val id = if (GameLibrary.GAMES.any { it.id == value }) value
+                    else GameLibrary.GAMES.firstOrNull { entry -> entry.packages.contains(value) }?.id ?: value
+                list.add(id)
             }
             GameScanner.saveSelection(prefs, list)
             log("已选 " + list.size + " 个游戏:" + list.joinToString(","))
+            if (prefs.accelScope == "selected" && list.isEmpty()) {
+                throw IllegalStateException("请先勾选要加速的游戏")
+            }
         }
         if (body.has("autoSelect")) prefs.autoSelect = body.optBoolean("autoSelect", prefs.autoSelect)
         if (body.has("subscriptionUrl")) prefs.subscriptionUrl = body.optString("subscriptionUrl", prefs.subscriptionUrl)

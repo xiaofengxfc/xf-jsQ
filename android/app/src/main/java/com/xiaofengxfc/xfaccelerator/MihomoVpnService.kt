@@ -129,9 +129,14 @@ class MihomoVpnService : VpnService() {
         val scope = AppController.prefs.accelScope
         AppController.log("加速范围: " + if (scope == "selected") "仅选中的游戏" else "全局")
         if (scope != "selected") return
-        val games = GameScanner.selected(this, AppController.prefs)
+        val selectedIds = GameScanner.selected(this, AppController.prefs)
+        if (selectedIds.isEmpty()) {
+            throw IllegalStateException("还没有勾选要加速的游戏，请先在「游戏」页选择")
+        }
+        // 勾选存的是游戏库 id，这里换算成本机实际安装的包名。
+        val games = selectedIds.mapNotNull { id -> GameLibrary.packageFor(this, id) }
         if (games.isEmpty()) {
-            throw IllegalStateException("还没有勾选要加速的游戏，请先在节点页选择")
+            throw IllegalStateException("勾选的游戏都没有安装，无法按应用加速")
         }
         for (pkg in games) {
             try {

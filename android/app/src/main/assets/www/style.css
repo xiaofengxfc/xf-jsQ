@@ -198,8 +198,11 @@ button { border: 0; }
   font-family: inherit; transition: border-color .15s, transform .12s; }
 .game-card:active { transform: scale(.97); }
 .game-card.selected, .game-card.active { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
-.game-icon { width: 54px; height: 54px; border-radius: 16px; display: grid; place-items: center;
-  color: #fff; font-size: 21px; font-weight: 700; letter-spacing: 0; }
+.game-icon { width: 56px; height: 56px; border-radius: 16px; display: grid; place-items: center;
+  color: #fff; font-size: 21px; font-weight: 700; letter-spacing: 0; overflow: hidden; flex: 0 0 auto;
+  background: var(--bg); }
+.game-icon img { width: 100%; height: 100%; object-fit: cover; display: block; border-radius: inherit; }
+.game-icon.fallback { color: #fff; }
 .game-card strong { font-size: 12px; font-weight: 600; color: var(--text); text-align: center;
   max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .game-card small { font-size: 10px; color: var(--muted); }

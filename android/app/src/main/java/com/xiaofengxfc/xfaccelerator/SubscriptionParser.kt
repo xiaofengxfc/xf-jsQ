@@ -170,12 +170,20 @@ object SubscriptionParser {
                 }
             }
             if (proxies.isEmpty()) throw IllegalArgumentException("Clash 订阅中没有可用的 proxies 节点")
-            nodes = proxies.mapIndexedNotNull { index, item ->
-                val map = stringifyKeys(item) as? Map<*, *> ?: return@mapIndexedNotNull null
-                if (map["name"] == null || map["type"] == null || map["server"] == null) return@mapIndexedNotNull null
+            val accepted = ArrayList<ProxyNode>()
+            proxies.forEachIndexed { index, item ->
+                val map = stringifyKeys(item) as? Map<*, *> ?: return@forEachIndexed
+                if (map["name"] == null || map["type"] == null || map["server"] == null) return@forEachIndexed
                 @Suppress("UNCHECKED_CAST")
-                ProtocolParser.proxyFromClash(map as Map<String, Any?>, index)
+                val raw = map as Map<String, Any?>
+                if (!ProtocolParser.isUsableProxy(raw)) {
+                    // 单条坏节点只跳过，不能让它拖垮整份订阅。
+                    errors.add("跳过不可用节点：" + raw["name"].toString())
+                    return@forEachIndexed
+                }
+                accepted.add(ProtocolParser.proxyFromClash(raw, accepted.size))
             }
+            nodes = accepted
         } else {
             var payload = text
             if (!payload.contains("://")) {

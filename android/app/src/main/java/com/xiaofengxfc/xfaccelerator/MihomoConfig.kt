@@ -26,7 +26,10 @@ object MihomoConfig {
     ): String {
         if (nodes.isEmpty()) throw IllegalStateException("没有可用节点，无法生成配置")
         val tunEnabled = tunFd > 0
-        val names = nodes.map { it.name }
+        // 兜底过滤：缓存里可能留着内核不认的代理，混进去会让整份配置加载失败。
+        val usable = nodes.filter { ProtocolParser.isUsableProxy(it.proxy) }
+        if (usable.isEmpty()) throw IllegalStateException("没有可用节点，全部被内核拒绝")
+        val names = usable.map { it.name }
         val dns = linkedMapOf<String, Any?>(
             "enable" to true,
             "listen" to "127.0.0.1:1053",
@@ -55,7 +58,7 @@ object MihomoConfig {
             "find-process-mode" to "off",
             "profile" to linkedMapOf("store-selected" to true, "store-fake-ip" to true),
             "dns" to dns,
-            "proxies" to nodes.map { it.proxy },
+            "proxies" to usable.map { it.proxy },
             "proxy-groups" to listOf(
                 linkedMapOf(
                     "name" to "AUTO",

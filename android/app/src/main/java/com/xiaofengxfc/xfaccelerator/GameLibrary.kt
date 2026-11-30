@@ -71,10 +71,14 @@ object GameLibrary {
         return installedPackages(context, entry).firstOrNull()
     }
 
+    /** 只返回本机已安装的游戏；图标直接用应用自身的官方图标。 */
     fun toJson(context: Context): JSONArray {
         val array = JSONArray()
+        val pm = context.packageManager
         for (entry in GAMES) {
             val pkgs = installedPackages(context, entry)
+            if (pkgs.isEmpty()) continue
+            val icon = drawableToBase64(pm.getApplicationIcon(pkgs[0]))
             array.put(
                 JSONObject()
                     .put("id", entry.id)
@@ -83,9 +87,26 @@ object GameLibrary {
                     .put("short", entry.short.ifBlank { entry.name.take(1) })
                     .put("tone", entry.tone)
                     .put("packages", JSONArray(pkgs))
-                    .put("installed", pkgs.isNotEmpty())
+                    .put("installed", true)
+                    .put("icon", icon ?: JSONObject.NULL)
             )
         }
         return array
+    }
+
+    private fun drawableToBase64(drawable: android.graphics.drawable.Drawable?): String? {
+        if (drawable == null) return null
+        return try {
+            val size = 96
+            val bitmap = android.graphics.Bitmap.createBitmap(size, size, android.graphics.Bitmap.Config.ARGB_8888)
+            val canvas = android.graphics.Canvas(bitmap)
+            drawable.setBounds(0, 0, size, size)
+            drawable.draw(canvas)
+            val stream = java.io.ByteArrayOutputStream()
+            bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, stream)
+            "data:image/png;base64," + android.util.Base64.encodeToString(stream.toByteArray(), android.util.Base64.NO_WRAP)
+        } catch (_: Exception) {
+            null
+        }
     }
 }

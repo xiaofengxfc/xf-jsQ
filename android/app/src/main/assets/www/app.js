@@ -200,7 +200,7 @@ function renderGames(picked) {
   if (!filtered.length) {
     list.innerHTML = "";
     $("#gameEmpty").hidden = false;
-    $("#gameEmpty").textContent = state.games.length ? "没有匹配的游戏" : "正在读取游戏库…";
+    $("#gameEmpty").textContent = state.games.length ? "没有匹配的游戏" : "本机还没有安装游戏库内的游戏";
     renderAccelBar(pickedList);
     return;
   }
@@ -209,11 +209,14 @@ function renderGames(picked) {
   list.innerHTML = filtered.map((game) => {
     const active = pickedList.includes(game.id);
     const selected = state.pickedGame === game.id;
+    // 图标用应用自带的官方图标；个别应用没有图标时退回首字色块。
+    const icon = game.icon
+      ? '<span class="game-icon"><img src="' + game.icon + '" alt="" /></span>'
+      : '<span class="game-icon fallback" style="background:' + escapeHtml(game.tone || "#2563eb") + '">' + escapeHtml(game.short || game.name.slice(0, 1)) + '</span>';
     return '<button class="game-card' + (active ? " active" : "") + (selected ? " selected" : "") + '" data-id="' + escapeHtml(game.id) + '">' +
-      '<span class="game-icon" style="background:' + escapeHtml(game.tone || "#2563eb") + '">' + escapeHtml(game.short || game.name.slice(0, 1)) + "</span>" +
+      icon +
       "<strong>" + escapeHtml(game.name) + "</strong>" +
       "<small>" + escapeHtml(game.category) + "</small>" +
-      (game.installed ? '<em class="dot"></em>' : "") +
       "</button>";
   }).join("");
   $$("#gameList .game-card").forEach((card) => {
@@ -247,7 +250,7 @@ function renderAccelBar(pickedList) {
   bar.hidden = false;
   $("#accelName").textContent = game.name;
   const accelerating = Boolean(state.status?.connected) && pickedList.includes(game.id);
-  $("#accelState").textContent = accelerating ? "加速中" : game.installed ? "已安装 · 可加速" : "未安装（仍可加入加速列表）";
+  $("#accelState").textContent = accelerating ? "加速中" : "已安装 · 可加速";
   const btn = $("#accelBtn");
   btn.textContent = accelerating ? "加速中" : "立即加速";
   btn.disabled = accelerating;
@@ -320,8 +323,7 @@ async function scanGames() {
     state.status = await api("/api/status");
     $("#gameList").dataset.signature = "";
     render();
-    const installed = state.games.filter((item) => item.installed).length;
-    toast(installed ? "本机已安装 " + installed + " 款库内游戏" : "库内游戏都还没装，仍可先加入加速列表", true);
+    toast(state.games.length ? "本机已安装 " + state.games.length + " 款游戏" : "本机还没有安装游戏库内的游戏", state.games.length > 0);
   } catch (error) {
     toast("读取游戏库失败：" + (error.message || String(error)));
   } finally {

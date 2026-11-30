@@ -120,7 +120,7 @@ function renderSelected() {
 }
 
 function renderCategories() {
-  const categories = ["全部", ...new Set(state.games.map((game) => game.category))];
+  const categories = ["全部", ...new Set(state.games.filter((game) => game.installed).map((game) => game.category))];
   const signature = categories.join("|");
   if (signature === state.categorySignature) return;
   state.categorySignature = signature;
@@ -130,7 +130,9 @@ function renderCategories() {
 
 function visibleGames() {
   const query = state.query.trim().toLowerCase();
+  // 只展示本机已经安装的游戏；没装的游戏不进入游戏库。
   return state.games.filter((game) => {
+    if (!game.installed) return false;
     if (state.category !== "全部" && game.category !== state.category) return false;
     if (!query) return true;
     return (game.name + " " + game.category + " " + game.short).toLowerCase().includes(query);
@@ -140,7 +142,8 @@ function visibleGames() {
 function renderGames() {
   renderCategories();
   const games = visibleGames();
-  $("#gameCount").textContent = games.length + " / " + state.games.length;
+  const installedCount = state.games.filter((game) => game.installed).length;
+  $("#gameCount").textContent = games.length + " / " + installedCount;
   $("#libraryEmpty").hidden = games.length > 0;
   $("#gameGrid").innerHTML = games.map((game) => {
     const active = game.id === state.selectedId;
@@ -170,10 +173,12 @@ async function loadAll() {
   state.status = status;
   state.games = games;
   if (status.settings?.mode) state.mode = status.settings.mode;
-  const stored = state.games.find((game) => game.id === state.selectedId);
+  // 未安装的游戏不再出现在库里，选中项也必须落在已安装的游戏上。
+  const stored = state.games.find((game) => game.id === state.selectedId && game.installed);
   if (!stored) {
     const firstInstalled = state.games.find((game) => game.installed);
-    state.selectedId = firstInstalled?.id || state.games[0]?.id || "";
+    state.selectedId = firstInstalled?.id || "";
+    if (state.selectedId) localStorage.setItem("xf.selectedGame", state.selectedId);
   }
   render();
 }
