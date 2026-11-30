@@ -191,11 +191,18 @@ function renderGames(picked) {
   if (list.dataset.signature === signature) return;
   // 扫描结果为空时也要把签名记下来并清空旧内容，否则列表会一直停留在上一次的状态。
   list.dataset.signature = signature;
-  list.innerHTML = state.games.map((game) => {
+  const row = (game) => {
     const checked = pickedList.includes(game.package);
     return '<label class="game-row"><input type="checkbox" data-pkg="' + escapeHtml(game.package) + '"' + (checked ? " checked" : "") + ' />' +
-      '<span><strong>' + escapeHtml(game.label) + '</strong><small>' + escapeHtml(game.package) + '</small></span></label>';
-  }).join("");
+      '<span><strong>' + escapeHtml(game.label) + '</strong><small>' + escapeHtml(game.package) + '</small></span>' +
+      (game.game ? '<em class="game-tag">游戏</em>' : "") + "</label>";
+  };
+  const games = state.games.filter((item) => item.game);
+  const others = state.games.filter((item) => !item.game);
+  const parts = [];
+  if (games.length) parts.push('<div class="game-group">识别到的游戏</div>' + games.map(row).join(""));
+  if (others.length) parts.push('<div class="game-group">其他应用</div>' + others.map(row).join(""));
+  list.innerHTML = parts.join("");
   $$("#gameList input[type=checkbox]").forEach((box) => {
     box.addEventListener("change", saveGames);
   });

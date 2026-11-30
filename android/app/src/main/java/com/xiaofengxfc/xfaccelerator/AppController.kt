@@ -537,9 +537,13 @@ object AppController {
 
     fun scanGames(): JSONObject {
         val array = GameScanner.scan(appContext)
-        val installed = appContext.packageManager.getInstalledPackages(0).size
+        val installed = runCatching { appContext.packageManager.getInstalledPackages(0).size }.getOrDefault(-1)
         log("扫描完成: 共 " + installed + " 个应用，识别到 " + array.length() + " 个游戏")
-        return JSONObject().put("games", array).put("selected", org.json.JSONArray(GameScanner.selected(appContext, prefs))).put("installed", appContext.packageManager.getInstalledPackages(0).size)
+        return JSONObject()
+            .put("games", array)
+            .put("selected", org.json.JSONArray(GameScanner.selected(appContext, prefs)))
+            .put("installed", GameScanner.lastApiCount)
+            .put("shellCount", GameScanner.lastShellCount)
     }
 
     fun updateSettings(body: JSONObject): JSONObject {
