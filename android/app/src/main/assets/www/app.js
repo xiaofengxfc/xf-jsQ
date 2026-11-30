@@ -257,7 +257,14 @@ function renderAccelScreen(status) {
   const lat = $("#accelNodeLatency");
   lat.textContent = latency === null || latency === undefined ? "--" : String(Math.round(latency));
   lat.className = latencyClass(latency);
-  $("#accelSpark").setAttribute("points", sparklinePoints(state.latencyHistory));
+  const points = sparklinePoints(state.latencyHistory);
+  $("#accelSpark").setAttribute("points", points);
+  const chartHint = $("#accelChartHint");
+  if (chartHint) {
+    chartHint.textContent = points
+      ? "采样 " + state.latencyHistory.length + " · 峰值 " + Math.max(...state.latencyHistory) + " ms"
+      : "采样中…";
+  }
   $("#accelNodeName").textContent = status.selected || "自动选择";
   const connection = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
   $("#accelNetwork").textContent = networkLabel(connection) || "已连接";

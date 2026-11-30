@@ -718,38 +718,6 @@ tr.dead .lat-bar { display: none; }
 .sub-count { font-size: 11px; color: var(--muted); white-space: nowrap; }
 .sub-row .link-btn { font-size: 11px; padding: 0 2px; }
 .sub-remove { color: #dc2626; }
-/* ---------- 电脑端全屏加速页（与手机端一致的观感） ---------- */
-.accel-screen { position: fixed; inset: 0; z-index: 90; display: flex; align-items: flex-start; justify-content: center; overflow-y: auto; padding: 24px 0;
-  background: radial-gradient(1200px 600px at 50% -10%, #e8efff 0%, #f5f7fb 45%, #ffffff 100%); }
-/* 照 biubiu 的加速页：用当前游戏大图垫一层模糊底纹 */
-.accel-screen::before { content: ""; position: absolute; inset: -80px; z-index: 0;
-  background-image: var(--art, none); background-size: cover; background-position: center;
-  filter: blur(64px) saturate(1.15); opacity: 0.26; }
-.accel-card { position: relative; z-index: 1; margin: auto; width: min(520px, 88vw); padding: 34px 34px 28px; border-radius: 28px; text-align: center;
-  background: rgba(255,255,255,.94); border: 1px solid var(--line); box-shadow: 0 24px 70px rgba(16,24,40,.16); }
-.accel-card > * { position: relative; z-index: 1; }
-.accel-close { position: absolute; top: 14px; right: 16px; width: 36px; height: 36px; border-radius: 50%;
-  border: 1px solid var(--line); background: #fff; color: var(--text-2); font-size: 20px; line-height: 1;
-  cursor: pointer; display: grid; place-items: center; box-shadow: 0 4px 12px rgba(16,24,40,.08); }
-.accel-close:hover { background: #f3f6fb; }
-.accel-status { display: inline-flex; align-items: center; gap: 6px; padding: 5px 12px; border-radius: 999px;
-  background: rgba(14,159,110,.1); color: #0e9f6e; font-size: 12px; font-weight: 600; }
-.accel-status i { width: 7px; height: 7px; border-radius: 50%; background: #0e9f6e; }
-.accel-icon { width: 112px; height: 112px; border-radius: 30px; object-fit: cover; margin: 20px auto 14px; display: block;
-  box-shadow: 0 18px 40px rgba(16,24,40,.20); background: #eef2f8; }
-.accel-card h2 { margin: 0; font-size: 22px; font-weight: 700; letter-spacing: -.01em; }
-.accel-sub { margin: 6px 0 22px; color: var(--muted); font-size: 13px; }
-.accel-node-row { display: flex; align-items: center; justify-content: space-between; gap: 14px; text-align: left;
-  padding: 14px 16px; border: 1px solid var(--line); border-radius: 16px; background: #fbfcfe; }
-.accel-node-label { display: block; font-size: 11px; color: var(--muted); margin-bottom: 3px; }
-.accel-node-row strong { font-size: 13.5px; font-weight: 650; }
-.accel-node-side { display: flex; align-items: center; gap: 10px; }
-.accel-node-side em { font-style: normal; font-size: 13px; font-weight: 650; color: var(--text-2); }
-.accel-node-select { max-width: 190px; height: 34px; padding: 0 8px; border: 1px solid var(--line); border-radius: 10px;
-  background: #fff; font-size: 12px; font-family: inherit; color: var(--text-2); }
-.accel-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 22px; }
-.accel-actions .btn.big { height: 48px; border-radius: 14px; font-size: 14px; font-weight: 600; }
-.accel-hint { margin: 14px 0 0; font-size: 11.5px; color: var(--dim); }
 /* 电脑端游戏卡片：改为与手机端一致的竖向卡片 */
 .game-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(132px, 1fr)); gap: 12px; }
 .game-card { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 16px 10px 13px;
@@ -879,20 +847,50 @@ tr.dead .lat-bar { display: none; }
   .biu-stage { padding: 24px; min-height: 320px; }
 }
 
-/* 加速页统计区（照 biubiu：引擎 + 网络/时长 + 延迟/丢包 + 走势） */
-.accel-engine { display: flex; align-items: center; justify-content: center; gap: 7px; margin-top: 10px; font-size: 14px; font-weight: 700; }
-.accel-engine i { font-style: normal; color: var(--accent); }
-.accel-meta { display: flex; justify-content: center; gap: 6px; margin-top: 5px; color: var(--muted); font-size: 11.5px; }
-.accel-meta em { font-style: normal; opacity: .6; }
-.accel-metrics { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 18px 0 14px; padding: 16px; border: 1px solid var(--line); border-radius: 18px; background: #fbfcfe; text-align: center; }
-.accel-metrics > div { display: flex; flex-direction: column; align-items: center; gap: 4px; }
-.accel-metrics span { color: var(--muted); font-size: 11px; }
-.accel-metrics strong { font-size: 38px; font-weight: 750; letter-spacing: -.04em; line-height: 1; }
-.accel-metrics em { font-style: normal; color: var(--muted); font-size: 12px; }
-.accel-metrics strong.good { color: var(--green); }
-.accel-metrics strong.mid { color: var(--amber); }
-.accel-metrics strong.bad { color: var(--red); }
-.accel-chart { display: flex; flex-direction: column; gap: 6px; margin-bottom: 14px; padding: 12px 14px; border: 1px dashed var(--line); border-radius: 16px; color: var(--accent); }
-.accel-chart > span { color: var(--muted); font-size: 11px; }
-.accel-chart svg { width: 100%; height: 64px; }
-.accel-grid line { stroke: currentColor; stroke-width: .4; stroke-dasharray: 2 2; opacity: .22; }
+
+/* ---------- 电脑端全屏加速页（独立布局：整页三段式，不复用手机端样式） ---------- */
+.accel-screen { position: fixed; inset: 0; z-index: 90; display: flex; flex-direction: column; background: #eef1f6; }
+.daccel-head { display: flex; align-items: center; gap: 14px; flex: none; height: 68px; padding: 0 26px; background: #fff; border-bottom: 1px solid var(--line); }
+.daccel-live { display: inline-flex; align-items: center; gap: 6px; padding: 5px 12px; border-radius: 999px; background: var(--green-soft); color: var(--green); font-size: 12px; font-weight: 600; }
+.daccel-live i { width: 7px; height: 7px; border-radius: 50%; background: var(--green); }
+.daccel-title { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.daccel-icon { width: 38px; height: 38px; border-radius: 11px; object-fit: cover; box-shadow: 0 4px 10px rgba(16, 24, 40, .14); }
+.daccel-title strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 17px; font-weight: 700; }
+.daccel-meta { display: flex; align-items: center; gap: 6px; margin-left: auto; color: var(--muted); font-size: 12px; }
+.daccel-meta em { font-style: normal; opacity: .5; }
+.daccel-close { width: 34px; height: 34px; margin-left: 14px; border: 1px solid var(--line); border-radius: 50%; background: #fff; color: var(--text-2); font-size: 20px; line-height: 1; cursor: pointer; }
+.daccel-close:hover { background: #f3f6fb; }
+.daccel-body { flex: 1; min-height: 0; display: grid; grid-template-columns: 320px minmax(0, 1fr); align-content: center; gap: 22px; width: min(1180px, 100%); margin: 0 auto; padding: 22px 26px; }
+.daccel-side { display: flex; flex-direction: column; gap: 14px; }
+.daccel-panel { display: flex; flex-direction: column; gap: 12px; padding: 18px 20px; border: 1px solid var(--line); border-radius: 18px; background: #fff; }
+.daccel-panel-title { color: var(--dim); font-size: 11px; letter-spacing: .04em; }
+.daccel-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.daccel-row span { color: var(--muted); font-size: 11.5px; }
+.daccel-row strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 650; }
+.daccel-node { display: flex; flex-direction: column; gap: 8px; padding: 18px 20px; border: 1px solid var(--line); border-radius: 18px; background: #fff; }
+.daccel-node > span { color: var(--muted); font-size: 11.5px; }
+.daccel-node select { height: 38px; padding: 0 10px; border: 1px solid var(--line); border-radius: 10px; background: #fff; color: var(--text-2); font-family: inherit; font-size: 13px; }
+.daccel-main { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.daccel-metrics { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+.daccel-metric { display: flex; flex-direction: column; gap: 4px; padding: 18px 20px; border: 1px solid var(--line); border-radius: 18px; background: #fff; }
+.daccel-metric > span { color: var(--muted); font-size: 11.5px; }
+.daccel-metric strong { font-size: 44px; font-weight: 750; line-height: 1; letter-spacing: -.04em; }
+.daccel-metric em { font-style: normal; color: var(--muted); font-size: 12px; }
+.daccel-metric strong.good { color: var(--green); }
+.daccel-metric strong.mid { color: var(--amber); }
+.daccel-metric strong.bad { color: var(--red); }
+.daccel-chart { display: flex; flex-direction: column; gap: 10px; height: 320px; padding: 18px 20px 14px; border: 1px solid var(--line); border-radius: 20px; background: #fff; color: var(--accent); }
+.daccel-chart-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.daccel-chart-head > span { color: var(--text-2); font-size: 13px; font-weight: 600; }
+.daccel-chart-head em { font-style: normal; color: var(--dim); font-size: 11px; }
+.daccel-chart svg { flex: 1; width: 100%; min-height: 120px; }
+.daccel-grid line { stroke: currentColor; stroke-width: .4; stroke-dasharray: 2 2; opacity: .22; }
+.daccel-foot { display: flex; align-items: center; gap: 12px; flex: none; height: 84px; padding: 0 26px; background: #fff; border-top: 1px solid var(--line); }
+.daccel-hint { margin: 0 auto 0 0; color: var(--dim); font-size: 11.5px; }
+.daccel-stop { height: 46px; padding: 0 30px; border: 1px solid #c7eedf; border-radius: 999px; background: #e8fbf3; color: #0b7a55; font-size: 14px; font-weight: 650; cursor: pointer; }
+.daccel-open { height: 46px; padding: 0 34px; border: 0; border-radius: 999px; background: linear-gradient(135deg, #3b82f6, #2563eb); color: #fff; font-size: 14px; font-weight: 650; cursor: pointer; box-shadow: 0 10px 24px rgba(37, 99, 235, .28); }
+@media (max-width: 900px) {
+  .daccel-body { grid-template-columns: 1fr; align-content: start; overflow-y: auto; }
+  .daccel-side { flex-direction: row; flex-wrap: wrap; }
+  .daccel-panel, .daccel-node { flex: 1 1 220px; }
+}

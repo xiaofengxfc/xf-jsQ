@@ -180,7 +180,6 @@ function renderAccelScreen(status) {
   // 这里必须用"正在加速的游戏"，不能用列表里当前选中的游戏。
   const game = gameById(state.games, activeId);
   $("#accelIcon").src = game?.icon || "/icon.svg";
-  $("#accelScreen").style.setProperty("--art", "url('" + (game?.icon || "/icon.svg") + "')");
   $("#accelGameName").textContent = game?.name || "加速中";
   $("#accelNodeName").textContent = status.selected || "自动选择";
   const active = currentNode(status);
@@ -192,7 +191,14 @@ function renderAccelScreen(status) {
   latNode.textContent = latency == null ? "--" : String(Math.round(latency));
   latNode.className = latencyClass(latency);
   $("#accelLoss").textContent = formatLoss(active?.latency?.loss);
-  $("#accelSpark").setAttribute("points", sparklinePoints(state.latencyHistory));
+  const points = sparklinePoints(state.latencyHistory);
+  $("#accelSpark").setAttribute("points", points);
+  const chartHint = $("#accelChartHint");
+  if (chartHint) {
+    chartHint.textContent = points
+      ? "采样 " + state.latencyHistory.length + " · 峰值 " + Math.max(...state.latencyHistory) + " ms"
+      : "采样中…";
+  }
   $("#accelNetwork").textContent = networkLabel(navigator.connection) || "已连接";
   $("#accelUptime").textContent = formatDuration(status.core?.uptime || 0);
   const picker = $("#accelNodeSelect");

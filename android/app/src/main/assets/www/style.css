@@ -248,9 +248,10 @@ button { border: 0; }
 .accel-actions { display: flex; align-items: center; gap: 8px; flex: 0 0 auto; }
 .accel-actions .ghost-btn.small { padding: 9px 14px; font-size: 12px; }
 /* ---------- 全屏加速页（照 biubiu：顶栏 + 光球 + 引擎统计卡 + 停止/打开） ---------- */
-.accel-screen { position: fixed; inset: 0; z-index: 60; display: flex; flex-direction: column; gap: 14px; overflow-y: auto;
-  padding: calc(env(safe-area-inset-top, 0px) + 14px) 18px calc(env(safe-area-inset-bottom, 0px) + 18px);
-  background: radial-gradient(720px 520px at 50% 16%, #e8efff 0%, #f3f6fb 58%, #ffffff 100%); }
+.accel-screen { position: fixed; inset: 0; z-index: 60; display: flex; flex-direction: column; gap: 10px; overflow: hidden;
+  padding: calc(env(safe-area-inset-top, 0px) + 14px) 18px calc(env(safe-area-inset-bottom, 0px) + 14px);
+  background: var(--bg); }
+.accel-main { flex: 1; min-height: 0; display: flex; flex-direction: column; justify-content: center; gap: 10px; overflow-y: auto; }
 .accel-top { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; }
 .accel-back { width: 38px; height: 38px; flex: none; border: 1px solid var(--line); border-radius: 50%;
   background: rgba(255,255,255,.9); color: var(--text-2); font-size: 22px; line-height: 1; font-family: inherit; }
@@ -278,14 +279,16 @@ button { border: 0; }
 .metric strong.mid { color: var(--amber); }
 .metric strong.bad { color: var(--red); }
 .metric.value-sm strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 15px; font-weight: 650; letter-spacing: 0; }
-.accel-chart { display: flex; flex: none; flex-direction: column; gap: 6px; padding: 12px 14px; border: 1px dashed var(--line); border-radius: 16px; color: var(--accent); }
-.accel-chart > span { color: var(--muted); font-size: 11px; }
-.accel-chart svg { width: 100%; height: 96px; }
+.accel-chart { display: flex; flex: none; height: 148px; flex-direction: column; gap: 6px; padding: 12px 14px; border: 1px dashed var(--line); border-radius: 16px; color: var(--accent); }
+.accel-chart-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+.accel-chart-head > span { color: var(--muted); font-size: 11px; }
+.accel-chart-head em { font-style: normal; color: var(--dim); font-size: 10.5px; }
+.accel-chart svg { width: 100%; height: 104px; }
 .accel-grid line { stroke: currentColor; stroke-width: .4; stroke-dasharray: 2 2; opacity: .22; }
 .accel-node-link { align-self: center; border: 0; background: none; color: var(--accent); font-family: inherit; font-size: 12px; }
 .accel-auto-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 13px 15px;
   border: 1px solid var(--line); border-radius: 16px; background: rgba(255,255,255,.9); font-size: 13px; }
-.accel-bottom { display: flex; gap: 12px; margin-top: auto; padding-top: 6px; }
+.accel-bottom { display: flex; flex: none; gap: 12px; padding-top: 2px; }
 .accel-stop { flex: 1; height: 52px; border: 1px solid #c7eedf; border-radius: 999px; background: #e8fbf3; color: #0b7a55; font-size: 15px; font-weight: 650; font-family: inherit; }
 .accel-open { flex: 1; height: 52px; border: 0; border-radius: 999px; background: linear-gradient(135deg, #3b82f6, #2563eb); color: #fff;
   font-size: 15px; font-weight: 650; font-family: inherit; box-shadow: 0 12px 26px rgba(37,99,235,.30); }

@@ -189,7 +189,7 @@
       <span class="accel-pill"><i></i>加速中</span>
     </div>
 
-
+    <div class="accel-main">
     <div class="accel-card">
       <div class="accel-engine"><i>⚡</i>XF 内核 · mihomo</div>
       <div class="accel-meta"><span id="accelNetwork">--</span><em>/</em><span id="accelUptime">00:00:00</span></div>
@@ -198,7 +198,7 @@
         <div class="metric value-sm"><span>出口节点</span><strong id="accelNodeName">自动选择</strong></div>
       </div>
       <div class="accel-chart">
-        <span>网络走势</span>
+        <div class="accel-chart-head"><span>网络走势</span><em id="accelChartHint">采样中…</em></div>
         <svg viewBox="0 0 100 32" preserveAspectRatio="none" aria-hidden="true">
           <g class="accel-grid">
             <line x1="0" y1="6" x2="100" y2="6" vector-effect="non-scaling-stroke" />
@@ -215,6 +215,7 @@
       <span>自动选择最低延迟</span>
       <input type="checkbox" id="accelAuto" />
     </label>
+    </div>
 
     <div class="accel-bottom">
       <button class="accel-stop" id="accelStop">停止加速</button>

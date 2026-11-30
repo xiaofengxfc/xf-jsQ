@@ -122,47 +122,66 @@
   </div>
 
   <div class="accel-screen" id="accelScreen" hidden>
-    <div class="accel-card">
-      <button class="accel-close" id="accelClose" aria-label="关闭">×</button>
-      <div class="accel-status"><i></i><span>加速中</span></div>
-      <img class="accel-icon" id="accelIcon" src="/icon.svg" alt="" />
-      <h2 id="accelGameName">--</h2>
-      <div class="accel-engine"><i>⚡</i>XF 内核 · mihomo</div>
-      <div class="accel-meta"><span id="accelNetwork">已连接</span><em>/</em><span id="accelUptime">00:00:00</span></div>
-
-      <div class="accel-metrics">
-        <div><span>实时延迟</span><strong id="accelLatency">--</strong><em>ms</em></div>
-        <div><span>丢包率</span><strong id="accelLoss">--</strong></div>
+    <header class="daccel-head">
+      <span class="daccel-live"><i></i>加速中</span>
+      <div class="daccel-title">
+        <img class="daccel-icon" id="accelIcon" src="/icon.svg" alt="" />
+        <strong id="accelGameName">--</strong>
       </div>
+      <div class="daccel-meta"><span id="accelNetwork">已连接</span><em>/</em><span id="accelUptime">00:00:00</span></div>
+      <button class="daccel-close" id="accelClose" aria-label="关闭">×</button>
+    </header>
 
-      <div class="accel-chart">
-        <span>网络走势</span>
-        <svg viewBox="0 0 100 32" preserveAspectRatio="none" aria-hidden="true">
-          <g class="accel-grid">
-            <line x1="0" y1="6" x2="100" y2="6" vector-effect="non-scaling-stroke" />
-            <line x1="0" y1="16" x2="100" y2="16" vector-effect="non-scaling-stroke" />
-            <line x1="0" y1="26" x2="100" y2="26" vector-effect="non-scaling-stroke" />
-          </g>
-          <polyline id="accelSpark" points="" fill="none" stroke="currentColor" stroke-width="1.6" vector-effect="non-scaling-stroke" stroke-linecap="round" stroke-linejoin="round" />
-        </svg>
-      </div>
-
-      <div class="accel-node-row">
-        <div>
-          <span class="accel-node-label">当前节点</span>
-          <strong id="accelNodeName">自动选择</strong>
+    <div class="daccel-body">
+      <aside class="daccel-side">
+        <div class="daccel-panel">
+          <span class="daccel-panel-title">连接信息</span>
+          <div class="daccel-row"><span>加速内核</span><strong>XF · mihomo</strong></div>
+          <div class="daccel-row"><span>网络类型</span><strong id="accelNetwork">已连接</strong></div>
+          <div class="daccel-row"><span>已加速</span><strong id="accelUptime">00:00:00</strong></div>
+          <div class="daccel-row"><span>当前节点</span><strong id="accelNodeName">自动选择</strong></div>
         </div>
-        <div class="accel-node-side">
-          <select id="accelNodeSelect" class="accel-node-select"></select>
-        </div>
-      </div>
+        <label class="daccel-node">
+          <span>切换节点</span>
+          <select id="accelNodeSelect"></select>
+        </label>
+      </aside>
 
-      <div class="accel-actions">
-        <button class="btn big" id="accelStop">停止加速</button>
-        <button class="btn primary big" id="accelStartGame">打开游戏</button>
-      </div>
-      <p class="accel-hint">切换节点会立即生效；「打开游戏」会直接启动已配置的游戏。</p>
+      <section class="daccel-main">
+        <div class="daccel-metrics">
+          <div class="daccel-metric">
+            <span>实时延迟</span>
+            <strong id="accelLatency">--</strong>
+            <em>ms</em>
+          </div>
+          <div class="daccel-metric">
+            <span>丢包率</span>
+            <strong id="accelLoss">--</strong>
+          </div>
+        </div>
+
+        <div class="daccel-chart">
+          <div class="daccel-chart-head">
+            <span>网络走势</span>
+            <em id="accelChartHint">采样中…</em>
+          </div>
+          <svg viewBox="0 0 100 32" preserveAspectRatio="none" aria-hidden="true">
+            <g class="daccel-grid">
+              <line x1="0" y1="6" x2="100" y2="6" vector-effect="non-scaling-stroke" />
+              <line x1="0" y1="16" x2="100" y2="16" vector-effect="non-scaling-stroke" />
+              <line x1="0" y1="26" x2="100" y2="26" vector-effect="non-scaling-stroke" />
+            </g>
+            <polyline id="accelSpark" points="" fill="none" stroke="currentColor" stroke-width="1.6" vector-effect="non-scaling-stroke" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </div>
+      </section>
     </div>
+
+    <footer class="daccel-foot">
+      <p class="daccel-hint">切换节点会立即生效；「打开游戏」会直接启动已配置的游戏。</p>
+      <button class="daccel-stop" id="accelStop">停止加速</button>
+      <button class="daccel-open" id="accelStartGame">打开游戏</button>
+    </footer>
   </div>
 
   <div class="toast" id="toast" role="status"></div>
