@@ -181,17 +181,38 @@ button { border: 0; }
   opacity: 0; pointer-events: none; transition: opacity .2s, transform .2s; text-align: center;
 }
 .toast.show { opacity: 1; transform: translate(-50%, 0); }
-/* 加速范围与游戏勾选 */
-.segmented { display: flex; gap: 6px; padding: 4px; background: var(--bg); border: 1px solid var(--line); border-radius: 14px; margin: 12px 0; }
-.segmented button { flex: 1; padding: 9px 10px; border: 0; border-radius: 11px; background: transparent; color: var(--text-2); font-size: 13px; font-weight: 600; font-family: inherit; }
-.segmented button.active { background: var(--surface); color: var(--accent); box-shadow: 0 1px 2px rgba(16, 24, 40, .08); }
-.game-list { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; max-height: 320px; overflow-y: auto; }
-.game-row { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 13px; background: var(--surface); }
-.game-row input { width: 18px; height: 18px; accent-color: var(--accent); }
-.game-row span { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-.game-row strong { font-size: 13px; font-weight: 600; }
-.game-row small { color: var(--muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-/* 多订阅 */
+.game-chip strong { font-size: 13px; font-weight: 600; color: var(--text); }
+.game-chip.muted { opacity: .55; }
+.game-chip.active strong { color: var(--accent-strong); }
+/* ---------- 游戏页（参考 biubiu：搜索 + 分类 + 图标栅格 + 底部加速条） ---------- */
+.search-wrap { margin: 14px 0 10px; }
+.cat-bar { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 8px; margin-bottom: 4px; scrollbar-width: none; }
+.cat-bar::-webkit-scrollbar { display: none; }
+.cat-chip { flex: 0 0 auto; padding: 7px 14px; border: 1px solid var(--line); border-radius: 999px;
+  background: var(--surface); color: var(--text-2); font-size: 12px; font-family: inherit; }
+.cat-chip.active { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+
+.game-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; padding-bottom: 12px; }
+.game-card { position: relative; display: flex; flex-direction: column; align-items: center; gap: 7px;
+  padding: 14px 6px 12px; border: 1px solid var(--line); border-radius: 18px; background: var(--surface);
+  font-family: inherit; transition: border-color .15s, transform .12s; }
+.game-card:active { transform: scale(.97); }
+.game-card.selected, .game-card.active { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+.game-icon { width: 54px; height: 54px; border-radius: 16px; display: grid; place-items: center;
+  color: #fff; font-size: 21px; font-weight: 700; letter-spacing: 0; }
+.game-card strong { font-size: 12px; font-weight: 600; color: var(--text); text-align: center;
+  max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.game-card small { font-size: 10px; color: var(--muted); }
+.game-card .dot { position: absolute; top: 9px; right: 9px; width: 7px; height: 7px; border-radius: 50%; background: var(--green); }
+
+.accel-bar { position: sticky; bottom: 76px; display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  margin-top: 8px; padding: 12px 14px; border-radius: 18px; background: var(--surface);
+  box-shadow: 0 8px 28px rgba(16, 24, 40, .14); border: 1px solid var(--line); }
+.accel-info { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.accel-info strong { font-size: 14px; font-weight: 650; }
+.accel-info small { font-size: 11px; color: var(--muted); }
+
+/* 多订阅列表 */
 .sub-list { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
 .sub-row { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 13px; background: var(--surface); }
 .sub-row-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
@@ -199,13 +220,8 @@ button { border: 0; }
 .sub-row-main small { color: var(--muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sub-count { font-size: 11px; color: var(--muted); white-space: nowrap; }
 .sub-remove { color: var(--red); font-size: 12px; }
-.game-group { margin: 10px 0 4px; font-size: 11px; font-weight: 600; color: var(--muted); letter-spacing: .04em; }
-.game-tag { font-size: 10px; font-style: normal; color: var(--accent); background: var(--accent-soft); padding: 2px 6px; border-radius: 6px; margin-left: auto; }
-.game-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
-.game-chip { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; padding: 11px 12px;
-  border: 1px solid var(--line); border-radius: 14px; background: var(--surface); font-family: inherit; text-align: left; }
-.game-chip strong { font-size: 13px; font-weight: 600; color: var(--text); }
-.game-chip small { font-size: 11px; color: var(--muted); }
-.game-chip.muted { opacity: .55; }
-.game-chip.active { border-color: var(--accent); background: var(--accent-soft); }
-.game-chip.active strong { color: var(--accent-strong); }
+/* 分段切换（加速范围 / 模式） */
+.segmented { display: flex; gap: 6px; padding: 4px; background: #f1f3f7; border: 1px solid var(--line); border-radius: 14px; margin: 12px 0; }
+.segmented button { flex: 1; padding: 10px 12px; border: 0; border-radius: 11px; background: transparent;
+  color: var(--text-2); font-size: 13px; font-weight: 600; font-family: inherit; }
+.segmented button.active { background: var(--surface); color: var(--accent); box-shadow: 0 1px 3px rgba(16, 24, 40, .1); }

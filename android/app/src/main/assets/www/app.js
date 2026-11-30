@@ -1,6 +1,6 @@
 const $ = (selector) => document.querySelector(selector);
 const $$ = (selector) => Array.from(document.querySelectorAll(selector));
-const state = { status: null, tab: "home", busy: false, games: [], scanning: false };
+const state = { status: null, tab: "home", busy: false, games: [], scanning: false, gameCategory: "全部", gameQuery: "", pickedGame: null };
 let toastTimer = null;
 
 async function api(path, body) {
@@ -187,28 +187,99 @@ function renderGames(picked) {
   const list = $("#gameList");
   if (!list) return;
   const pickedList = Array.isArray(picked) ? picked : [];
-  const signature = state.games.map((game) => game.id + ":" + (game.installed ? 1 : 0)).join(",") + "|" + pickedList.join(",");
-  if (list.dataset.signature === signature) return;
-  list.dataset.signature = signature;
-  // 内置游戏库：按分类分组，点一下即加入/移出加速列表。
-  const categories = [];
-  for (const game of state.games) {
-    let group = categories.find((item) => item.name === game.category);
-    if (!group) { group = { name: game.category, items: [] }; categories.push(group); }
-    group.items.push(game);
-  }
-  const cell = (game) => {
-    const active = pickedList.includes(game.id);
-    return '<button class="game-chip' + (active ? " active" : "") + (game.installed ? "" : " muted") + '" data-id="' + escapeHtml(game.id) + '">' +
-      '<strong>' + escapeHtml(game.name) + '</strong>' +
-      '<small>' + (game.installed ? "已安装" : "未安装") + '</small></button>';
-  };
-  list.innerHTML = categories.map((group) =>
-    '<div class="game-group">' + escapeHtml(group.name) + '</div><div class="game-grid">' + group.items.map(cell).join("") + '</div>'
-  ).join("");
-  $$("#gameList .game-chip").forEach((chip) => {
-    chip.addEventListener("click", () => toggleGame(chip.dataset.id, pickedList));
+  const key = state.games.length + "|" + pickedList.join(",") + "|" + state.gameCategory + "|" + state.gameQuery;
+  renderCategories();
+  const filtered = state.games.filter((game) => {
+    if (state.gameCategory && state.gameCategory !== "全部" && game.category !== state.gameCategory) return false;
+    const q = state.gameQuery.trim().toLowerCase();
+    if (!q) return true;
+    return game.name.toLowerCase().includes(q) || game.category.toLowerCase().includes(q);
   });
+  if (list.dataset.key === key) { renderAccelBar(pickedList); return; }
+  list.dataset.key = key;
+  if (!filtered.length) {
+    list.innerHTML = "";
+    $("#gameEmpty").hidden = false;
+    $("#gameEmpty").textContent = state.games.length ? "没有匹配的游戏" : "正在读取游戏库…";
+    renderAccelBar(pickedList);
+    return;
+  }
+  $("#gameEmpty").hidden = true;
+  // 卡片式图标栅格：图标用游戏首字 + 主题色，右下角标已安装。
+  list.innerHTML = filtered.map((game) => {
+    const active = pickedList.includes(game.id);
+    const selected = state.pickedGame === game.id;
+    return '<button class="game-card' + (active ? " active" : "") + (selected ? " selected" : "") + '" data-id="' + escapeHtml(game.id) + '">' +
+      '<span class="game-icon" style="background:' + escapeHtml(game.tone || "#2563eb") + '">' + escapeHtml(game.short || game.name.slice(0, 1)) + "</span>" +
+      "<strong>" + escapeHtml(game.name) + "</strong>" +
+      "<small>" + escapeHtml(game.category) + "</small>" +
+      (game.installed ? '<em class="dot"></em>' : "") +
+      "</button>";
+  }).join("");
+  $$("#gameList .game-card").forEach((card) => {
+    card.addEventListener("click", () => pickGame(card.dataset.id));
+  });
+  renderAccelBar(pickedList);
+}
+
+function renderCategories() {
+  const bar = $("#catBar");
+  if (!bar) return;
+  const cats = ["全部"].concat(Array.from(new Set(state.games.map((game) => game.category))));
+  const key = cats.join(",") + "|" + state.gameCategory;
+  if (bar.dataset.key === key) return;
+  bar.dataset.key = key;
+  bar.innerHTML = cats.map((cat) => '<button class="cat-chip' + (state.gameCategory === cat ? " active" : "") + '" data-cat="' + escapeHtml(cat) + '">' + escapeHtml(cat) + "</button>").join("");
+  $$("#catBar .cat-chip").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      state.gameCategory = chip.dataset.cat;
+      $("#gameList").dataset.key = "";
+      render();
+    });
+  });
+}
+
+function renderAccelBar(pickedList) {
+  const bar = $("#accelBar");
+  if (!bar) return;
+  const game = state.games.find((item) => item.id === state.pickedGame);
+  if (!game) { bar.hidden = true; return; }
+  bar.hidden = false;
+  $("#accelName").textContent = game.name;
+  const accelerating = Boolean(state.status?.connected) && pickedList.includes(game.id);
+  $("#accelState").textContent = accelerating ? "加速中" : game.installed ? "已安装 · 可加速" : "未安装（仍可加入加速列表）";
+  const btn = $("#accelBtn");
+  btn.textContent = accelerating ? "加速中" : "立即加速";
+  btn.disabled = accelerating;
+}
+
+async function pickGame(id) {
+  state.pickedGame = id;
+  $("#gameList").dataset.key = "";
+  render();
+}
+
+/** 点“立即加速”：把该游戏设为唯一加速目标，切到“仅加速游戏”，然后拉起 VPN。 */
+async function acceleratePicked() {
+  const id = state.pickedGame;
+  if (!id) return;
+  const button = $("#accelBtn");
+  button.disabled = true;
+  button.textContent = "启动中…";
+  try {
+    await api("/api/settings", { accelScope: "selected", gamePackages: id });
+    const status = await api("/api/status");
+    state.status = status;
+    $("#gameList").dataset.key = "";
+    render();
+    nativeAction(status.connected ? "disconnect" : "connect");
+    toast(status.connected ? "已切换加速游戏" : "正在为 " + ($("#accelName").textContent || "该游戏") + " 建立加速…");
+  } catch (error) {
+    toast(error.message || String(error));
+  } finally {
+    button.disabled = false;
+    render();
+  }
 }
 
 async function toggleGame(id, pickedList) {
@@ -386,6 +457,12 @@ function bind() {
   $("#openGithub").addEventListener("click", () => nativeAction("open:https://github.com/xiaofengxfc/xf-jsQ"));
   $("#nodeSelect").addEventListener("change", (event) => selectNode(event.target.value));
   $$("#scanGames").forEach((button) => button.addEventListener("click", scanGames));
+  $("#accelBtn").addEventListener("click", acceleratePicked);
+  $("#gameSearch").addEventListener("input", (event) => {
+    state.gameQuery = event.target.value;
+    $("#gameList").dataset.key = "";
+    render();
+  });
   $$("#scopeSwitch button").forEach((button) => {
     button.addEventListener("click", () => setScope(button.dataset.scope === "games" ? "selected" : "all"));
   });

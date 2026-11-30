@@ -109,8 +109,16 @@
           <div class="row"><span>已勾选游戏</span><strong id="gameCount">0 个</strong></div>
         </div>
 
-        <div class="game-list" id="gameList"></div>
+        <div class="search-wrap">
+          <input class="text-input" id="gameSearch" type="search" placeholder="搜索游戏名 / 分类" autocomplete="off" />
+        </div>
+        <div class="cat-bar" id="catBar"></div>
+        <div class="game-grid" id="gameList"></div>
         <div class="empty" id="gameEmpty">正在读取游戏库…</div>
+        <div class="accel-bar" id="accelBar" hidden>
+          <div class="accel-info"><strong id="accelName">--</strong><small id="accelState">已就绪</small></div>
+          <button class="primary-btn small" id="accelBtn">立即加速</button>
+        </div>
       </section>
 
       <section class="page" id="page-settings">
