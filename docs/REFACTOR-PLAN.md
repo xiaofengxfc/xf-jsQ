@@ -1,0 +1,78 @@
+# 重构与游戏列表改造规划
+
+> 目标：把两端（电脑端 Electron 页面 / 手机端 WebView 页面）的游戏列表和「加速后」表现，按本机 biubiu 加速器的布局照搬，并把它的黑色主题翻译成本项目的白色主题；同时消掉两端重复逻辑、修复排查到的 bug。
+
+## 1. 参照：本机 biubiu 加速器（v5.0.12.0，D:\tool\biubiu）
+
+实拍结论（.probe/biubiu-full.png）：
+
+- **电脑端是「左栏 + 主区」两栏**，不是平铺网格：
+  - 左栏竖排游戏图标（约 88px 圆角方块），当前游戏用高亮描边圈出；上方是「限免福利 / 名人堂 / 我的游戏 >」分组。
+  - 右主区是**当前选中游戏的大图舞台**，底部居中一颗「⚡ 立即加速」胶囊主按钮，右侧一个小圆按钮（更多/设置）。
+  - 顶部：左侧 logo + 会员状态，右侧搜索框「搜索游戏」。
+- **加速后**进入单独的加速页（渲染层的 `.gameBg` / `.gameInfo_left` / `.gameInfo_right`），底部固定「`.fixedGameApply`」操作条 —— 即游戏大图 + 状态 + 节点/延迟 + 操作按钮。
+- **手机端以栅格列表为主**：搜索 + 分类胶囊 + 图标网格，选中后底部出现加速条，加速后进全屏加速页。
+
+### 黑色主题 → 本项目白色主题的映射
+
+| biubiu（暗色） | 本项目（白色） |
+| --- | --- |
+| `#05070d` 背景 / 深蓝渐变 | `#f4f6fa` 页面底色 + 白色卡片 |
+| 白色主文字 / `#8b93a7` 次文字 | `#101828` / `#667085` |
+| 青色描边高亮 `#0ef` | 项目主色 `#2563eb` 描边 + `#eaf1ff` 光晕 |
+| 「⚡ 立即加速」青色胶囊 | 主色胶囊，白字，圆角 999px |
+| 半透明玻璃卡片 | 白底卡片 + `0 10px 30px rgba(16,24,40,.08)` |
+
+## 2. 改造方案
+
+### 2.1 电脑端 `/`（public/index.html + home.js + style.css）
+
+- 顶部工具栏：圆角搜索框（原 `#gameSearch`）+ 分类胶囊（原 `#categoryTabs`）。
+- 左栏 `aside.rail`：「我的游戏」标题 + 竖排图标栏（原 `#gameGrid`），选中项主色描边、白底、外发光；图标 56–64px、圆角 18px。
+- 主区 `section.stage`：选中游戏大图标 + 名称 + 分类/安装状态 + 路径（原 `#selectedPath` + 自动检测/更改）+ 模式切换（TUN / 系统代理）+ 底部居中「⚡ 开始加速」胶囊 + 「开始游戏」次按钮。
+- 未导入订阅 / 权限提示保留为顶部细条，不打断两栏布局。
+- 加速后：复用全屏加速页（`#accelScreen`），按白色主题重排：大图标、状态胶囊、延迟环、节点切换、结束加速/开始游戏。
+- 保留的 DOM id：`#gameGrid #categoryTabs #gameSearch #gameCount #selectedIcon #selectedName #selectedMeta #selectedPath #accelerateBtn #playBtn #modeToggle #detectPathBtn #changePathBtn`，保证事件绑定与状态刷新逻辑不变。
+
+### 2.2 手机端「游戏」页（android/.../assets/www/index.html + app.js + style.css）
+
+- 顶部：标题「游戏加速」+ 刷新入口（保留）。
+- 搜索框 + 分类胶囊横滑。
+- 4 列图标栅格（60px 图标、圆角 18px、名称 12px 两行截断），选中项主色描边 + 右上角状态点，加速中显示「加速中」角标。
+- 去掉大块「加速范围」说明卡（该开关已删除），改为一行轻提示。
+- 底部悬浮加速条：左「选中游戏名 + 状态」，右「⚡ 立即加速 / 断开」。
+- 加速后：全屏加速页按白色主题重排（与电脑端同一套 token）。
+
+### 2.3 两端共享
+
+新增 `shared/`（唯一源，两端引用同一份逻辑）：
+
+- `shared/game-library.js`：`escapeHtml`、`formatLatency`、`latencyTone`、`categoriesOf`、`filterGames`、`pickGame`、`railItemHtml`、`gridItemHtml`、`accelStateOf`（统一「加速中」判定，含 scope=game 与当前游戏匹配）。
+- `shared/api-client.js`：`createApi(fetchImpl)`，统一 GET/POST 与 `{ok,error,code}` 错误处理。
+- 电脑端：`src/server.js` 增加 `/shared/*` 静态挂载。
+- 手机端：`scripts/sync-shared.mjs` 把 `shared/` 同步到 `android/app/src/main/assets/www/shared/`；`npm test` 增加一致性测试，防止漂移。
+- 手机端 `app.js` 改为 `type="module"`，保留 `window.XFOnState` 全局回调（原生侧依赖）。
+
+## 3. 重构范围（不做的事）
+
+- 不动 `/api/games` 返回结构、内核配置生成、订阅解析、节点测速与选路。
+- 不动 `/proxy`、`/settings` 两个页面的外观与交互（只允许复用新增的公共样式变量）。
+- 不引入构建工具、框架或新依赖。
+
+## 4. Bug 清单
+
+排查中：读代码 + 复现 + 跑测试，逐条记录「现象 / 原因 / 修法」，最终结果写回本文档与提交信息。
+
+已知可疑点（待复现确认）：
+
+1. 电脑端已加速 A 游戏时，在列表里点选 B 游戏，全屏加速页会显示 B 的图标和名称（应为正在加速的 A）。
+2. 电脑端每 2.5s 轮询都会整块重建游戏列表 DOM，导致悬停/点击态闪断、图标重载。
+3. 两端「加速中」判定不一致：电脑端只看 `activeGame`，未校验 `globalProxy`；手机端已修（F3）。
+4. 手机端选中游戏后立即写 `gamePackages`，连续点选存在竞态，可能把上一次的选择写回。
+
+## 5. 测试与验收
+
+- `npm test` 全绿，新增覆盖：筛选/分类、选中项回退、加速态判定、共享资源一致性。
+- 电脑端：`npm start` 后用 Playwright 截图 `/` 与加速页，与 `.probe/biubiu-full.png` 对照。
+- 手机端：以 390×844 视口渲染 `assets/www` 截图，与 biubiu 手机布局对照。
+- 每阶段一个 commit：规划 / 共享模块 / 手机端 / 电脑端 / 修 bug / 测试与截图。
