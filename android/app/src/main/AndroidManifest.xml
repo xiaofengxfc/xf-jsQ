@@ -35,6 +35,10 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <!-- 长按控制中心磁贴时系统会拉起带这个 action 的界面：直接进 App。 -->
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE_PREFERENCES" />
+            </intent-filter>
         </activity>
 
         <service
@@ -51,6 +55,18 @@
             <meta-data
                 android:name="android.app.lib_name"
                 android:value="mihomo" />
+        </service>
+
+        <!-- 控制中心磁贴：点一下开 / 关加速，不需要打开 App。 -->
+        <service
+            android:name=".MihomoTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_tile_xf"
+            android:label="@string/tile_label"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
         </service>
 
         <service

@@ -16,6 +16,10 @@ data class LogEntry(val time: String, val level: String, val line: String)
 
 object AppController {
     private lateinit var appContext: Context
+
+    /** 一个进程只初始化一次：磁贴和界面都会调用 ensureInit，谁先起来谁负责加载。 */
+    @Volatile
+    private var initialized = false
     lateinit var prefs: AppPrefs
         private set
 
@@ -68,6 +72,16 @@ object AppController {
         selected = prefs.selectedNode.takeIf { name -> name.isNotBlank() && nodes.any { it.name == name } }
         log("客户端已启动 v" + BuildConfig.VERSION_NAME)
         if (nodes.isNotEmpty()) log("已加载 " + nodes.size + " 个节点")
+        initialized = true
+    }
+
+    /** 磁贴可能在界面之前被系统拉起，重复调用时只做第一次初始化。 */
+    fun ensureInit(context: Context) {
+        if (initialized) return
+        synchronized(this) {
+            if (initialized) return
+            init(context)
+        }
     }
 
     var subscriptions: MutableList<SubscriptionEntry> = mutableListOf()

@@ -32,6 +32,9 @@ class MainActivity : Activity() {
         const val REQUEST_VPN = 2001
         const val REQUEST_UNKNOWN_SOURCES = 2002
         const val REQUEST_NOTIFICATIONS = 2003
+
+        /** 控制中心磁贴第一次点按、还没授权 VPN 时带这个标记打开 App，授权后自动连接。 */
+        const val EXTRA_CONNECT = "vpn_connect"
     }
 
     private lateinit var webView: WebView
@@ -64,7 +67,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        AppController.init(applicationContext)
+        AppController.ensureInit(applicationContext)
         UpdateManager.attach(this)
 
         WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -90,6 +93,9 @@ class MainActivity : Activity() {
             val port = LocalServer.start(applicationContext)
             runOnUiThread { webView.loadUrl("http://127.0.0.1:" + port + "/") }
         }.start()
+
+        // 从磁贴点进来时接管连接，等界面起来后再弹授权页。
+        webView.post { handleLaunchIntent() }
     }
 
     private fun configureWebView() {
@@ -249,6 +255,16 @@ class MainActivity : Activity() {
         maybeAutoCheck()
     }
 
+    /**
+     * 磁贴第一次点按时系统还没有 VPN 授权，会带着 EXTRA_CONNECT 打开 App：
+     * 直接走进授权流程，授权成功后自动连接，用户不用回控制中心再点一次。
+     */
+    private fun handleLaunchIntent() {
+        if (intent?.getBooleanExtra(EXTRA_CONNECT, false) != true) return
+        intent.removeExtra(EXTRA_CONNECT)
+        requestVpnAndConnect()
+    }
+
     private fun handleOpenUpdateIntent() {
         val shouldOpen = intent?.getBooleanExtra("open_update", false) == true
         if (shouldOpen) {
@@ -271,6 +287,7 @@ class MainActivity : Activity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleOpenUpdateIntent()
+        handleLaunchIntent()
     }
 
     override fun onStart() {

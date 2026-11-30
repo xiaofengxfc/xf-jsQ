@@ -46,6 +46,8 @@ npm run dist:win
 
 安卓端是独立原生客户端（Kotlin + WebView + mihomo Android 内核 + VpnService），支持订阅导入、节点测速、手动/自动选节点和全局加速。
 
+手机控制中心（下拉快捷设置）可以添加 **XF 加速** 磁贴：点一下开 / 关加速，不用打开 App。磁贴副标题显示当前状态（未加速 / 连接中… / 加速中 · 节点名）。第一次点按时如果还没授权过 VPN，会自动打开 App 走系统授权页，授权成功后直接连上。长按磁贴直接打开 App。
+
 ```bash
 npm run fetch-android-core   # 下载 mihomo Android 内核到 jniLibs
 npm run dist:android         # 生成 release APK

@@ -1,0 +1,244 @@
+package com.xiaofengxfc.xfaccelerator
+
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.graphics.drawable.Icon
+import android.net.VpnService
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.service.quicksettings.Tile
+import android.service.quicksettings.TileService
+import android.util.Log
+import androidx.core.content.ContextCompat
+
+/**
+ * 控制中心（快捷设置）磁贴：不打开 App 也能开 / 关加速。
+ *
+ * 状态来源和界面完全一致：[MihomoVpnService] 每次连接状态变化都会发 ACTION_STATE 广播，
+ * 磁贴只在控制中心展开期间（onStartListening ~ onStopListening）注册这个广播，收起后自动注销。
+ */
+class MihomoTileService : TileService() {
+    companion object {
+        private const val TAG = "XFTile"
+        private const val LABEL = "XF 加速"
+        private const val PENDING_TIMEOUT_MS = 3000L
+
+        // 磁贴状态完全来自本进程内的 AppController / MihomoManager，不需要额外持久化：
+        // VPN 服务、内核和磁贴跑在同一个进程里，进程被回收时连接本来也已经断开。
+    }
+
+    private var receiving = false
+
+    /** 点下去之后、服务广播回来之前先按用户意图显示，避免出现“点了没反应”的一帧。 */
+    private var pending: String? = null
+
+    /** 每次操作递增，用来丢弃上一次操作遗留的超时回调。 */
+    private var attempt = 0
+
+    private val handler = Handler(Looper.getMainLooper())
+
+    private val stateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != MihomoVpnService.ACTION_STATE) return
+            pending = null
+            attempt++
+            render()
+        }
+    }
+
+    override fun onTileAdded() {
+        super.onTileAdded()
+        AppController.ensureInit(applicationContext)
+        render()
+    }
+
+    override fun onStartListening() {
+        super.onStartListening()
+        // 冷启动时磁贴先于界面存在，这里补一次初始化，否则读不到订阅节点。
+        AppController.ensureInit(applicationContext)
+        if (!receiving) {
+            try {
+                ContextCompat.registerReceiver(
+                    this,
+                    stateReceiver,
+                    IntentFilter(MihomoVpnService.ACTION_STATE),
+                    ContextCompat.RECEIVER_NOT_EXPORTED
+                )
+                receiving = true
+            } catch (error: Exception) {
+                Log.w(TAG, "注册状态广播失败", error)
+            }
+        }
+        render()
+    }
+
+    override fun onStopListening() {
+        if (receiving) {
+            try {
+                unregisterReceiver(stateReceiver)
+            } catch (_: Exception) {
+            }
+            receiving = false
+        }
+        super.onStopListening()
+    }
+
+    override fun onClick() {
+        super.onClick()
+        // 锁屏时点磁贴必须先解锁，否则后面的授权页会被系统挡住。
+        unlockAndRun { toggle() }
+    }
+
+    private fun toggle() {
+        if (AppController.nodes.isEmpty()) {
+            // 没有订阅连不上，直接把 App 打开让用户导入，磁贴副标题同时给出原因。
+            openApp(connectOnOpen = false)
+            return
+        }
+        val kernelUp = MihomoManager.running
+        if (AppController.connected && kernelUp) {
+            beginPending("stop")
+            stopVpnService()
+            return
+        }
+        if (AppController.connected) {
+            // 内核已经不在了但状态没清干净：先断开，下一次点击就是干净的重连。
+            beginPending("stop")
+            stopVpnService()
+            return
+        }
+        if (AppController.connecting) return
+        if (VpnService.prepare(this) != null) {
+            // 还没授权 VPN：Service 里拿不到授权结果，交给 App 的授权流程接着连接。
+            openApp(connectOnOpen = true)
+            return
+        }
+        beginPending("connect")
+        if (!startVpnService()) {
+            pending = null
+            openApp(connectOnOpen = true)
+        }
+    }
+
+    private fun beginPending(kind: String) {
+        pending = kind
+        attempt++
+        val mine = attempt
+        render()
+        handler.postDelayed({
+            if (mine == attempt) {
+                pending = null
+                render()
+            }
+        }, PENDING_TIMEOUT_MS)
+    }
+
+    private fun startVpnService(): Boolean {
+        return try {
+            ContextCompat.startForegroundService(
+                this,
+                Intent(this, MihomoVpnService::class.java).setAction(MihomoVpnService.ACTION_START)
+            )
+            true
+        } catch (error: Exception) {
+            // Android 12+ 限制从后台拉起前台服务。磁贴点击正常算用户操作，
+            // 万一被拦下来就退回打开 App，保证用户仍然能连上。
+            Log.w(TAG, "startForegroundService 被拒绝，改为打开 App", error)
+            false
+        }
+    }
+
+    private fun stopVpnService() {
+        val intent = Intent(this, MihomoVpnService::class.java).setAction(MihomoVpnService.ACTION_STOP)
+        try {
+            // 服务已经在跑，给运行中的服务发指令不受后台启动限制。
+            startService(intent)
+        } catch (error: Exception) {
+            Log.w(TAG, "发送断开指令失败，直接停服务", error)
+            try {
+                stopService(Intent(this, MihomoVpnService::class.java))
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    /** 拉起 App；connectOnOpen 为 true 时，App 打开后会自动走 VPN 授权并连接。 */
+    private fun openApp(connectOnOpen: Boolean) {
+        val intent = Intent(this, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            if (connectOnOpen) putExtra(MainActivity.EXTRA_CONNECT, true)
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                val pendingIntent = PendingIntent.getActivity(
+                    this, 0, intent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                startActivityAndCollapse(pendingIntent)
+            } else {
+                @Suppress("DEPRECATION")
+                startActivityAndCollapse(intent)
+            }
+        } catch (error: Exception) {
+            Log.w(TAG, "从磁贴打开 App 失败", error)
+            try {
+                // intent 已经带 NEW_TASK，Service 里也能直接拉起界面。
+                startActivity(intent)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun render() {
+        val tile = qsTile ?: return
+        val kernelUp = MihomoManager.running
+        val connected = AppController.connected && kernelUp
+        val interrupted = AppController.connected && !kernelUp
+        val noNodes = AppController.nodes.isEmpty()
+        val error = AppController.lastError
+
+        val state: Int
+        val subtitle: String
+        when {
+            pending == "stop" -> {
+                state = Tile.STATE_INACTIVE
+                subtitle = "正在断开…"
+            }
+            pending == "connect" || AppController.connecting -> {
+                state = Tile.STATE_INACTIVE
+                subtitle = "连接中…"
+            }
+            connected -> {
+                state = Tile.STATE_ACTIVE
+                subtitle = "加速中 · " + (AppController.selected ?: "自动选择")
+            }
+            interrupted -> {
+                state = Tile.STATE_INACTIVE
+                subtitle = "连接已中断，点按重连"
+            }
+            noNodes -> {
+                state = Tile.STATE_INACTIVE
+                subtitle = "还没有节点订阅"
+            }
+            error != null -> {
+                state = Tile.STATE_INACTIVE
+                subtitle = "上次失败：" + error.replace('\n', ' ').take(28)
+            }
+            else -> {
+                state = Tile.STATE_INACTIVE
+                subtitle = "未加速"
+            }
+        }
+
+        tile.label = LABEL
+        // 副标题是 Android 10 才有的，更老的系统只靠图标状态区分。
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) tile.subtitle = subtitle
+        tile.state = state
+        tile.icon = Icon.createWithResource(this, R.drawable.ic_tile_xf)
+        tile.updateTile()
+    }
+}

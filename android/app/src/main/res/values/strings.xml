@@ -3,4 +3,5 @@
     <string name="app_name">XF Accelerator</string>
     <string name="vpn_notification_channel">加速服务</string>
     <string name="update_notification_channel">应用更新</string>
+    <string name="tile_label">XF 加速</string>
 </resources>
