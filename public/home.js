@@ -1,5 +1,13 @@
+// 电脑端游戏库：布局照搬 biubiu（左游戏栏 + 右大图舞台），游戏库逻辑与手机端共用 shared/。
+import { createApi } from "/shared/api-client.js";
+import {
+  escapeHtml, formatLatency, latencyTone, categoriesOf, filterGames, selectGame, gameById,
+  acceleratingGameId, accelerateScope, isAccelerating, chipHtml, railItemHtml, nodeSignature, currentNode,
+} from "/shared/game-library.js";
+
 const $ = (selector) => document.querySelector(selector);
 const $$ = (selector) => Array.from(document.querySelectorAll(selector));
+const api = createApi();
 
 const state = {
   status: null,
@@ -10,31 +18,13 @@ const state = {
   category: "全部",
   busy: null,
   pendingAction: null,
-  categorySignature: "",
   accelOpen: false,
   stopping: false,
   accelDismissed: false,
 };
 
-function escapeHtml(value) {
-  return String(value ?? "").replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char]));
-}
-
-async function api(path, body) {
-  const response = await fetch(path, {
-    method: body === undefined ? "GET" : "POST",
-    headers: body === undefined ? {} : { "Content-Type": "application/json" },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-  let payload = null;
-  try { payload = await response.json(); } catch { payload = { ok: false, error: "响应解析失败" }; }
-  if (!response.ok || !payload.ok) {
-    const error = new Error(payload.error || "HTTP " + response.status);
-    error.code = payload.code || null;
-    throw error;
-  }
-  return payload.data;
-}
+const formatMs = (value) => formatLatency(value);
+const latencyClass = (value) => (latencyTone(value) === "none" ? "none" : latencyTone(value));
 
 let toastTimer = null;
 function toast(message, ok = false) {
@@ -46,26 +36,8 @@ function toast(message, ok = false) {
   toastTimer = window.setTimeout(() => node.classList.remove("show"), 5000);
 }
 
-function formatMs(value) {
-  return value === null || value === undefined || !Number.isFinite(Number(value)) ? "--" : Math.round(Number(value)) + " ms";
-}
-
-function latencyClass(value) {
-  if (value === null || value === undefined) return "none";
-  if (value < 100) return "good";
-  if (value < 200) return "mid";
-  return "bad";
-}
-
 function selectedGame() {
-  return state.games.find((game) => game.id === state.selectedId) || state.games[0] || null;
-}
-
-function selectedNode() {
-  const status = state.status;
-  if (!status) return null;
-  if (status.selected) return status.nodes.find((node) => node.name === status.selected) || null;
-  return status.nodes.filter((node) => node.latency && node.latency.avg !== null).sort((a, b) => a.latency.avg - b.latency.avg)[0] || null;
+  return gameById(state.games, state.selectedId) || state.games.find((game) => game.installed) || null;
 }
 
 function renderHeader() {
@@ -76,10 +48,11 @@ function renderHeader() {
     const node = document.getElementById(id);
     if (!node) continue;
     node.classList.toggle("on", connected);
-    node.querySelector("span").textContent = connected ? "加速中" : "未加速";
+    const label = node.querySelector("span");
+    if (label) label.textContent = connected ? "加速中" : "未加速";
   }
   const select = $("#nodeSelect");
-  const signature = status.nodes.map((node) => node.name).join("\\u0001");
+  const signature = nodeSignature(status.nodes);
   if (select.dataset.signature !== signature) {
     const options = ['<option value="">自动选择（最低延迟）</option>'];
     for (const node of status.nodes) options.push('<option value="' + escapeHtml(node.name) + '">' + escapeHtml(node.name) + "</option>");
@@ -88,92 +61,121 @@ function renderHeader() {
   }
   if (document.activeElement !== select) select.value = status.selected || "";
   select.disabled = Boolean(state.busy || status.busy || status.warming);
-  const activeNode = selectedNode();
+  const node = currentNode(status);
   const latencyNode = $("#nodeLatency");
-  latencyNode.textContent = formatMs(activeNode?.latency?.avg);
-  latencyNode.className = latencyClass(activeNode?.latency?.avg);
+  latencyNode.textContent = formatMs(node?.latency?.avg);
+  latencyNode.className = latencyClass(node?.latency?.avg);
+  const statNode = $("#statNode");
+  if (statNode) statNode.textContent = status.selected || "自动选择（最低延迟）";
+  const statLatency = $("#statLatency");
+  if (statLatency) {
+    statLatency.textContent = formatMs(node?.latency?.avg);
+    statLatency.className = latencyClass(node?.latency?.avg);
+  }
   $("#subscriptionWarning").hidden = Boolean(status.subscription?.count);
   $("#permissionWarning").hidden = Boolean(status.core?.admin || state.mode !== "tun");
+}
+
+function renderCategories() {
+  const bar = $("#categoryTabs");
+  const categories = categoriesOf(state.games, { installedOnly: true });
+  if (!categories.includes(state.category)) state.category = "全部";
+  const signature = categories.join("|") + "|" + state.category;
+  if (bar.dataset.signature === signature) return;
+  bar.dataset.signature = signature;
+  bar.innerHTML = categories.map((category) => chipHtml(category, category === state.category)).join("");
+}
+
+function visibleGames() {
+  return filterGames(state.games, { query: state.query, category: state.category, installedOnly: true });
+}
+
+function renderGames() {
+  renderCategories();
+  const grid = $("#gameGrid");
+  const games = visibleGames();
+  const installedCount = state.games.filter((game) => game.installed).length;
+  $("#gameCount").textContent = games.length + " / " + installedCount;
+  const railCount = $("#railCount");
+  if (railCount) railCount.textContent = String(installedCount);
+  const empty = $("#libraryEmpty");
+  empty.hidden = games.length > 0;
+  if (!games.length) empty.textContent = state.games.length ? "没有匹配的游戏" : "还没有检测到已安装的游戏";
+  // 只在内容真的变化时重建：2.5 秒一次的轮询不该打断悬停/点击和图标加载。
+  const signature = [
+    games.map((game) => game.id).join(","),
+    state.selectedId || "",
+    acceleratingGameId(state.status) || "",
+  ].join("|");
+  if (grid.dataset.signature === signature) return;
+  grid.dataset.signature = signature;
+  grid.innerHTML = games.map((game) => railItemHtml(game, {
+    selected: game.id === state.selectedId,
+    accelerating: isAccelerating(state.status, game.id),
+  })).join("");
 }
 
 function renderSelected() {
   const game = selectedGame();
   const status = state.status;
+  const accelerate = $("#accelerateBtn");
+  const label = accelerate.querySelector("span");
   if (!game) {
     $("#selectedName").textContent = "选择游戏";
-    $("#selectedMeta").textContent = "从下方游戏库选择要加速的游戏";
+    $("#selectedMeta").textContent = "还没有检测到已安装的游戏";
     $("#selectedPath").textContent = "--";
+    $("#selectedPath").classList.add("missing");
     $("#selectedIcon").src = "/icon.svg";
+    $("#selectedPanel").style.removeProperty("--art");
+    label.textContent = "开始加速";
+    accelerate.disabled = true;
+    $("#playBtn").disabled = true;
     return;
   }
-  const connected = Boolean(status?.connected);
-  const isActive = connected && status.activeGame?.id === game.id;
+  if (game.id !== state.selectedId) {
+    state.selectedId = game.id;
+    localStorage.setItem("xf.selectedGame", game.id);
+  }
+  const scope = accelerateScope(status);
+  const accelerating = isAccelerating(status, game.id);
   $("#selectedIcon").src = game.icon || "/icon.svg";
   $("#selectedIcon").alt = game.name;
+  // 照 biubiu 的做法，用当前游戏大图给舞台垫一层模糊底纹。
+  $("#selectedPanel").style.setProperty("--art", "url('" + (game.icon || "/icon.svg") + "')");
   $("#selectedName").textContent = game.name;
   $("#selectedMeta").textContent = game.category + " · " + (game.installed ? "已找到安装路径" : "未找到安装路径");
-  $("#selectedPath").textContent = game.detectedPath || "未找到，点击开始加速后选择";
-  $("#selectedPath").classList.toggle("missing", !game.detectedPath);
-  const accelerate = $("#accelerateBtn");
-  accelerate.textContent = isActive ? "停止加速" : connected && status.activeGame ? "切换加速" : "开始加速";
-  accelerate.classList.toggle("disconnect", isActive);
+  const pathNode = $("#selectedPath");
+  pathNode.textContent = game.detectedPath || "未找到，点击开始加速后选择";
+  pathNode.classList.toggle("missing", !game.detectedPath);
+  accelerate.classList.toggle("disconnect", accelerating);
+  // 全局代理在跑时点这里是"切换为只加速此游戏"，文案要跟行为一致。
+  label.textContent = accelerating ? "结束加速" : scope === "idle" ? "开始加速" : "切换加速";
   accelerate.disabled = Boolean(state.busy || status?.busy || status?.warming);
   $("#playBtn").disabled = Boolean(state.busy || status?.busy || status?.warming);
   $$("#modeToggle button").forEach((button) => button.classList.toggle("active", button.dataset.mode === state.mode));
-}
-
-function renderCategories() {
-  const categories = ["全部", ...new Set(state.games.filter((game) => game.installed).map((game) => game.category))];
-  const signature = categories.join("|");
-  if (signature === state.categorySignature) return;
-  state.categorySignature = signature;
-  if (!categories.includes(state.category)) state.category = "全部";
-  $("#categoryTabs").innerHTML = categories.map((category) => '<button class="category-tab ' + (category === state.category ? "active" : "") + '" data-category="' + escapeHtml(category) + '">' + escapeHtml(category) + "</button>").join("");
-}
-
-function visibleGames() {
-  const query = state.query.trim().toLowerCase();
-  // 只展示本机已经安装的游戏；没装的游戏不进入游戏库。
-  return state.games.filter((game) => {
-    if (!game.installed) return false;
-    if (state.category !== "全部" && game.category !== state.category) return false;
-    if (!query) return true;
-    return (game.name + " " + game.category + " " + game.short).toLowerCase().includes(query);
-  });
-}
-
-function renderGames() {
-  renderCategories();
-  const games = visibleGames();
-  const installedCount = state.games.filter((game) => game.installed).length;
-  $("#gameCount").textContent = games.length + " / " + installedCount;
-  $("#libraryEmpty").hidden = games.length > 0;
-  $("#gameGrid").innerHTML = games.map((game) => {
-    const active = game.id === state.selectedId;
-    return '<button class="game-card ' + (active ? "selected" : "") + '" data-game="' + escapeHtml(game.id) + '">'
-      + '<img class="game-icon" src="' + escapeHtml(game.icon || "/icon.svg") + '" alt="" onerror="this.onerror=null;this.src=\'/icon.svg\'" />'
-      + '<span class="game-info"><strong>' + escapeHtml(game.name) + "</strong><small>" + escapeHtml(game.category) + "</small></span>"
-      + "</button>";
-  }).join("");
+  const statMode = $("#statMode");
+  if (statMode) statMode.textContent = state.mode === "tun" ? "TUN 模式" : "系统代理";
 }
 
 function renderAccelScreen(status) {
   const screen = $("#accelScreen");
   if (!screen) return;
-  // activeGame 只有"按游戏加速"时才有值；全局代理（代理页）不该弹游戏加速页。
-  const connectedNow = Boolean(status?.connected) && Boolean(status?.activeGame);
-  // 每次新连接（从未连接变为已连接）都重新展示一次全屏页。
+  // 只有"按游戏加速"才进全屏页；全局代理在代理页看，不弹这里。
+  const activeId = acceleratingGameId(status);
+  const connectedNow = Boolean(activeId);
   if (connectedNow && !state.wasConnected) state.accelDismissed = false;
   state.wasConnected = connectedNow;
+  const pill = $("#accelPill");
   if (!connectedNow) {
     screen.hidden = true;
     state.accelOpen = false;
-    const pill = $("#accelPill");
     if (pill) pill.hidden = true;
     return;
   }
-  const game = state.games.find((item) => item.id === state.selectedId);
+  // 这里必须用"正在加速的游戏"，不能用列表里当前选中的游戏。
+  const game = gameById(state.games, activeId);
   $("#accelIcon").src = game?.icon || "/icon.svg";
+  $("#accelScreen").style.setProperty("--art", "url('" + (game?.icon || "/icon.svg") + "')");
   $("#accelGameName").textContent = game?.name || "加速中";
   const nodeName = status.selected || "自动选择（最低延迟）";
   $("#accelNodeName").textContent = nodeName;
@@ -184,14 +186,13 @@ function renderAccelScreen(status) {
   latNode.textContent = latency == null ? "--" : Math.round(latency) + " ms";
   latNode.className = latency == null ? "" : latency < 100 ? "good" : latency < 200 ? "mid" : "bad";
   const picker = $("#accelNodeSelect");
-  const signature = status.nodes.map((item) => item.name).join("\u0001");
+  const signature = nodeSignature(status.nodes);
   if (picker.dataset.signature !== signature) {
     picker.dataset.signature = signature;
     picker.innerHTML = '<option value="">自动选择（最低延迟）</option>' + status.nodes
       .map((item) => '<option value="' + escapeHtml(item.name) + '">' + escapeHtml(item.name) + "</option>").join("");
   }
   if (document.activeElement !== picker) picker.value = status.selected || "";
-  // 和手机端一致：连上就展示；用户主动收起或正在结束时保持关闭。
   if (state.stopping || state.accelDismissed) {
     state.accelOpen = false;
     screen.hidden = true;
@@ -199,8 +200,6 @@ function renderAccelScreen(status) {
     state.accelOpen = true;
     screen.hidden = false;
   }
-  // 关闭全屏页后，主界面仍要能看到当前加速状态，并能点回来。
-  const pill = $("#accelPill");
   if (pill) {
     pill.hidden = false;
     $("#accelPillGame").textContent = (game?.name || "加速中") + " · 加速中";
@@ -224,19 +223,14 @@ async function refreshStatus() {
 async function loadAll() {
   const [status, games] = await Promise.all([api("/api/status"), api("/api/games")]);
   state.status = status;
-  state.games = games;
+  state.games = Array.isArray(games) ? games : games.games || [];
   if (status.settings?.mode) state.mode = status.settings.mode;
-  // 未安装的游戏不再出现在库里，选中项也必须落在已安装的游戏上。
-  const stored = state.games.find((game) => game.id === state.selectedId && game.installed);
-  if (!stored) {
-    const firstInstalled = state.games.find((game) => game.installed);
-    state.selectedId = firstInstalled?.id || "";
-    if (state.selectedId) localStorage.setItem("xf.selectedGame", state.selectedId);
-  }
+  state.selectedId = selectGame(state.games, state.selectedId);
+  if (state.selectedId) localStorage.setItem("xf.selectedGame", state.selectedId);
   render();
 }
 
-function selectGame(id) {
+function selectGameById(id) {
   state.selectedId = id;
   localStorage.setItem("xf.selectedGame", id);
   render();
@@ -287,7 +281,7 @@ async function accelerate() {
   const game = selectedGame();
   const status = state.status;
   if (!game || !status) return;
-  if (status.connected && status.activeGame?.id === game.id) {
+  if (isAccelerating(status, game.id)) {
     await withBusy("disconnect", async () => {
       await api("/api/disconnect", {});
       toast("已停止加速", true);
@@ -308,7 +302,6 @@ async function accelerate() {
       gameId: game.id,
       node: $("#nodeSelect").value || undefined,
     });
-    // 加速成功后直接进入全屏加速页，和手机端一致。
     state.accelOpen = true;
     state.accelDismissed = false;
     toast(game.name + " 加速已开启", true);
@@ -393,25 +386,21 @@ async function setMode(mode) {
 }
 
 function bind() {
-  // 退出全屏加速页：只是收起界面，加速继续跑。
   const closeAccelScreen = () => {
     $("#accelScreen").hidden = true;
     state.accelOpen = false;
     state.accelDismissed = true;
   };
-  // 只有关闭按钮和 Esc 能退出；点页面空白处不退出，避免误触。
   $("#accelClose").addEventListener("click", closeAccelScreen);
   $("#accelScreen").addEventListener("click", (event) => event.stopPropagation());
   window.addEventListener("keydown", (event) => {
     if (event.key === "Escape" && state.accelOpen) closeAccelScreen();
   });
   $("#accelStop").addEventListener("click", async () => {
-    // 立刻收起并标记"结束中"，避免刷新时又因为 connected 还是 true 而弹回来。
     state.stopping = true;
     state.accelOpen = false;
     $("#accelScreen").hidden = true;
     try {
-      // api() 在没有 body 时会发 GET，断开接口只接受 POST。
       await api("/api/disconnect", {});
       toast("已结束加速", true);
     } catch (error) {
@@ -423,14 +412,13 @@ function bind() {
     }
   });
   $("#accelStartGame").addEventListener("click", async () => {
-    // 启动游戏不影响加速：全屏页保持打开，加速状态继续。
     await play();
     state.accelOpen = true;
     $("#accelScreen").hidden = false;
     renderAccelScreen(state.status);
   });
   $("#accelPill").addEventListener("click", () => {
-    if (!state.status?.connected) return;
+    if (accelerateScope(state.status) !== "game") return;
     state.accelOpen = true;
     state.accelDismissed = false;
     $("#accelScreen").hidden = false;
@@ -451,14 +439,15 @@ function bind() {
     if (game) openPathModal(game, null);
   });
   $$("#modeToggle button").forEach((button) => button.addEventListener("click", () => setMode(button.dataset.mode)));
+  // 事件委托：游戏栏重建时不需要重新绑监听。
   $("#gameGrid").addEventListener("click", (event) => {
     const card = event.target.closest("[data-game]");
-    if (card) selectGame(card.dataset.game);
+    if (card) selectGameById(card.dataset.game);
   });
   $("#categoryTabs").addEventListener("click", (event) => {
-    const tab = event.target.closest("[data-category]");
-    if (!tab) return;
-    state.category = tab.dataset.category;
+    const chip = event.target.closest("[data-category]");
+    if (!chip) return;
+    state.category = chip.dataset.category;
     renderGames();
   });
   $("#gameSearch").addEventListener("input", (event) => {

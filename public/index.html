@@ -31,20 +31,21 @@
       </div>
     </header>
 
-    <main class="home-main">
-      <section class="home-head">
-        <div>
-          <span class="eyebrow">GAME ACCELERATOR</span>
-          <h1>选择游戏，一键加速</h1>
-          <p>自动匹配最低延迟节点，只加速选中的游戏，其他程序保持原样。</p>
-        </div>
-        <div class="quick-panel">
-          <label class="node-picker">
-            <span>加速节点 <em id="nodeLatency">--</em></span>
+    <main class="home-main biu-home">
+      <div class="biu-toolbar">
+        <label class="biu-search">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.6-3.6" /></svg>
+          <input id="gameSearch" class="search" type="search" placeholder="搜索游戏" />
+        </label>
+        <div class="biu-chips" id="categoryTabs"></div>
+        <div class="biu-toolbar-side">
+          <label class="biu-node">
+            <em id="nodeLatency">--</em>
             <select id="nodeSelect"><option value="">自动选择（最低延迟）</option></select>
           </label>
+          <span class="biu-count" id="gameCount">--</span>
         </div>
-      </section>
+      </div>
 
       <button class="accel-pill-bar" id="accelPill" hidden>
         <i></i><span id="accelPillGame">加速中</span><em>查看加速详情 →</em>
@@ -55,49 +56,45 @@
         <a href="/settings">去设置 →</a>
       </div>
       <div class="warning-banner permission" id="permissionWarning" hidden>
-        <span>当前以普通权限运行，TUN 模式需要管理员。请用 start-admin.bat 启动，或在下方切换为「系统代理」。</span>
+        <span>当前以普通权限运行，TUN 模式需要管理员。请用 start-admin.bat 启动，或切换为「系统代理」。</span>
       </div>
 
-      <section class="selected-panel" id="selectedPanel">
-        <div class="selected-main">
-          <img class="game-icon" id="selectedIcon" src="/icon.svg" alt="" />
-          <div class="selected-title">
-            <h2 id="selectedName">选择游戏</h2>
-            <p id="selectedMeta">从下方游戏库选择要加速的游戏</p>
-          </div>
-        </div>
-        <div class="selected-path">
-          <span>游戏路径</span>
-          <strong id="selectedPath">--</strong>
-          <div>
-            <button class="link-btn" id="detectPathBtn">自动检测</button>
-            <button class="link-btn" id="changePathBtn">更改</button>
-          </div>
-        </div>
-        <div class="selected-actions">
-          <div class="mode-toggle" id="modeToggle">
-            <button data-mode="tun">TUN</button>
-            <button data-mode="system">系统代理</button>
-          </div>
-          <button class="btn primary big" id="accelerateBtn">开始加速</button>
-          <button class="btn big" id="playBtn">开始游戏</button>
-        </div>
-      </section>
+      <div class="biu-body">
+        <aside class="biu-rail">
+          <div class="biu-rail-head"><span>我的游戏</span><em id="railCount">--</em></div>
+          <div class="biu-rail-list" id="gameGrid"></div>
+          <div class="library-empty" id="libraryEmpty" hidden>还没有检测到已安装的游戏</div>
+        </aside>
 
-      <section class="library">
-        <div class="library-head">
-          <div class="library-title">
-            <h2>游戏列表</h2>
-            <span id="gameCount">--</span>
+        <section class="biu-stage" id="selectedPanel">
+          <div class="biu-stage-inner">
+            <img class="biu-stage-icon" id="selectedIcon" src="/icon.svg" alt="" />
+            <div class="biu-stage-text">
+              <span class="biu-tag" id="selectedMeta">从左侧选择游戏</span>
+              <h2 id="selectedName">选择游戏</h2>
+              <p class="biu-stage-path">
+                <span>游戏路径</span>
+                <strong id="selectedPath">--</strong>
+                <button class="link-btn" id="detectPathBtn">自动检测</button>
+                <button class="link-btn" id="changePathBtn">更改</button>
+              </p>
+            </div>
           </div>
-          <div class="library-tools">
-            <input id="gameSearch" class="search" type="search" placeholder="搜索游戏" />
+          <div class="biu-stats">
+            <div><span>加速节点</span><strong id="statNode">自动选择（最低延迟）</strong></div>
+            <div><span>当前延迟</span><strong id="statLatency">--</strong></div>
+            <div><span>加速模式</span><strong id="statMode">TUN</strong></div>
           </div>
-        </div>
-        <div class="category-tabs" id="categoryTabs"></div>
-        <div class="game-grid" id="gameGrid"></div>
-        <div class="library-empty" id="libraryEmpty" hidden>本机还没有检测到已安装的游戏</div>
-      </section>
+          <div class="biu-stage-cta">
+            <button class="biu-accel" id="accelerateBtn"><i aria-hidden="true">⚡</i><span>开始加速</span></button>
+            <button class="biu-ghost" id="playBtn">开始游戏</button>
+            <div class="mode-toggle" id="modeToggle">
+              <button data-mode="tun">TUN</button>
+              <button data-mode="system">系统代理</button>
+            </div>
+          </div>
+        </section>
+      </div>
     </main>
   </div>
 
