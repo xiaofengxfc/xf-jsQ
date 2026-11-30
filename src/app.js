@@ -242,9 +242,10 @@ export class AcceleratorApp {
         timeout: 5000,
         concurrency: 4,
       });
+      // TCP 握手单独放在展示字段里，并且不阻塞选路：它只说明"到接入机房有多近"，
+      // 同一机场多个节点常共用 CDN 入口，握手时间几乎相同，不能用来比较线路好坏。
       await Promise.all(results.map(async (result) => {
-        try { result.entryMs = await tcpPing(result.server, result.port, 2000); }
-        catch { result.entryMs = null; }
+        result.entryMs = await tcpPing(result.server, result.port, 2000).catch(() => null);
         this.latencies.set(result.name, result);
       }));
       this.lastTestAt = new Date().toISOString();

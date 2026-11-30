@@ -56,7 +56,10 @@ export async function measureNode(core, node, options = {}) {
     }
   }
   const result = stats(values, failures, samples);
-  return { name: node.name, type: node.type, server: node.server, port: node.port, samples, ...result };
+  // entryMs 只用于界面展示"接入机房握手有多快"，绝不参与打分：
+  // 同机场的多个节点常常共用同一个 CDN 入口 IP，TCP 握手对所有节点几乎一样，
+  // 加了它反而会把真正走不通的线路排到前面。
+  return { name: node.name, type: node.type, server: node.server, port: node.port, samples, entryMs: null, ...result };
 }
 
 export async function measureAll(core, nodes, options = {}) {
@@ -70,7 +73,7 @@ export async function measureAll(core, nodes, options = {}) {
       try {
         results.push(await measureNode(core, node, options));
       } catch (error) {
-        results.push({ name: node.name, type: node.type, server: node.server, port: node.port, samples: options.samples || 3, min: null, avg: null, max: null, jitter: null, loss: 1, score: Number.POSITIVE_INFINITY, error: error.message });
+        results.push({ name: node.name, type: node.type, server: node.server, port: node.port, samples: options.samples || 3, min: null, avg: null, max: null, jitter: null, loss: 1, score: Number.POSITIVE_INFINITY, entryMs: null, error: error.message });
       }
     }
   };
@@ -80,6 +83,7 @@ export async function measureAll(core, nodes, options = {}) {
 }
 
 export class AutoSelector {
+  // update() 只读取 avg/jitter/loss/score；score 完全由真实代理往返推导。
   constructor(options = {}) {
     this.margin = Number(options.margin) || 20;
     this.confirm = Math.max(1, Number(options.confirm) || 2);
