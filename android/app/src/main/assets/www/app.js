@@ -481,6 +481,10 @@ function bind() {
     $("#nodeSheet").hidden = false;
     renderNodeSheet(state.status || { nodes: [], selected: null });
   };
+  const closeNodeSheet = () => {
+    state.nodeSheetOpen = false;
+    $("#nodeSheet").hidden = true;
+  };
   $("#changeNode").addEventListener("click", openNodeSheet);
   $("#homeNodeBtn").addEventListener("click", openNodeSheet);
   $("#nodeList").addEventListener("click", (event) => {
@@ -489,17 +493,14 @@ function bind() {
   });
   $("#nodeSheetList").addEventListener("click", (event) => {
     const row = event.target.closest("[data-node]");
-    if (row) switchNode(row.dataset.node);
+    if (!row) return;
+    // 选完立刻收起，和电脑端弹窗的行为保持一致。
+    closeNodeSheet();
+    switchNode(row.dataset.node);
   });
-  $("#nodeSheetClose").addEventListener("click", () => {
-    state.nodeSheetOpen = false;
-    $("#nodeSheet").hidden = true;
-  });
+  $("#nodeSheetClose").addEventListener("click", closeNodeSheet);
   $("#nodeSheet").addEventListener("click", (event) => {
-    if (event.target.id === "nodeSheet") {
-      state.nodeSheetOpen = false;
-      $("#nodeSheet").hidden = true;
-    }
+    if (event.target.id === "nodeSheet") closeNodeSheet();
   });
   $("#gameSearch").addEventListener("input", (event) => {
     state.gameQuery = event.target.value;

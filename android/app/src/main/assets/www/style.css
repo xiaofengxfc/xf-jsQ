@@ -109,6 +109,8 @@ button { border: 0; }
 .metrics div + div { border-left: 1px solid var(--line); }
 .metrics span { display: block; color: var(--dim); font-size: 10px; letter-spacing: .03em; }
 .metrics strong { display: block; margin-top: 6px; font-size: 13px; font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* 机场节点名常带前缀+地区+备注，很长；出口节点这一格给两行，别只剩「VLESS-…」 */
+.metrics strong#metricNode { display: -webkit-box; white-space: normal; text-overflow: clip; -webkit-line-clamp: 2; -webkit-box-orient: vertical; font-size: 12.5px; line-height: 1.3; }
 
 .warning { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 14px; padding: 13px 15px; border: 1px solid #fde7c3; border-radius: 15px; background: #fffaeb; color: #93370d; font-size: 12px; }
 .warning button { background: transparent; color: #b54708; font-weight: 650; font-size: 12px; cursor: pointer; }
@@ -290,7 +292,7 @@ button { border: 0; }
 .metric strong.good { color: var(--green); }
 .metric strong.mid { color: var(--amber); }
 .metric strong.bad { color: var(--red); }
-.metric.value-sm strong { display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; font-weight: 650; letter-spacing: 0; line-height: 1.5; }
+.metric.value-sm strong { display: -webkit-box; max-width: 100%; overflow: hidden; white-space: normal; -webkit-line-clamp: 2; -webkit-box-orient: vertical; font-size: 14px; font-weight: 650; letter-spacing: 0; line-height: 1.35; }
 .accel-chart { display: flex; flex: none; height: 148px; flex-direction: column; gap: 6px; padding: 12px 14px; border: 1px dashed var(--line); border-radius: 16px; color: var(--accent); }
 .accel-chart-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
 .accel-chart-head > span { color: var(--muted); font-size: 11px; }
