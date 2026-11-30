@@ -186,6 +186,16 @@ export class MihomoCore {
     await ensureGeoData(this.dataDir, (line) => this.pushLog(line, "info"));
     if (options.mode === "tun") await ensureWintun((line) => this.pushLog(line, "info"));
     await this.stop();
+    // 上一次异常退出可能留下没被回收的内核进程：它占着端口，新内核就会绑定失败，
+    // 而对外只表现为"等待 API 超时"，用户看到的则是连上了却打不开网页。
+    await this.reapStaleCores();
+    const mixed = Number(config["mixed-port"]) || 0;
+    const busy = this.busyPorts([mixed, this.controlPortOf(config), 1053]);
+    if (busy.length) {
+      const error = new Error("本地端口被占用: " + busy.join("、") + "，请关闭占用该端口的程序后重试");
+      error.code = "PORT_IN_USE";
+      throw error;
+    }
     this.port = Number(config["external-controller"]?.split(":")[1]) || 9090;
     this.secret = config.secret || "";
     this.mode = options.mode || "system";
@@ -220,6 +230,37 @@ export class MihomoCore {
     }
     this.pushLog("内核就绪，控制端口 127.0.0.1:" + this.port);
     return this;
+  }
+
+  controlPortOf(config) {
+    return Number(String(config["external-controller"] || "").split(":")[1]) || 9090;
+  }
+
+  busyPorts(ports) {
+    const busy = [];
+    for (const port of ports) {
+      if (!port) continue;
+      const result = spawnSync("powershell", [
+        "-NoProfile", "-NonInteractive", "-Command",
+        "(Get-NetTCPConnection -State Listen -LocalPort " + port + " -ErrorAction SilentlyContinue | Measure-Object).Count",
+      ], { encoding: "utf8", windowsHide: true, timeout: 8000 });
+      const count = String(result.stdout || "").trim();
+      if (count && count !== "0") busy.push(port);
+    }
+    return busy;
+  }
+
+  /** 结束上一次残留的内核进程（只动本程序使用的 mihomo）。 */
+  async reapStaleCores() {
+    const result = spawnSync("tasklist", ["/FI", "IMAGENAME eq mihomo.exe", "/FO", "CSV", "/NH"], { encoding: "utf8", windowsHide: true, timeout: 8000 });
+    const pids = [...String(result.stdout || "").matchAll(/"(mihomo\.exe)","(\d+)"/gi)].map((m) => m[2]);
+    const alive = pids.filter((pid) => String(this.child?.pid || "") !== pid);
+    if (!alive.length) return;
+    this.pushLog("清理残留内核进程: " + alive.join(","), "info");
+    for (const pid of alive) {
+      spawnSync("taskkill", ["/PID", pid, "/T", "/F"], { windowsHide: true, stdio: "ignore" });
+    }
+    await new Promise((resolve) => setTimeout(resolve, 500));
   }
 
   async waitReady(timeout = 20000) {

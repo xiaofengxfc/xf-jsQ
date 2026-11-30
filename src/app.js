@@ -328,7 +328,12 @@ export class AcceleratorApp {
       this.lastError = error.message;
       this.log("连接失败: " + error.message, "error");
       try { await this.core.stop(); } catch {}
+      // 内核没起来时如果不还原系统代理，浏览器会一直指向一个没人监听的端口，
+      // 用户看到的就是"连上后所有网站都打不开"。
       try { clearSystemProxy(DATA_DIR); } catch {}
+      this.connected = false;
+      this.proxyCache = { at: 0, value: { enabled: false, server: "" } };
+      this.stopAutoLoop();
       throw error;
     } finally {
       this.busy = null;
