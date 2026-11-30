@@ -114,7 +114,7 @@ object LocalServer {
                     return sendJson(output, 200, JSONObject().put("ok", true).put("data", AppController.refreshSubscription(id)))
                 }
                 if (path == "/api/games" && method == "GET") {
-                    val data = AppController.scanGames()
+                    val data = AppController.gameLibrary()
                     return sendJson(output, 200, JSONObject().put("ok", true).put("data", data))
                 }
                 if (path == "/api/settings" && method == "POST") {

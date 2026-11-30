@@ -535,15 +535,15 @@ object AppController {
         return statusJson()
     }
 
-    fun scanGames(): JSONObject {
-        val array = GameScanner.scan(appContext)
-        val installed = runCatching { appContext.packageManager.getInstalledPackages(0).size }.getOrDefault(-1)
-        log("扫描完成: 共 " + installed + " 个应用，识别到 " + array.length() + " 个游戏")
+    /** 内置游戏库（含是否已安装），供游戏页直接展示。 */
+    fun gameLibrary(): JSONObject {
+        val array = GameLibrary.toJson(appContext)
+        val installed = (0 until array.length()).count { array.getJSONObject(it).optBoolean("installed") }
+        log("游戏库: 共 " + array.length() + " 款，本机已安装 " + installed + " 款")
         return JSONObject()
             .put("games", array)
             .put("selected", org.json.JSONArray(GameScanner.selected(appContext, prefs)))
-            .put("installed", GameScanner.lastApiCount)
-            .put("shellCount", GameScanner.lastShellCount)
+            .put("installed", installed)
     }
 
     fun updateSettings(body: JSONObject): JSONObject {
@@ -558,9 +558,15 @@ object AppController {
         if (body.has("gamePackages")) {
             val array = body.optJSONArray("gamePackages") ?: org.json.JSONArray()
             val list = ArrayList<String>()
-            for (i in 0 until array.length()) list.add(array.optString(i))
+            for (i in 0 until array.length()) {
+                val value = array.optString(i)
+                if (value.isBlank()) continue
+                // 传进来的是游戏库 id 时换算成实际包名；直接给包名也接受。
+                val pkg = GameLibrary.packageFor(appContext, value) ?: value
+                list.add(pkg)
+            }
             GameScanner.saveSelection(prefs, list)
-            log("已勾选 " + list.size + " 个游戏")
+            log("已选 " + list.size + " 个游戏:" + list.joinToString(","))
         }
         if (body.has("autoSelect")) prefs.autoSelect = body.optBoolean("autoSelect", prefs.autoSelect)
         if (body.has("subscriptionUrl")) prefs.subscriptionUrl = body.optString("subscriptionUrl", prefs.subscriptionUrl)

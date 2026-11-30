@@ -187,25 +187,39 @@ function renderGames(picked) {
   const list = $("#gameList");
   if (!list) return;
   const pickedList = Array.isArray(picked) ? picked : [];
-  const signature = state.games.map((game) => game.package).join(",") + "|" + pickedList.join(",");
+  const signature = state.games.map((game) => game.id + ":" + (game.installed ? 1 : 0)).join(",") + "|" + pickedList.join(",");
   if (list.dataset.signature === signature) return;
-  // 扫描结果为空时也要把签名记下来并清空旧内容，否则列表会一直停留在上一次的状态。
   list.dataset.signature = signature;
-  const row = (game) => {
-    const checked = pickedList.includes(game.package);
-    return '<label class="game-row"><input type="checkbox" data-pkg="' + escapeHtml(game.package) + '"' + (checked ? " checked" : "") + ' />' +
-      '<span><strong>' + escapeHtml(game.label) + '</strong><small>' + escapeHtml(game.package) + '</small></span>' +
-      (game.game ? '<em class="game-tag">游戏</em>' : "") + "</label>";
+  // 内置游戏库：按分类分组，点一下即加入/移出加速列表。
+  const categories = [];
+  for (const game of state.games) {
+    let group = categories.find((item) => item.name === game.category);
+    if (!group) { group = { name: game.category, items: [] }; categories.push(group); }
+    group.items.push(game);
+  }
+  const cell = (game) => {
+    const active = pickedList.includes(game.id);
+    return '<button class="game-chip' + (active ? " active" : "") + (game.installed ? "" : " muted") + '" data-id="' + escapeHtml(game.id) + '">' +
+      '<strong>' + escapeHtml(game.name) + '</strong>' +
+      '<small>' + (game.installed ? "已安装" : "未安装") + '</small></button>';
   };
-  const games = state.games.filter((item) => item.game);
-  const others = state.games.filter((item) => !item.game);
-  const parts = [];
-  if (games.length) parts.push('<div class="game-group">识别到的游戏</div>' + games.map(row).join(""));
-  if (others.length) parts.push('<div class="game-group">其他应用</div>' + others.map(row).join(""));
-  list.innerHTML = parts.join("");
-  $$("#gameList input[type=checkbox]").forEach((box) => {
-    box.addEventListener("change", saveGames);
+  list.innerHTML = categories.map((group) =>
+    '<div class="game-group">' + escapeHtml(group.name) + '</div><div class="game-grid">' + group.items.map(cell).join("") + '</div>'
+  ).join("");
+  $$("#gameList .game-chip").forEach((chip) => {
+    chip.addEventListener("click", () => toggleGame(chip.dataset.id, pickedList));
   });
+}
+
+async function toggleGame(id, pickedList) {
+  const next = pickedList.includes(id) ? pickedList.filter((item) => item !== id) : pickedList.concat(id);
+  try {
+    state.status = await api("/api/settings", { gamePackages: next });
+    render();
+    toast(next.length ? "已加入 " + next.length + " 个游戏" : "已清空加速游戏", true);
+  } catch (error) {
+    toast(error.message || String(error));
+  }
 }
 
 async function saveGames(event) {
@@ -228,31 +242,22 @@ async function scanGames() {
   if (state.scanning) return;
   state.scanning = true;
   const button = $("#scanGames");
-  button.disabled = true;
-  button.textContent = "扫描中…";
+  if (button) { button.disabled = true; button.textContent = "刷新中…"; }
   try {
     const data = await api("/api/games");
-    const scanned = data.games || [];
-    if (!scanned.length) {
-      const installed = data.installed;
-      toast(installed
-        ? "共 " + installed + " 个应用，没有识别到游戏，可先安装游戏后再扫描"
-        : "没有读取到已安装应用，请确认权限后重试");
-    }
-    state.games = scanned;
+    state.games = data.games || [];
     state.status = await api("/api/status");
     $("#gameList").dataset.signature = "";
     render();
-    toast("扫描到 " + state.games.length + " 个游戏", true);
+    const installed = state.games.filter((item) => item.installed).length;
+    toast(installed ? "本机已安装 " + installed + " 款库内游戏" : "库内游戏都还没装，仍可先加入加速列表", true);
   } catch (error) {
-    toast("扫描失败：" + (error.message || String(error)));
+    toast("读取游戏库失败：" + (error.message || String(error)));
   } finally {
     state.scanning = false;
-    button.disabled = false;
-    button.textContent = "扫描";
+    if (button) { button.disabled = false; button.textContent = "刷新"; }
   }
 }
-
 async function setScope(scope) {
   try {
     state.status = await api("/api/settings", { accelScope: scope });

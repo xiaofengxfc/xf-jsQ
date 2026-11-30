@@ -201,3 +201,11 @@ button { border: 0; }
 .sub-remove { color: var(--red); font-size: 12px; }
 .game-group { margin: 10px 0 4px; font-size: 11px; font-weight: 600; color: var(--muted); letter-spacing: .04em; }
 .game-tag { font-size: 10px; font-style: normal; color: var(--accent); background: var(--accent-soft); padding: 2px 6px; border-radius: 6px; margin-left: auto; }
+.game-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.game-chip { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; padding: 11px 12px;
+  border: 1px solid var(--line); border-radius: 14px; background: var(--surface); font-family: inherit; text-align: left; }
+.game-chip strong { font-size: 13px; font-weight: 600; color: var(--text); }
+.game-chip small { font-size: 11px; color: var(--muted); }
+.game-chip.muted { opacity: .55; }
+.game-chip.active { border-color: var(--accent); background: var(--accent-soft); }
+.game-chip.active strong { color: var(--accent-strong); }
