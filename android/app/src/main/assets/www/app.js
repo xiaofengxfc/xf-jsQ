@@ -1,6 +1,6 @@
 const $ = (selector) => document.querySelector(selector);
 const $$ = (selector) => Array.from(document.querySelectorAll(selector));
-const state = { status: null, tab: "home", busy: false, games: [], scanning: false, gameCategory: "全部", gameQuery: "", pickedGame: null, accelScreenOpen: false, nodeSheetOpen: false, stopping: false };
+const state = { status: null, tab: "home", busy: false, games: [], scanning: false, gameCategory: "全部", gameQuery: "", pickedGame: null, accelScreenOpen: false, nodeSheetOpen: false, stopping: false, accelDismissed: false };
 let toastTimer = null;
 
 async function api(path, body) {
@@ -279,6 +279,9 @@ function renderAccelScreen(status) {
   const screen = $("#accelScreen");
   if (!screen) return;
   const connected = Boolean(status?.connected);
+  // 新一次连接开始时重置"已收起"，让加速成功后能自动展示；同一次会话内收起后保持关闭。
+  if (connected && !state.wasConnected) state.accelDismissed = false;
+  state.wasConnected = connected;
   if (!connected) {
     screen.hidden = true;
     return;
@@ -299,11 +302,8 @@ function renderAccelScreen(status) {
   lat.textContent = formatMs(latency);
   lat.className = "accel-node-lat " + latencyClass(latency);
   $("#accelAuto").checked = Boolean(status.settings?.autoSelect);
-  // 正在结束加速时不要自动弹回全屏页，否则点了「结束加速」看起来没反应。
-  if (!connected) {
-    state.accelScreenOpen = false;
-    screen.hidden = true;
-  } else if (state.stopping) {
+  // 只有"还没展示过"时才自动打开；用户手动收起后保持关闭，避免反复横跳。
+  if (!connected || state.stopping || state.accelDismissed) {
     state.accelScreenOpen = false;
     screen.hidden = true;
   } else if (!state.accelScreenOpen) {
@@ -366,6 +366,7 @@ async function acceleratePicked() {
     state.status = status;
     $("#gameList").dataset.key = "";
     render();
+    state.accelDismissed = false;
     nativeAction(status.connected ? "disconnect" : "connect");
     toast(status.connected ? "已切换加速游戏" : "正在为 " + ($("#accelName").textContent || "该游戏") + " 建立加速…");
     state.accelScreenOpen = false;
@@ -555,6 +556,8 @@ function bind() {
   $("#accelClose").addEventListener("click", () => {
     $("#accelScreen").hidden = true;
     state.accelScreenOpen = false;
+    // 记住用户主动收起，轮询刷新时不要再自动弹出来。
+    state.accelDismissed = true;
   });
   $("#accelStop").addEventListener("click", () => {
     // 立即收起界面并进入"结束中"，避免断开过程中被状态轮询重新弹出来。

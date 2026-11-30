@@ -13,6 +13,7 @@ const state = {
   categorySignature: "",
   accelOpen: false,
   stopping: false,
+  accelDismissed: false,
 };
 
 function escapeHtml(value) {
@@ -159,7 +160,11 @@ function renderGames() {
 function renderAccelScreen(status) {
   const screen = $("#accelScreen");
   if (!screen) return;
-  if (!status?.connected) {
+  const connectedNow = Boolean(status?.connected);
+  // 每次新连接（从未连接变为已连接）都重新展示一次全屏页。
+  if (connectedNow && !state.wasConnected) state.accelDismissed = false;
+  state.wasConnected = connectedNow;
+  if (!connectedNow) {
     screen.hidden = true;
     state.accelOpen = false;
     const pill = $("#accelPill");
@@ -185,7 +190,8 @@ function renderAccelScreen(status) {
       .map((item) => '<option value="' + escapeHtml(item.name) + '">' + escapeHtml(item.name) + "</option>").join("");
   }
   if (document.activeElement !== picker) picker.value = status.selected || "";
-  screen.hidden = !(state.accelOpen && !state.stopping);
+  // 用户主动收起后保持关闭（dismissed），直到再次打开或重新加速。
+  screen.hidden = !(state.accelOpen && !state.stopping && !state.accelDismissed);
   // 关闭全屏页后，主界面仍要能看到当前加速状态，并能点回来。
   const pill = $("#accelPill");
   if (pill) {
@@ -297,6 +303,7 @@ async function accelerate() {
     });
     // 加速成功后直接进入全屏加速页，和手机端一致。
     state.accelOpen = true;
+    state.accelDismissed = false;
     toast(game.name + " 加速已开启", true);
   });
   if (state.status?.connected) {
@@ -383,6 +390,7 @@ function bind() {
   const closeAccelScreen = () => {
     $("#accelScreen").hidden = true;
     state.accelOpen = false;
+    state.accelDismissed = true;
   };
   // 只有关闭按钮和 Esc 能退出；点页面空白处不退出，避免误触。
   $("#accelClose").addEventListener("click", closeAccelScreen);
@@ -396,7 +404,8 @@ function bind() {
     state.accelOpen = false;
     $("#accelScreen").hidden = true;
     try {
-      await api("/api/disconnect");
+      // api() 在没有 body 时会发 GET，断开接口只接受 POST。
+      await api("/api/disconnect", {});
       toast("已结束加速", true);
     } catch (error) {
       toast(error.message);
@@ -416,6 +425,7 @@ function bind() {
   $("#accelPill").addEventListener("click", () => {
     if (!state.status?.connected) return;
     state.accelOpen = true;
+    state.accelDismissed = false;
     $("#accelScreen").hidden = false;
     renderAccelScreen(state.status);
   });
