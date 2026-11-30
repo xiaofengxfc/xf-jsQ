@@ -80,6 +80,17 @@ export function createServer(app) {
         response.writeHead(200, { "Content-Type": "text/yaml; charset=utf-8", "Cache-Control": "no-store" });
         return response.end(app.configPreview());
       }
+      if (request.method === "GET" && pathname === "/api/subscriptions") {
+        return sendJson(response, 200, { ok: true, data: app.subscriptionsInfo() });
+      }
+      if (request.method === "POST" && pathname === "/api/subscriptions/remove") {
+        const body = await readBody(request);
+        return sendJson(response, 200, { ok: true, data: await app.removeSubscription(body.id) });
+      }
+      if (request.method === "POST" && pathname === "/api/subscriptions/refresh") {
+        const body = await readBody(request);
+        return sendJson(response, 200, { ok: true, data: await app.refreshSubscription(body.id) });
+      }
       if (request.method === "POST" && pathname === "/api/subscription") {
         const body = await readBody(request);
         return sendJson(response, 200, { ok: true, data: await app.importSubscription(body.url) });

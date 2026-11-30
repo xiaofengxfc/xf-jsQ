@@ -57,8 +57,22 @@ export class AcceleratorApp {
     fs.mkdirSync(DATA_DIR, { recursive: true });
     this.settings = { ...DEFAULT_SETTINGS, ...readJson(SETTINGS_FILE, {}) };
     const cached = readJson(NODES_FILE, null);
-    this.nodes = Array.isArray(cached?.nodes) ? cached.nodes : [];
-    this.subscription = cached?.subscription || { url: this.settings.subscriptionUrl || "", importedAt: null, count: this.nodes.length, format: null };
+    // 兼容老数据：以前只存一个节点数组，升级后把它当成"订阅 1"继续用。
+    this.subscriptions = Array.isArray(cached?.subscriptions) && cached.subscriptions.length
+      ? cached.subscriptions
+      : (Array.isArray(cached?.nodes) && cached.nodes.length
+        ? [{
+          id: 1,
+          url: this.settings.subscriptionUrl || "",
+          name: "订阅 1",
+          nodes: cached.nodes.map((node) => ({ ...node, proxy: { ...node.proxy, name: node.name } })),
+          format: cached?.subscription?.format || null,
+          importedAt: cached?.subscription?.importedAt || null,
+        }]
+        : []);
+    this.nodes = [];
+    this.subscription = { url: "", importedAt: null, count: 0, format: null };
+    this.rebuildNodeList();
     this.secret = crypto.randomBytes(12).toString("hex");
     this.core = new MihomoCore({ dataDir: DATA_DIR });
     this.selector = new AutoSelector({ margin: Number(this.settings.switchMargin) || 20, confirm: 2 });
@@ -163,6 +177,7 @@ export class AcceleratorApp {
       globalProxy: this.globalProxy,
       mode: this.settings.mode,
       subscription: this.subscription,
+      subscriptions: this.subscriptionsInfo(),
       nodes: this.nodes.map((node) => ({
         id: node.id, name: node.name, type: node.type, server: node.server, port: node.port,
         latency: this.latencies.get(node.name) || null,
@@ -189,27 +204,82 @@ export class AcceleratorApp {
     return merged.slice(-limit);
   }
 
+  /** 重新合并所有订阅的节点，重名节点自动加来源后缀，避免互相覆盖。 */
+  rebuildNodeList() {
+    const seen = new Map();
+    const merged = [];
+    for (const source of this.subscriptions) {
+      for (const node of source.nodes) {
+        const base = String(node.name || "未命名节点").trim() || "未命名节点";
+        const count = seen.get(base) || 0;
+        seen.set(base, count + 1);
+        const name = count === 0 ? base : base + " #" + (count + 1);
+        merged.push({
+          ...node,
+          id: "s" + source.id + "-" + node.id,
+          name,
+          subscriptionId: source.id,
+          subscriptionName: source.name,
+          proxy: { ...node.proxy, name },
+        });
+      }
+    }
+    this.nodes = merged;
+    this.subscription = {
+      url: merged.length ? this.subscriptions.map((item) => item.url).join(" , ") : "",
+      importedAt: this.subscriptions.reduce((latest, item) => (!latest || item.importedAt > latest ? item.importedAt : latest), null),
+      count: merged.length,
+      format: [...new Set(this.subscriptions.map((item) => item.format).filter(Boolean))].join("+"),
+    };
+    return merged;
+  }
+
+  persistSubscriptions() {
+    writeJson(NODES_FILE, { subscriptions: this.subscriptions, nodes: this.nodes, subscription: this.subscription });
+  }
+
+  subscriptionsInfo() {
+    return this.subscriptions.map((item) => ({
+      id: item.id,
+      url: item.url,
+      name: item.name,
+      count: item.nodes.length,
+      format: item.format,
+      importedAt: item.importedAt,
+    }));
+  }
+
   async importSubscription(url) {
     if (this.busy) throw new Error("有任务正在进行，请稍后");
     this.busy = "subscription";
     this.lastError = null;
     try {
       const result = await fetchSubscription(url);
-      this.nodes = result.nodes;
-      this.subscription = {
-        url: result.source || url,
-        importedAt: result.importedAt,
-        count: result.nodes.length,
+      const clean = String(url || "").trim();
+      // 同一个链接重复导入时覆盖，不再堆出多份重复节点。
+      const existing = this.subscriptions.find((item) => item.url === clean);
+      const id = existing ? existing.id : (this.subscriptions.reduce((max, item) => Math.max(max, item.id), 0) + 1);
+      const entry = {
+        id,
+        url: clean,
+        name: existing ? existing.name : "订阅 " + id,
+        nodes: result.nodes,
         format: result.format,
+        importedAt: result.importedAt,
+        errors: result.errors,
       };
+      if (existing) Object.assign(existing, entry);
+      else this.subscriptions.push(entry);
+
+      this.rebuildNodeList();
       this.latencies.clear();
       this.selector.reset();
       this.selected = null;
-      this.settings.subscriptionUrl = url;
-      writeJson(NODES_FILE, { nodes: this.nodes, subscription: this.subscription });
+      this.settings.subscriptionUrl = this.subscriptions.map((item) => item.url).join("\n");
+      this.persistSubscriptions();
       writeJson(SETTINGS_FILE, this.settings);
-      this.log("订阅导入成功: " + result.nodes.length + " 个节点 (" + result.format + ")" + (result.errors.length ? "，" + result.errors.length + " 条解析失败" : ""));
-      return { ...this.subscription, errors: result.errors };
+      this.log("订阅导入成功: " + result.nodes.length + " 个节点 (" + result.format + ")，当前共 " + this.subscriptions.length + " 个订阅 / " + this.nodes.length + " 个节点" + (result.errors.length ? "，" + result.errors.length + " 条解析失败" : ""));
+      return { ...this.subscription, subscriptions: this.subscriptionsInfo(), errors: result.errors };
     } catch (error) {
       this.lastError = error.message;
       this.log("订阅导入失败: " + error.message, "error");
@@ -217,6 +287,28 @@ export class AcceleratorApp {
     } finally {
       this.busy = null;
     }
+  }
+
+  async removeSubscription(id) {
+    if (this.busy) throw new Error("有任务正在进行，请稍后");
+    const target = this.subscriptions.find((item) => item.id === Number(id));
+    if (!target) throw new Error("订阅不存在");
+    this.subscriptions = this.subscriptions.filter((item) => item.id !== target.id);
+    this.rebuildNodeList();
+    this.latencies.clear();
+    this.selector.reset();
+    this.selected = null;
+    this.settings.subscriptionUrl = this.subscriptions.map((item) => item.url).join("\n");
+    this.persistSubscriptions();
+    writeJson(SETTINGS_FILE, this.settings);
+    this.log("已删除订阅: " + target.name + "，剩余 " + this.subscriptions.length + " 个订阅 / " + this.nodes.length + " 个节点");
+    return { subscriptions: this.subscriptionsInfo(), count: this.nodes.length };
+  }
+
+  async refreshSubscription(id) {
+    const target = this.subscriptions.find((item) => item.id === Number(id));
+    if (!target) throw new Error("订阅不存在");
+    return this.importSubscription(target.url);
   }
 
   async ensureTestCore() {

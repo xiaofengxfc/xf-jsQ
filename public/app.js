@@ -30,6 +30,43 @@ async function api(path, body) {
   return payload.data;
 }
 
+function renderSubscriptions(list) {
+  const box = $("#subList");
+  if (!box) return;
+  const signature = list.map((item) => item.id + ":" + item.count + ":" + item.importedAt).join("|");
+  if (box.dataset.signature === signature) return;
+  box.dataset.signature = signature;
+  if (!list.length) {
+    box.innerHTML = "";
+    return;
+  }
+  box.innerHTML = list.map((item) => (
+    '<div class="sub-row" data-id="' + item.id + '">' +
+    '<div class="sub-row-main"><strong>' + escapeHtml(item.name || ("订阅 " + item.id)) + '</strong>' +
+    '<small>' + escapeHtml(item.url || "本地节点") + '</small></div>' +
+    '<span class="sub-count">' + item.count + " 个</span>" +
+    '<button class="link-btn sub-refresh" type="button" data-id="' + item.id + '">刷新</button>' +
+    '<button class="link-btn sub-remove" type="button" data-id="' + item.id + '">删除</button>' +
+    "</div>"
+  )).join("");
+  $$(".sub-remove").forEach((button) => button.addEventListener("click", async () => {
+    if (!window.confirm("删除这个订阅？它的节点会一起移除。")) return;
+    await withBusy("subscription", async () => {
+      await api("/api/subscriptions/remove", { id: Number(button.dataset.id) });
+      toast("订阅已删除", true);
+    });
+    await refresh();
+  }));
+  $$(".sub-refresh").forEach((button) => button.addEventListener("click", async () => {
+    await withBusy("subscription", async () => {
+      await api("/api/subscriptions/refresh", { id: Number(button.dataset.id) });
+      toast("订阅已刷新", true);
+    });
+    await refresh();
+    await runTest(false);
+  }));
+}
+
 let toastTimer = null;
 function toast(message, ok = false) {
   const node = $("#toast");
@@ -100,7 +137,8 @@ function renderChrome() {
   button.classList.toggle("disconnect", status.connected);
   button.innerHTML = state.localBusy === "connect" ? "<span>连接中…</span>" : status.connected ? "<span>断开加速</span>" : "<span>连接加速</span>";
 
-  $("#subUrl").value = status.settings.subscriptionUrl || $("#subUrl").value;
+  // 订阅链接是多条了，只有在输入框为空时才回填，避免不断覆盖用户正在输入的内容。
+  if (!$("#subUrl").value) $("#subUrl").value = status.settings.subscriptionUrl || "";
   const subMeta = $("#subMeta");
   if (status.subscription?.count) {
     subMeta.innerHTML = "已导入 <strong>" + status.subscription.count + "</strong> 个节点 · " + escapeHtml(status.subscription.format || "uri") + "<br>" + (status.subscription.importedAt ? formatTime(status.subscription.importedAt) + " 更新" : "");
@@ -108,6 +146,7 @@ function renderChrome() {
     subMeta.textContent = "未导入订阅";
   }
 
+  renderSubscriptions(status.subscriptions || []);
   const mode = selectedMode();
   $$("#modeSwitch button").forEach((item) => item.classList.toggle("active", item.dataset.mode === mode));
   $("#modeHint").textContent = mode === "tun"
@@ -288,8 +327,10 @@ function bind() {
     if (!url) return toast("请先填写订阅链接");
     await withBusy("subscription", async () => {
       const sub = await api("/api/subscription", { url });
-      toast("导入成功：" + sub.count + " 个节点", true);
+      $("#subUrl").value = "";
+      toast("订阅已添加，当前共 " + sub.count + " 个节点", true);
     });
+    await refresh();
     await runTest(false);
   });
 
