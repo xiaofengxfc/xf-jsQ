@@ -138,7 +138,12 @@
       <div class="accel-chart">
         <span>网络走势</span>
         <svg viewBox="0 0 100 32" preserveAspectRatio="none" aria-hidden="true">
-          <polyline id="accelSpark" points="" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+          <g class="accel-grid">
+            <line x1="0" y1="6" x2="100" y2="6" vector-effect="non-scaling-stroke" />
+            <line x1="0" y1="16" x2="100" y2="16" vector-effect="non-scaling-stroke" />
+            <line x1="0" y1="26" x2="100" y2="26" vector-effect="non-scaling-stroke" />
+          </g>
+          <polyline id="accelSpark" points="" fill="none" stroke="currentColor" stroke-width="1.6" vector-effect="non-scaling-stroke" stroke-linecap="round" stroke-linejoin="round" />
         </svg>
       </div>
 

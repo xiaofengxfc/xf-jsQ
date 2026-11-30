@@ -719,19 +719,14 @@ tr.dead .lat-bar { display: none; }
 .sub-row .link-btn { font-size: 11px; padding: 0 2px; }
 .sub-remove { color: #dc2626; }
 /* ---------- 电脑端全屏加速页（与手机端一致的观感） ---------- */
-.accel-screen { position: fixed; inset: 0; z-index: 90; display: flex; align-items: center; justify-content: center;
+.accel-screen { position: fixed; inset: 0; z-index: 90; display: flex; align-items: flex-start; justify-content: center; overflow-y: auto; padding: 24px 0;
   background: radial-gradient(1200px 600px at 50% -10%, #e8efff 0%, #f5f7fb 45%, #ffffff 100%); }
 /* 照 biubiu 的加速页：用当前游戏大图垫一层模糊底纹 */
 .accel-screen::before { content: ""; position: absolute; inset: -80px; z-index: 0;
   background-image: var(--art, none); background-size: cover; background-position: center;
   filter: blur(64px) saturate(1.15); opacity: 0.26; }
-.accel-card { position: relative; z-index: 1; width: min(520px, 88vw); padding: 34px 34px 28px; border-radius: 28px; text-align: center;
+.accel-card { position: relative; z-index: 1; margin: auto; width: min(520px, 88vw); padding: 34px 34px 28px; border-radius: 28px; text-align: center;
   background: rgba(255,255,255,.94); border: 1px solid var(--line); box-shadow: 0 24px 70px rgba(16,24,40,.16); }
-.accel-card::before { content: ""; position: absolute; left: 50%; top: 20px; z-index: 0; width: 240px; height: 240px;
-  transform: translateX(-50%); border-radius: 50%;
-  background: radial-gradient(circle, rgba(37,99,235,.16) 0%, rgba(37,99,235,0) 68%);
-  animation: accelGlow 3.2s ease-in-out infinite; }
-@keyframes accelGlow { 50% { transform: translateX(-50%) scale(1.08); opacity: .7; } }
 .accel-card > * { position: relative; z-index: 1; }
 .accel-close { position: absolute; top: 14px; right: 16px; width: 36px; height: 36px; border-radius: 50%;
   border: 1px solid var(--line); background: #fff; color: var(--text-2); font-size: 20px; line-height: 1;
@@ -899,4 +894,5 @@ tr.dead .lat-bar { display: none; }
 .accel-metrics strong.bad { color: var(--red); }
 .accel-chart { display: flex; flex-direction: column; gap: 6px; margin-bottom: 14px; padding: 12px 14px; border: 1px dashed var(--line); border-radius: 16px; color: var(--accent); }
 .accel-chart > span { color: var(--muted); font-size: 11px; }
-.accel-chart svg { width: 100%; height: 52px; }
+.accel-chart svg { width: 100%; height: 64px; }
+.accel-grid line { stroke: currentColor; stroke-width: .4; stroke-dasharray: 2 2; opacity: .22; }

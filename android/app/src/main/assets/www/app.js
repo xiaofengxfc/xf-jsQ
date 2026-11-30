@@ -258,7 +258,7 @@ function renderAccelScreen(status) {
   lat.textContent = latency === null || latency === undefined ? "--" : String(Math.round(latency));
   lat.className = latencyClass(latency);
   $("#accelSpark").setAttribute("points", sparklinePoints(state.latencyHistory));
-  $("#accelNodeName").textContent = status.selected || "自动选择（最低延迟）";
+  $("#accelNodeName").textContent = status.selected || "自动选择";
   const connection = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
   $("#accelNetwork").textContent = networkLabel(connection) || "已连接";
   $("#accelUptime").textContent = formatDuration(state.connectedSince ? Date.now() - state.connectedSince : 0);

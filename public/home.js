@@ -182,7 +182,7 @@ function renderAccelScreen(status) {
   $("#accelIcon").src = game?.icon || "/icon.svg";
   $("#accelScreen").style.setProperty("--art", "url('" + (game?.icon || "/icon.svg") + "')");
   $("#accelGameName").textContent = game?.name || "加速中";
-  $("#accelNodeName").textContent = status.selected || "自动选择（最低延迟）";
+  $("#accelNodeName").textContent = status.selected || "自动选择";
   const active = currentNode(status);
   const latency = active?.latency?.avg ?? null;
   if (latency != null) {
