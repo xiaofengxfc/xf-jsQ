@@ -1,9 +1,9 @@
 // 电脑端游戏库：布局照搬 biubiu（左游戏栏 + 右大图舞台），游戏库逻辑与手机端共用 shared/。
 import { createApi } from "/shared/api-client.js";
 import {
-  escapeHtml, formatLatency, latencyTone, categoriesOf, filterGames, selectGame, gameById,
-  acceleratingGameId, accelerateScope, isAccelerating, chipHtml, railItemHtml, nodeSignature, currentNode,
-  formatDuration, formatLoss, sparklinePoints, networkLabel,
+  formatLatency, latencyTone, categoriesOf, filterGames, selectGame, gameById,
+  acceleratingGameId, accelerateScope, isAccelerating, chipHtml, railItemHtml, currentNode,
+  formatDuration, formatLoss, sparklinePoints, networkLabel, exitNodeName, isAutoMode, pickListHtml,
 } from "/shared/game-library.js";
 
 const $ = (selector) => document.querySelector(selector);
@@ -53,22 +53,18 @@ function renderHeader() {
     const label = node.querySelector("span");
     if (label) label.textContent = connected ? "加速中" : "未加速";
   }
-  const select = $("#nodeSelect");
-  const signature = nodeSignature(status.nodes);
-  if (select.dataset.signature !== signature) {
-    const options = ['<option value="">自动选择（最低延迟）</option>'];
-    for (const node of status.nodes) options.push('<option value="' + escapeHtml(node.name) + '">' + escapeHtml(node.name) + "</option>");
-    select.innerHTML = options.join("");
-    select.dataset.signature = signature;
-  }
-  if (document.activeElement !== select) select.value = status.selected || "";
-  select.disabled = Boolean(state.busy || status.busy || status.warming);
+  // 节点选择统一走弹窗（与手机端同一套节点行），顶栏只显示真实在用的线路名。
+  const nodeName = exitNodeName(status);
+  const pickerButton = $("#nodePickerBtn");
+  $("#topNodeName").textContent = nodeName;
+  pickerButton.title = "当前线路：" + nodeName + " · 点击切换";
+  pickerButton.disabled = Boolean(state.busy || status.busy || status.warming);
   const node = currentNode(status);
   const latencyNode = $("#nodeLatency");
   latencyNode.textContent = formatMs(node?.latency?.avg);
   latencyNode.className = latencyClass(node?.latency?.avg);
   const statNode = $("#statNode");
-  if (statNode) statNode.textContent = status.selected || "自动选择（最低延迟）";
+  if (statNode) statNode.textContent = nodeName;
   const statLatency = $("#statLatency");
   if (statLatency) {
     statLatency.textContent = formatMs(node?.latency?.avg);
@@ -181,7 +177,9 @@ function renderAccelScreen(status) {
   const game = gameById(state.games, activeId);
   $("#accelIcon").src = game?.icon || "/icon.svg";
   $("#accelGameName").textContent = game?.name || "加速中";
-  $("#accelNodeName").textContent = status.selected || "自动选择";
+  $("#accelNodeName").textContent = exitNodeName(status);
+  const modeTag = $("#accelNodeMode");
+  if (modeTag) modeTag.textContent = isAutoMode(status) ? "自动" : "已锁定";
   const active = currentNode(status);
   const latency = active?.latency?.avg ?? null;
   if (latency != null) {
@@ -199,16 +197,17 @@ function renderAccelScreen(status) {
       ? "采样 " + state.latencyHistory.length + " · 峰值 " + Math.max(...state.latencyHistory) + " ms"
       : "采样中…";
   }
-  $("#accelNetwork").textContent = networkLabel(navigator.connection) || "已连接";
-  $("#accelUptime").textContent = formatDuration(status.core?.uptime || 0);
-  const picker = $("#accelNodeSelect");
-  const signature = nodeSignature(status.nodes);
-  if (picker.dataset.signature !== signature) {
-    picker.dataset.signature = signature;
-    picker.innerHTML = '<option value="">自动选择（最低延迟）</option>' + status.nodes
-      .map((item) => '<option value="' + escapeHtml(item.name) + '">' + escapeHtml(item.name) + "</option>").join("");
+  // 顶栏与左栏是两处显示，两个 id 都要更新（拆开前它们重复使用同一个 id，后者永远停在初始值）。
+  const networkText = networkLabel(navigator.connection) || "已连接";
+  const uptimeText = formatDuration(status.core?.uptime || 0);
+  for (const id of ["accelNetwork", "accelNetworkRow"]) {
+    const el = document.getElementById(id);
+    if (el) el.textContent = networkText;
   }
-  if (document.activeElement !== picker) picker.value = status.selected || "";
+  for (const id of ["accelUptime", "accelUptimeRow"]) {
+    const el = document.getElementById(id);
+    if (el) el.textContent = uptimeText;
+  }
   if (state.stopping || state.accelDismissed) {
     state.accelOpen = false;
     screen.hidden = true;
@@ -220,6 +219,13 @@ function renderAccelScreen(status) {
     pill.hidden = false;
     $("#accelPillGame").textContent = (game?.name || "加速中") + " · 加速中";
   }
+}
+
+/** 节点选择面板：HTML 由 shared/pickListHtml 生成，和手机端抽屉完全同一份。 */
+function renderNodePicker(status) {
+  const list = $("#nodePickerList");
+  if (!list) return;
+  list.innerHTML = pickListHtml(status);
 }
 
 function render() {
@@ -316,11 +322,8 @@ async function accelerate() {
     return;
   }
   await withBusy("connect", async () => {
-    await api("/api/connect", {
-      mode: state.mode,
-      gameId: game.id,
-      node: $("#nodeSelect").value || undefined,
-    });
+    // 用哪条线路由「选择节点」记住（自动或锁定），连接本身不再传 node。
+    await api("/api/connect", { mode: state.mode, gameId: game.id });
     state.accelOpen = true;
     state.accelDismissed = false;
     toast(game.name + " 加速已开启", true);
@@ -443,12 +446,27 @@ function bind() {
     $("#accelScreen").hidden = false;
     renderAccelScreen(state.status);
   });
-  $("#accelNodeSelect").addEventListener("change", async (event) => {
+  const openNodePicker = () => {
+    renderNodePicker(state.status);
+    $("#nodeModal").hidden = false;
+  };
+  $("#openNodePicker").addEventListener("click", openNodePicker);
+  $("#nodePickerBtn").addEventListener("click", openNodePicker);
+  $("#closeNodeModal").addEventListener("click", () => { $("#nodeModal").hidden = true; });
+  $("#nodeModal").addEventListener("click", (event) => {
+    if (event.target === $("#nodeModal")) $("#nodeModal").hidden = true;
+  });
+  $("#nodePickerList").addEventListener("click", async (event) => {
+    const row = event.target.closest("[data-node]");
+    if (!row) return;
     try {
-      await api("/api/select", { node: event.target.value });
+      await api("/api/select", { node: row.dataset.node });
+      $("#nodeModal").hidden = true;
       await refreshStatus();
-      toast(event.target.value ? "已切换到 " + event.target.value : "已切换为自动选择", true);
-    } catch (error) { toast(error.message); }
+      toast(row.dataset.node ? "已切换到 " + row.dataset.node : "已切换为自动选择", true);
+    } catch (error) {
+      toast(error.message || String(error));
+    }
   });
   $("#accelerateBtn").addEventListener("click", accelerate);
   $("#playBtn").addEventListener("click", play);
@@ -472,15 +490,6 @@ function bind() {
   $("#gameSearch").addEventListener("input", (event) => {
     state.query = event.target.value;
     renderGames();
-  });
-  $("#nodeSelect").addEventListener("change", async (event) => {
-    try {
-      await api("/api/select", { node: event.target.value });
-      await refreshStatus();
-      toast(event.target.value ? "已选择节点：" + event.target.value : "已切换为自动选择", true);
-    } catch (error) {
-      toast(error.message || String(error));
-    }
   });
   $("#closePathModal").addEventListener("click", closePathModal);
   $("#cancelPathBtn").addEventListener("click", closePathModal);

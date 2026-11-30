@@ -3,6 +3,7 @@ import { createApi } from "./shared/api-client.js";
 import {
   escapeHtml, formatLatency, latencyTone, categoriesOf, filterGames, gameById,
   acceleratingGameId, accelerateScope, isAccelerating, chipHtml, rowItemHtml, currentNode,
+  exitNodeName, isAutoMode, pickListHtml,
   formatDuration, sparklinePoints, networkLabel,
 } from "./shared/game-library.js";
 
@@ -74,7 +75,7 @@ function renderUnsafe() {
   button.disabled = busy || connecting;
 
   const latency = currentLatency(status);
-  $("#metricNode").textContent = status.selected || "自动选择";
+  $("#metricNode").textContent = exitNodeName(status);
   $("#metricLatency").textContent = formatMs(latency);
   $("#metricTraffic").textContent = formatTraffic((status.stats?.download || 0) + (status.stats?.upload || 0));
 
@@ -92,18 +93,11 @@ function renderUnsafe() {
   $("#coreText").textContent = status.core?.running ? ("mihomo " + (status.core.version ? "v" + status.core.version : "运行中")) : "未启动";
   $("#portText").textContent = String(status.settings?.mixedPort || 7890);
 
-  const select = $("#nodeSelect");
-  const signature = status.nodes.map((node) => node.name).join("\u0001");
-  if (select.dataset.signature !== signature) {
-    select.dataset.signature = signature;
-    select.innerHTML = '<option value="">自动选择（最低延迟）</option>' + status.nodes
-      .map((node) => '<option value="' + escapeHtml(node.name) + '">' + escapeHtml(node.name) + "</option>")
-      .join("");
-  }
-  if (document.activeElement !== select) select.value = status.selected || "";
-  select.disabled = busy || status.nodes.length === 0;
-
-  $("#autoSelect").checked = Boolean(status.settings?.autoSelect);
+  // 节点选择统一成「节点行」：首页卡片、节点页、加速页抽屉都用 shared 里同一份 HTML。
+  const nodeName = exitNodeName(status);
+  $("#homeNodeName").textContent = nodeName;
+  $("#homeNodeMode").textContent = isAutoMode(status) ? "自动" : "已锁定";
+  $("#homeNodeBtn").disabled = busy || status.nodes.length === 0;
 
   // 加速范围不再是设置项：代理页/磁贴连全局，游戏页连单个游戏，这里只做展示。
   const activeScope = accelerateScope(status);
@@ -129,18 +123,14 @@ function renderUnsafe() {
   renderGames(picked);
 
   const list = $("#nodeList");
-  const latencySignature = status.nodes.map((node) => node.name + ":" + (node.latency?.avg ?? "")).join(",");
-  if (list.dataset.signature !== signature + "|" + (status.selected || "") + "|" + latencySignature) {
-    list.dataset.signature = signature + "|" + (status.selected || "") + "|" + latencySignature;
-    list.innerHTML = status.nodes.map((node) => {
-      const value = node.latency?.avg ?? null;
-      return '<div class="node-row ' + (node.name === status.selected ? "active" : "") + '" data-node="' + escapeHtml(node.name) + '">' +
-        '<span class="node-radio"></span>' +
-        '<div class="node-info"><strong>' + escapeHtml(node.name) + '</strong><span>' + escapeHtml(node.type.toUpperCase()) + " · " + escapeHtml(node.server) + ":" + node.port + '</span></div>' +
-        '<span class="node-latency ' + latencyClass(value) + '">' + (value === null ? "--" : Math.round(value) + " ms") + "</span>" +
-        "</div>";
-    }).join("");
-    $$(".node-row").forEach((row) => row.addEventListener("click", () => selectNode(row.dataset.node)));
+  const nodeKey = [
+    status.nodes.map((node) => node.name + ":" + (node.latency?.avg ?? "")).join(","),
+    status.selected || "",
+    isAutoMode(status) ? "auto" : "pinned",
+  ].join("|");
+  if (list.dataset.key !== nodeKey) {
+    list.dataset.key = nodeKey;
+    list.innerHTML = pickListHtml(status);
   }
   $("#nodeEmpty").hidden = status.nodes.length > 0;
   $("#subUrl").placeholder = status.subscription?.url || "https://example.com/sub";
@@ -265,11 +255,10 @@ function renderAccelScreen(status) {
       ? "采样 " + state.latencyHistory.length + " · 峰值 " + Math.max(...state.latencyHistory) + " ms"
       : "采样中…";
   }
-  $("#accelNodeName").textContent = status.selected || "自动选择";
+  $("#accelNodeName").textContent = exitNodeName(status);
   const connection = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
   $("#accelNetwork").textContent = networkLabel(connection) || "已连接";
   $("#accelUptime").textContent = formatDuration(state.connectedSince ? Date.now() - state.connectedSince : 0);
-  $("#accelAuto").checked = Boolean(status.settings?.autoSelect);
   // 只有"还没展示过"时才自动打开；用户手动收起后保持关闭，避免反复横跳。
   if (!connected || state.stopping || state.accelDismissed) {
     state.accelScreenOpen = false;
@@ -281,27 +270,11 @@ function renderAccelScreen(status) {
   if (state.nodeSheetOpen) renderNodeSheet(status);
 }
 
+/** 底部抽屉：HTML 来自 shared/pickListHtml，和电脑端弹窗完全同一份。 */
 function renderNodeSheet(status) {
   const list = $("#nodeSheetList");
   if (!list) return;
-  const nodes = [...status.nodes].sort((a, b) => {
-    const left = a.latency?.avg ?? Number.POSITIVE_INFINITY;
-    const right = b.latency?.avg ?? Number.POSITIVE_INFINITY;
-    return left - right;
-  });
-  const autoActive = !status.selected;
-  list.innerHTML = '<button class="node-option' + (autoActive ? " active" : "") + '" data-node="">' +
-    '<span><strong>自动选择</strong><small>实时测速，自动切最低延迟</small></span></button>' +
-    nodes.map((node) => {
-      const value = node.latency?.avg ?? null;
-      const active = node.name === status.selected;
-      return '<button class="node-option' + (active ? " active" : "") + '" data-node="' + escapeHtml(node.name) + '">' +
-        '<span><strong>' + escapeHtml(node.name) + '</strong><small>' + escapeHtml(String(node.type).toUpperCase()) + '</small></span>' +
-        '<em class="' + latencyClass(value) + '">' + (value === null ? "--" : Math.round(value) + " ms") + "</em></button>";
-    }).join("");
-  $$("#nodeSheetList .node-option").forEach((button) => {
-    button.addEventListener("click", () => switchNode(button.dataset.node));
-  });
+  list.innerHTML = pickListHtml(status);
 }
 
 async function switchNode(name) {
@@ -392,15 +365,7 @@ function switchTab(tab) {
   if (tab === "games" && state.games.length === 0 && !state.scanning) scanGames();
 }
 
-async function selectNode(name) {
-  try {
-    state.status = await api("/api/select", { node: name });
-    render();
-    toast(name ? "已选择节点：" + name : "已切换为自动选择", true);
-  } catch (error) {
-    toast(error.message || String(error));
-  }
-}
+
 
 function nativeAction(action, scope) {
   try {
@@ -487,7 +452,6 @@ function bind() {
   $("#goSettings").addEventListener("click", () => switchTab("settings"));
   $("#checkUpdate").addEventListener("click", () => nativeAction("check-update"));
   $("#openGithub").addEventListener("click", () => nativeAction("open:https://github.com/xiaofengxfc/xf-jsQ"));
-  $("#nodeSelect").addEventListener("change", (event) => selectNode(event.target.value));
   $$("#scanGames").forEach((button) => button.addEventListener("click", scanGames));
   $("#accelClose").addEventListener("click", () => {
     $("#accelScreen").hidden = true;
@@ -511,11 +475,21 @@ function bind() {
     if (state.pickedGame) nativeAction("launch:" + state.pickedGame);
     else toast("请先在游戏页选择游戏");
   });
-  $("#changeNode").addEventListener("click", () => {
+  // 首页卡片与加速页「切换节点」打开同一个抽屉，节点页则直接把同一套节点行铺在页面上。
+  const openNodeSheet = () => {
     state.nodeSheetOpen = true;
     $("#nodeSheet").hidden = false;
-    $("#nodeSheetList").dataset.key = "";
     renderNodeSheet(state.status || { nodes: [], selected: null });
+  };
+  $("#changeNode").addEventListener("click", openNodeSheet);
+  $("#homeNodeBtn").addEventListener("click", openNodeSheet);
+  $("#nodeList").addEventListener("click", (event) => {
+    const row = event.target.closest("[data-node]");
+    if (row) switchNode(row.dataset.node);
+  });
+  $("#nodeSheetList").addEventListener("click", (event) => {
+    const row = event.target.closest("[data-node]");
+    if (row) switchNode(row.dataset.node);
   });
   $("#nodeSheetClose").addEventListener("click", () => {
     state.nodeSheetOpen = false;
@@ -525,15 +499,6 @@ function bind() {
     if (event.target.id === "nodeSheet") {
       state.nodeSheetOpen = false;
       $("#nodeSheet").hidden = true;
-    }
-  });
-  $("#accelAuto").addEventListener("change", async (event) => {
-    try {
-      state.status = await api("/api/settings", { autoSelect: event.target.checked });
-      render();
-      toast(event.target.checked ? "已开启自动选择最低延迟" : "已关闭自动选择", true);
-    } catch (error) {
-      toast(error.message || String(error));
     }
   });
   $("#gameSearch").addEventListener("input", (event) => {
@@ -559,13 +524,6 @@ function bind() {
     if (!chip) return;
     state.gameCategory = chip.dataset.category;
     render();
-  });
-  $("#autoSelect").addEventListener("change", async (event) => {
-    try {
-      state.status = await api("/api/settings", { autoSelect: event.target.checked });
-      render();
-      toast(event.target.checked ? "已开启自动选择" : "已关闭自动选择", true);
-    } catch (error) { toast(error.message || String(error)); }
   });
   $("#githubToken").addEventListener("change", async (event) => {
     const value = event.target.value.trim();

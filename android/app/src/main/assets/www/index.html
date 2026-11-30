@@ -57,10 +57,11 @@
             <div><h3>加速节点</h3><p>自动选择延迟最低的线路</p></div>
             <span class="badge" id="nodeCount">0</span>
           </div>
-          <div class="select-wrap">
-            <select id="nodeSelect"><option value="">自动选择（最低延迟）</option></select>
-            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m6 8 4 4 4-4" /></svg>
-          </div>
+          <button class="node-entry" id="homeNodeBtn" type="button">
+            <span class="node-entry-info"><small>当前线路</small><strong id="homeNodeName">自动选择</strong></span>
+            <em class="node-entry-mode" id="homeNodeMode">自动</em>
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 8 4 4 4-4" /></svg>
+          </button>
         </div>
 
         <div class="tip-card">
@@ -79,12 +80,9 @@
           <button class="ghost-btn" id="testBtn">测速</button>
         </div>
 
-        <div class="card auto-card">
-          <div><h3>自动选择</h3><p>测速后自动切换到最低延迟节点</p></div>
-          <label class="switch"><input type="checkbox" id="autoSelect" /><span></span></label>
-        </div>
+        <p class="node-hint">点一行即可锁定该线路；选「自动选择」恢复测速选优。</p>
 
-        <div class="node-list" id="nodeList"></div>
+        <div class="node-list pick-list" id="nodeList"></div>
         <div class="empty" id="nodeEmpty" hidden>还没有节点，先去设置导入订阅。</div>
       </section>
 
@@ -211,10 +209,6 @@
       <button class="accel-node-link" id="changeNode">切换节点</button>
     </div>
 
-    <label class="accel-auto-row">
-      <span>自动选择最低延迟</span>
-      <input type="checkbox" id="accelAuto" />
-    </label>
     </div>
 
     <div class="accel-bottom">
@@ -225,7 +219,7 @@
 
   <div class="node-sheet" id="nodeSheet" hidden>
     <div class="node-sheet-panel">
-      <div class="node-sheet-head"><strong>选择节点</strong><button class="link-btn" id="nodeSheetClose">关闭</button></div>
+      <div class="node-sheet-head"><strong>选择加速节点</strong><button class="link-btn" id="nodeSheetClose">关闭</button></div>
       <div class="node-sheet-list" id="nodeSheetList"></div>
     </div>
   </div>

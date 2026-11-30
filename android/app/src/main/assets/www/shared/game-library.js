@@ -97,6 +97,27 @@ export function currentNode(status) {
   return bestNode(status.nodes);
 }
 
+/**
+ * 自动选择模式：开了自动选路，且没有手动锁定节点。
+ * 两端状态字段统一成 settings.autoSelect + settings.pinned：手机端一直这么用，
+ * 电脑端补上 pinned 后两边判定才一致。
+ */
+export function isAutoMode(status) {
+  const settings = status?.settings || {};
+  return Boolean(settings.autoSelect) && !settings.pinned;
+}
+
+/**
+ * 出口节点显示名：锁定或自动选中的节点名 → 实测最低延迟的节点 → 都没有才是「自动选择」。
+ * 自动选择模式下也必须显示真实线路，否则用户只看到「自动选择」四个字（线上反馈过的问题）。
+ */
+export function exitNodeName(status) {
+  const node = currentNode(status);
+  if (node && node.name) return node.name;
+  if (status && status.selected) return String(status.selected);
+  return "自动选择";
+}
+
 function iconTag(game, className) {
   const icon = game.icon || FALLBACK_ICON;
   return '<span class="' + className + '"><img src="' + escapeHtml(icon) + '" alt="" loading="lazy"'
@@ -180,4 +201,37 @@ export function gridItemHtml(game, { selected = false, accelerating = false } = 
 export function chipHtml(category, active) {
   return '<button type="button" class="biu-chip' + (active ? " active" : "") + '" data-category="'
     + escapeHtml(category) + '">' + escapeHtml(category) + "</button>";
+}
+
+/** 两端统一的节点选择行：单选圈 + 名称/类型 + 延迟。auto=true 时是「自动选择」入口。 */
+export function pickRowHtml(node, { active = false, auto = false, current = "" } = {}) {
+  const name = auto ? "自动选择" : String(node?.name || "");
+  const sub = auto
+    ? (current ? "当前线路 " + current + " · 自动测速选优" : "实时测速，自动切最低延迟")
+    : [String(node?.type || "").toUpperCase(), String(node?.server || "")].filter(Boolean).join(" · ");
+  const value = node?.latency?.avg ?? null;
+  return '<button type="button" class="pick-row' + (active ? " active" : "") + '" data-node="' + escapeHtml(auto ? "" : name) + '">'
+    + '<span class="pick-radio" aria-hidden="true"></span>'
+    + '<span class="pick-info"><strong>' + escapeHtml(name) + "</strong><small>" + escapeHtml(sub) + "</small></span>"
+    + (auto ? "" : '<em class="pick-lat ' + latencyTone(value) + '">' + (value == null ? "--" : Math.round(Number(value)) + " ms") + "</em>")
+    + "</button>";
+}
+
+/**
+ * 两端共用的节点列表：「自动选择」行 + 按延迟从低到高的节点行。
+ * 电脑端弹窗和手机端抽屉都只渲染这一份 HTML，选中态规则也就只有一处。
+ */
+export function pickListHtml(status) {
+  const auto = isAutoMode(status);
+  const current = exitNodeName(status);
+  const rows = [...(status?.nodes || [])]
+    .sort((a, b) => {
+      const left = a.latency?.avg ?? Number.POSITIVE_INFINITY;
+      const right = b.latency?.avg ?? Number.POSITIVE_INFINITY;
+      return left - right;
+    })
+    .map((node) => pickRowHtml(node, { active: !auto && node.name === status?.selected }));
+  // 「当前线路」只在自动模式下才有意义：锁定节点时那一行本身已经说明了线路。
+  return pickRowHtml(null, { auto: true, active: auto, current: auto && current !== "自动选择" ? current : "" })
+    + rows.join("");
 }

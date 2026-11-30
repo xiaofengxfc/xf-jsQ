@@ -142,6 +142,18 @@ button { border: 0; }
 .switch input:checked + span::after { transform: translateX(18px); }
 
 .node-list { margin-top: 12px; display: flex; flex-direction: column; gap: 8px; }
+.node-list.pick-list { gap: 8px; }
+.node-hint { margin: 10px 4px 0; color: var(--dim); font-size: 11.5px; line-height: 1.6; }
+/* 首页的节点入口：点开与加速页同一个底部抽屉 */
+.node-entry {
+  display: flex; align-items: center; gap: 10px; width: 100%; margin-top: 12px; padding: 13px 14px;
+  border: 1px solid var(--line); border-radius: 14px; background: #fbfcfe; font-family: inherit; text-align: left; cursor: pointer;
+}
+.node-entry-info { display: flex; flex: 1; flex-direction: column; gap: 2px; min-width: 0; }
+.node-entry-info small { color: var(--dim); font-size: 10.5px; }
+.node-entry-info strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13.5px; font-weight: 600; }
+.node-entry-mode { flex: none; padding: 2px 7px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); font-style: normal; font-size: 10.5px; font-weight: 600; }
+.node-entry svg { width: 16px; height: 16px; flex: none; color: var(--dim); }
 .node-row { display: flex; align-items: center; gap: 12px; padding: 14px 15px; border: 1px solid var(--line); border-radius: 16px; background: var(--surface); cursor: pointer; transition: border-color .15s, background .15s, transform .12s; }
 .node-row:active { transform: scale(.99); }
 .node-row.active { border-color: #bcd0ff; background: var(--accent-soft); }
@@ -270,15 +282,15 @@ button { border: 0; }
 .accel-engine i { font-style: normal; color: var(--accent); }
 .accel-meta { display: flex; justify-content: center; gap: 6px; color: var(--muted); font-size: 11.5px; }
 .accel-meta em { font-style: normal; opacity: .6; }
-.accel-metrics { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; padding: 8px 0 2px; text-align: center; }
+.accel-metrics { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; padding: 8px 0 2px; text-align: center; }
 .metric { display: flex; flex-direction: column; align-items: center; gap: 4px; min-width: 0; }
 .metric > span { color: var(--muted); font-size: 11px; }
-.metric strong { font-size: 36px; font-weight: 750; letter-spacing: -.04em; line-height: 1; }
+.metric strong { max-width: 100%; font-size: 36px; font-weight: 750; letter-spacing: -.04em; line-height: 1; }
 .metric em { font-style: normal; color: var(--muted); font-size: 12px; }
 .metric strong.good { color: var(--green); }
 .metric strong.mid { color: var(--amber); }
 .metric strong.bad { color: var(--red); }
-.metric.value-sm strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 15px; font-weight: 650; letter-spacing: 0; }
+.metric.value-sm strong { display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; font-weight: 650; letter-spacing: 0; line-height: 1.5; }
 .accel-chart { display: flex; flex: none; height: 148px; flex-direction: column; gap: 6px; padding: 12px 14px; border: 1px dashed var(--line); border-radius: 16px; color: var(--accent); }
 .accel-chart-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
 .accel-chart-head > span { color: var(--muted); font-size: 11px; }
@@ -289,7 +301,8 @@ button { border: 0; }
 .accel-auto-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 13px 15px;
   border: 1px solid var(--line); border-radius: 16px; background: rgba(255,255,255,.9); font-size: 13px; }
 .accel-bottom { display: flex; flex: none; gap: 12px; padding-top: 2px; }
-.accel-stop { flex: 1; height: 52px; border: 1px solid #c7eedf; border-radius: 999px; background: #e8fbf3; color: #0b7a55; font-size: 15px; font-weight: 650; font-family: inherit; }
+.accel-stop { flex: 1; height: 52px; border: 1px solid #a9e5cd; border-radius: 999px; background: #e3f8ef; color: #05543a; font-size: 15px; font-weight: 700; font-family: inherit; }
+.accel-stop:disabled { opacity: .6; }
 .accel-open { flex: 1; height: 52px; border: 0; border-radius: 999px; background: linear-gradient(135deg, #3b82f6, #2563eb); color: #fff;
   font-size: 15px; font-weight: 650; font-family: inherit; box-shadow: 0 12px 26px rgba(37,99,235,.30); }
 
@@ -299,16 +312,20 @@ button { border: 0; }
 .node-sheet-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
 .node-sheet-head strong { font-size: 15px; }
 .node-sheet-list { overflow-y: auto; display: flex; flex-direction: column; gap: 6px; }
-.node-option { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 13px;
+/* 节点选择行：两端同一套样式 */
+.pick-row { display: flex; align-items: center; gap: 12px; width: 100%; padding: 12px 13px;
   border: 1px solid var(--line); border-radius: 14px; background: var(--surface); font-family: inherit; text-align: left; }
-.node-option.active { border-color: var(--accent); background: var(--accent-soft); }
-.node-option span { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-.node-option strong { font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.node-option small { font-size: 11px; color: var(--muted); }
-.node-option em { font-style: normal; font-size: 12px; color: var(--muted); }
-.node-option em.good { color: var(--green); }
-.node-option em.mid { color: var(--amber); }
-.node-option em.bad { color: var(--red); }
+.pick-row.active { border-color: var(--accent); background: var(--accent-soft); }
+.pick-radio { position: relative; width: 18px; height: 18px; flex: none; border: 2px solid var(--line-strong, #d8dee7); border-radius: 50%; }
+.pick-row.active .pick-radio { border-color: var(--accent); }
+.pick-row.active .pick-radio::after { content: ""; position: absolute; inset: 3px; border-radius: 50%; background: var(--accent); }
+.pick-info { display: flex; flex: 1; flex-direction: column; gap: 2px; min-width: 0; }
+.pick-info strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 600; }
+.pick-info small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: var(--muted); }
+.pick-lat { flex: none; font-style: normal; font-size: 12px; color: var(--muted); }
+.pick-lat.good { color: var(--green); }
+.pick-lat.mid { color: var(--amber); }
+.pick-lat.bad { color: var(--red); }
 /* 底部按钮统一尺寸：结束加速与开始游戏同一高度、同一圆角 */
 .accel-bottom .ghost-btn,
 .accel-bottom .primary-btn {

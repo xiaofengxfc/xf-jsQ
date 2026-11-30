@@ -32,7 +32,11 @@ const GAMES = [
 ];
 
 let tick = 0;
-function status(scenario) {
+// 假数据里的节点选择状态：state.pinned=false 表示自动模式（后端已经把自动选中的线路写进 selected），
+// state.pinned=true 表示用户手动锁定。截图验收要能分别复现这两种状态。
+const BEST_NODE = "HK-01 VLESS 优选";
+
+function status(scenario, state) {
   tick += 1;
   const wave = Math.round(7 * Math.sin(tick / 2));
   const base = {
@@ -42,8 +46,9 @@ function status(scenario) {
       { name: "JP-02 Hysteria2", type: "hysteria2", server: "jp02.example.com", port: 443, latency: { avg: 92, min: 84, max: 120, jitter: 7, loss: 0.01, score: 110 } },
       { name: "SG-03 Trojan", type: "trojan", server: "sg03.example.com", port: 443, latency: { avg: 135, min: 121, max: 180, jitter: 12, loss: 0.03, score: 160 } },
     ],
-    selected: "", subscription: { count: 12, url: "https://example.com/sub", format: "clash" },
-    settings: { mode: "tun", gamePackages: ["cs2"], mixedPort: 7890, autoSelect: true, lastTestAt: Date.now() },
+    selected: state.pinned ? state.selectedNode : BEST_NODE,
+    subscription: { count: 12, url: "https://example.com/sub", format: "clash" },
+    settings: { mode: "tun", gamePackages: ["cs2"], mixedPort: 7890, autoSelect: state.autoSelect, pinned: state.pinned, lastTestAt: Date.now() },
     core: { running: true, version: "1.19.0", admin: true, uptime: 23 * 1000 },
     stats: { download: 3145728, upload: 524288 },
     version: "0.4.1", activeGame: null, globalProxy: false, subscriptions: [], logs: [],
@@ -75,7 +80,8 @@ function serveFile(response, filePath) {
 
 export function startPreview({ mode = "desktop", port = 5181 } = {}) {
   let currentScenario = "idle";
-  const server = http.createServer((request, response) => {
+  const state = { selectedNode: "", pinned: false, autoSelect: true };
+  const server = http.createServer(async (request, response) => {
     const url = new URL(request.url, "http://127.0.0.1");
     const pathname = url.pathname;
     if (pathname === "/frame") {
@@ -90,7 +96,8 @@ export function startPreview({ mode = "desktop", port = 5181 } = {}) {
         + '<iframe id="f" src="about:blank"></iframe>'
         + "<script>fetch('/api/__scenario?name=" + encodeURIComponent(scenario) + "')"
         + ".then(function(){var f=document.getElementById('f');"
-        + "f.onload=function(){setTimeout(function(){try{var el=f.contentDocument.querySelector('" + click.replace(/'/g, "\\'") + "');if(el)el.click()}catch(e){}},600)};"
+        + "f.onload=function(){setTimeout(function(){var parts=" + JSON.stringify(click) + ".split('||');var i=0;"
+        + "function step(){if(i>=parts.length)return;var el=null;try{el=f.contentDocument.querySelector(parts[i])}catch(e){}if(el)el.click();i++;setTimeout(step,500)}step()},600)};"
         + "f.src='" + src.replace(/'/g, "\\'") + "'})</script>";
       response.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
       return response.end(html);
@@ -100,10 +107,34 @@ export function startPreview({ mode = "desktop", port = 5181 } = {}) {
       response.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
       return response.end(JSON.stringify({ ok: true, data: currentScenario }));
     }
+    if (pathname === "/api/select") {
+      const chunks = [];
+      for await (const chunk of request) chunks.push(chunk);
+      try {
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+        state.selectedNode = String(body.node || "");
+        // 选了具体节点就锁定；选「自动选择」（空值）就解锁，和真实后端语义一致。
+        state.pinned = Boolean(state.selectedNode);
+      } catch {}
+      response.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+      return response.end(JSON.stringify({ ok: true, data: status(currentScenario, state) }));
+    }
+    if (pathname === "/api/settings") {
+      const chunks = [];
+      for await (const chunk of request) chunks.push(chunk);
+      try {
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+        if (body.autoSelect !== undefined) state.autoSelect = Boolean(body.autoSelect);
+        // 重新打开「自动选择」等于解锁，和电脑端后端一致。
+        if (body.autoSelect === true) state.pinned = false;
+      } catch {}
+      response.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+      return response.end(JSON.stringify({ ok: true, data: status(currentScenario, state) }));
+    }
     if (pathname.startsWith("/api/")) {
       const scenario = url.searchParams.get("scenario") || currentScenario;
       if (pathname === "/api/status") {
-        const body = JSON.stringify({ ok: true, data: status(scenario) });
+        const body = JSON.stringify({ ok: true, data: status(scenario, state) });
         response.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
         return response.end(body);
       }

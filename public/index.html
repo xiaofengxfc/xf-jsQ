@@ -39,10 +39,11 @@
         </label>
         <div class="biu-chips" id="categoryTabs"></div>
         <div class="biu-toolbar-side">
-          <label class="biu-node">
+          <button class="biu-node" id="nodePickerBtn" type="button" aria-haspopup="dialog" title="切换加速节点">
+            <strong id="topNodeName">自动选择</strong>
             <em id="nodeLatency">--</em>
-            <select id="nodeSelect"><option value="">自动选择（最低延迟）</option></select>
-          </label>
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 8 4 4 4-4" /></svg>
+          </button>
           <span class="biu-count" id="gameCount">--</span>
         </div>
       </div>
@@ -137,14 +138,14 @@
         <div class="daccel-panel">
           <span class="daccel-panel-title">连接信息</span>
           <div class="daccel-row"><span>加速内核</span><strong>XF · mihomo</strong></div>
-          <div class="daccel-row"><span>网络类型</span><strong id="accelNetwork">已连接</strong></div>
-          <div class="daccel-row"><span>已加速</span><strong id="accelUptime">00:00:00</strong></div>
-          <div class="daccel-row"><span>当前节点</span><strong id="accelNodeName">自动选择</strong></div>
+          <div class="daccel-row"><span>网络类型</span><strong id="accelNetworkRow">已连接</strong></div>
+          <div class="daccel-row"><span>已加速</span><strong id="accelUptimeRow">00:00:00</strong></div>
         </div>
-        <label class="daccel-node">
-          <span>切换节点</span>
-          <select id="accelNodeSelect"></select>
-        </label>
+        <div class="daccel-node">
+          <span>当前节点<em class="daccel-node-mode" id="accelNodeMode">自动选择</em></span>
+          <strong id="accelNodeName">自动选择</strong>
+          <button class="daccel-node-btn" id="openNodePicker">切换节点</button>
+        </div>
       </aside>
 
       <section class="daccel-main">
@@ -182,6 +183,19 @@
       <button class="daccel-stop" id="accelStop">停止加速</button>
       <button class="daccel-open" id="accelStartGame">打开游戏</button>
     </footer>
+  </div>
+
+  <div class="modal-backdrop" id="nodeModal" hidden>
+    <div class="modal picker">
+      <div class="modal-head">
+        <div>
+          <h3>选择加速节点</h3>
+          <p>手动选择后会锁定不再自动切换；点「自动选择」恢复测速选优。</p>
+        </div>
+        <button class="icon-btn small" id="closeNodeModal" aria-label="关闭">×</button>
+      </div>
+      <div class="pick-list" id="nodePickerList"></div>
+    </div>
   </div>
 
   <div class="toast" id="toast" role="status"></div>

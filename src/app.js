@@ -31,6 +31,7 @@ export const DEFAULT_SETTINGS = {
   steamPath: "",
   gamePaths: {},
   selectedNode: "",
+  pinnedNode: false,
   tunStack: "mixed",
   tunMtu: 1500,
   urlTestInterval: 300,
@@ -189,7 +190,7 @@ export class AcceleratorApp {
         lastSwitch: this.lastSwitch,
         lastDecision: this.lastDecision,
       },
-      settings: { ...this.settings, secret: undefined },
+      settings: { ...this.settings, pinned: Boolean(this.settings.pinnedNode), secret: undefined },
       systemProxy: this.systemProxyInfo(),
       busy: this.busy,
       warming: this.warming,
@@ -362,7 +363,7 @@ export class AcceleratorApp {
           this.log("自动选择节点: " + best.name + " (" + best.avg + "ms)", "switch");
         }
       }
-      if (this.connected && this.settings.autoSelect) await this.applyDecision(results);
+      if (this.connected && this.settings.autoSelect && !this.settings.pinnedNode) await this.applyDecision(results);
       return results;
     } catch (error) {
       this.lastError = error.message;
@@ -566,7 +567,10 @@ export class AcceleratorApp {
     if (!name) {
       this.selected = null;
       this.settings.selectedNode = "";
+      this.settings.pinnedNode = false;
       writeJson(SETTINGS_FILE, this.settings);
+      this.selector.reset();
+      this.startAutoLoop();
       this.log("已切换为自动选择节点");
       return this.status();
     }
@@ -574,8 +578,11 @@ export class AcceleratorApp {
     if (this.connected) await this.core.select("GAME", name);
     this.selected = name;
     this.settings.selectedNode = name;
+    // 手动选过就锁定：自动选路不再把用户的选择切走，点「自动选择」才解锁（与手机端一致）。
+    this.settings.pinnedNode = true;
     writeJson(SETTINGS_FILE, this.settings);
     this.selector.current = name;
+    this.startAutoLoop();
     this.log("手动选择节点: " + name);
     return this.status();
   }
@@ -616,6 +623,8 @@ export class AcceleratorApp {
       }
     }
     if (this.settings.mode !== "tun") this.settings.mode = "system";
+    // 在设置里重新打开「自动选择」等于解锁：下次测速就会重新自动切换。
+    if (patch && patch.autoSelect === true) this.settings.pinnedNode = false;
     this.selector.margin = Number(this.settings.switchMargin) || 20;
     writeJson(SETTINGS_FILE, this.settings);
     this.log("设置已更新");
@@ -644,7 +653,7 @@ export class AcceleratorApp {
 
   startAutoLoop() {
     this.stopAutoLoop();
-    if (!this.connected || !this.settings.autoSelect) return;
+    if (!this.connected || !this.settings.autoSelect || this.settings.pinnedNode) return;
     const seconds = Math.max(15, Number(this.settings.autoInterval) || 60);
     this.autoTimer = this.scheduler(() => {
       this.autoRound().catch((error) => this.log("自动测速失败: " + error.message, "error"));

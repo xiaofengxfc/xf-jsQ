@@ -1,11 +1,9 @@
+import { exitNodeName, pickListHtml } from "/shared/game-library.js";
+
 const $ = (selector) => document.querySelector(selector);
 const $$ = (selector) => Array.from(document.querySelectorAll(selector));
 
 const state = { status: null, busy: null };
-
-function escapeHtml(value) {
-  return String(value ?? "").replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char]));
-}
 
 async function api(path, body) {
   const response = await fetch(path, {
@@ -75,19 +73,13 @@ function render() {
   $$("#proxyModeSwitch button").forEach((button) => button.classList.toggle("active", button.dataset.mode === mode));
   $("#proxyMode").textContent = mode === "tun" ? "TUN" : "系统代理";
 
-  const select = $("#proxyNodeSelect");
-  const signature = status.nodes.map((node) => node.name).join("\\u0001");
-  if (select.dataset.signature !== signature) {
-    const options = ['<option value="">自动选择（最低延迟）</option>'];
-    for (const node of status.nodes) options.push('<option value="' + escapeHtml(node.name) + '">' + escapeHtml(node.name) + "</option>");
-    select.innerHTML = options.join("");
-    select.dataset.signature = signature;
-  }
-  if (document.activeElement !== select) select.value = status.selected || "";
-  select.disabled = Boolean(state.busy || status.busy || status.warming);
+  // 与游戏库、加速页共用同一套节点选择弹窗，出口节点直接显示真实线路名。
+  const nodeName = exitNodeName(status);
+  $("#proxyNode").textContent = nodeName;
+  $("#proxyNodeName").textContent = nodeName;
+  $("#proxyNodeBtn").disabled = Boolean(state.busy || status.busy || status.warming);
 
   const node = selectedNode();
-  $("#proxyNode").textContent = node ? node.name : connected ? "AUTO 自动选择" : "自动选择";
   const latency = node?.latency?.avg ?? null;
   const latencyNode = $("#proxyLatency");
   latencyNode.textContent = formatMs(latency);
@@ -162,7 +154,20 @@ async function setNode(value) {
 function bind() {
   $("#vpnCircle").addEventListener("click", toggleProxy);
   $$("#proxyModeSwitch button").forEach((button) => button.addEventListener("click", () => setMode(button.dataset.mode)));
-  $("#proxyNodeSelect").addEventListener("change", (event) => setNode(event.target.value));
+  $("#proxyNodeBtn").addEventListener("click", () => {
+    $("#nodePickerList").innerHTML = pickListHtml(state.status);
+    $("#nodeModal").hidden = false;
+  });
+  $("#closeNodeModal").addEventListener("click", () => { $("#nodeModal").hidden = true; });
+  $("#nodeModal").addEventListener("click", (event) => {
+    if (event.target === $("#nodeModal")) $("#nodeModal").hidden = true;
+  });
+  $("#nodePickerList").addEventListener("click", (event) => {
+    const row = event.target.closest("[data-node]");
+    if (!row) return;
+    $("#nodeModal").hidden = true;
+    setNode(row.dataset.node);
+  });
 }
 
 async function boot() {

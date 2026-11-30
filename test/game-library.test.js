@@ -3,8 +3,15 @@ import assert from "node:assert/strict";
 import {
   escapeHtml, formatLatency, latencyTone, categoriesOf, filterGames, selectGame,
   accelerateScope, acceleratingGameId, isAccelerating, nodeSignature, bestNode,
-  railItemHtml, gridItemHtml, rowItemHtml, formatDuration, formatLoss, sparklinePoints, networkLabel,
+  railItemHtml, gridItemHtml, rowItemHtml, pickRowHtml, pickListHtml, isAutoMode, exitNodeName,
+  formatDuration, formatLoss, sparklinePoints, networkLabel,
 } from "../shared/game-library.js";
+
+const NODES = [
+  { name: "SG-03", type: "trojan", server: "sg", latency: { avg: 135 } },
+  { name: "HK-01", type: "vless", server: "hk", latency: { avg: 68 } },
+  { name: "JP-02", type: "hysteria2", server: "jp", latency: { avg: null } },
+];
 
 const GAMES = [
   { id: "cs2", name: "CS2", short: "CS2", category: "FPS", installed: true, icon: "/a.png" },
@@ -136,4 +143,57 @@ test("手机端大卡片带底图、选中态与加速胶囊", () => {
   assert.match(html, /style="--art:url\('\/i\.png'\)"/);
   assert.match(html, /打开游戏/);
   assert.match(html, /FPS/);
+});
+
+test("节点行：自动项与节点项、延迟与选中态", () => {
+  const auto = pickRowHtml(null, { active: true, auto: true });
+  assert.match(auto, /class="pick-row active"/);
+  assert.match(auto, /data-node=""/);
+  assert.match(auto, /自动选择/);
+  assert.ok(!auto.includes("pick-lat"), "自动项不显示延迟");
+  const node = pickRowHtml({ name: "HK-01", type: "vless", server: "hk.example.com", latency: { avg: 68 } }, { active: false });
+  assert.match(node, /data-node="HK-01"/);
+  assert.match(node, /VLESS · hk\.example\.com/);
+  assert.match(node, /68 ms/);
+  assert.match(node, /pick-lat good/);
+  const noLatency = pickRowHtml({ name: "JP", type: "trojan", server: "jp" });
+  assert.match(noLatency, /--/);
+});
+
+test("isAutoMode 认自动开关，手动锁定的节点不算自动", () => {
+  assert.equal(isAutoMode({ settings: { autoSelect: true } }), true);
+  assert.equal(isAutoMode({ settings: { autoSelect: true, pinned: false } }), true);
+  assert.equal(isAutoMode({ settings: { autoSelect: true, pinned: true } }), false);
+  assert.equal(isAutoMode({ settings: { autoSelect: false } }), false);
+  assert.equal(isAutoMode(null), false);
+});
+
+test("G4 回归：自动选择模式下出口节点显示实际线路名", () => {
+  // 后端没把自动选中的节点写进 selected 时，用实测最低延迟兜底，不能再显示「自动选择」。
+  const autoNoSelected = { connected: true, selected: null, nodes: NODES, settings: { autoSelect: true } };
+  assert.equal(exitNodeName(autoNoSelected), "HK-01");
+  // 后端写了 selected 就用它（自动选中的那条线）。
+  const autoSelected = { connected: true, selected: "SG-03", nodes: NODES, settings: { autoSelect: true } };
+  assert.equal(exitNodeName(autoSelected), "SG-03");
+  // 一个节点都没有时才是「自动选择」。
+  assert.equal(exitNodeName({ nodes: [], selected: null }), "自动选择");
+  assert.equal(exitNodeName(null), "自动选择");
+  // selected 指向已不在列表里的旧节点名，仍然显示这个名字，不回退成占位文案。
+  assert.equal(exitNodeName({ selected: "旧节点", nodes: NODES }), "旧节点");
+});
+
+test("pickListHtml 自动行在最前、节点按延迟升序、选中态只出现一处", () => {
+  const auto = pickListHtml({ nodes: NODES, selected: null, settings: { autoSelect: true } });
+  const firstRow = auto.slice(0, auto.indexOf("</button>"));
+  assert.match(firstRow, /data-node=""/);
+  assert.match(firstRow, /pick-row active/, "自动模式下自动行是选中态");
+  assert.match(firstRow, /当前线路 HK-01/);
+  assert.equal((auto.match(/pick-row active/g) || []).length, 1, "只能有一行是选中态");
+  const order = [...auto.matchAll(/data-node="([^"]*)"/g)].map((m) => m[1]);
+  assert.deepEqual(order, ["", "HK-01", "SG-03", "JP-02"], "自动行在前，其余按延迟升序，未测速排最后");
+
+  const pinned = pickListHtml({ nodes: NODES, selected: "SG-03", settings: { autoSelect: true, pinned: true } });
+  const activeRows = [...pinned.matchAll(/class="pick-row active" data-node="([^"]*)"/g)].map((m) => m[1]);
+  assert.deepEqual(activeRows, ["SG-03"], "锁定节点后只有该节点是选中态");
+  assert.ok(!pinned.includes("当前线路"), "锁定后自动行不再显示当前线路");
 });

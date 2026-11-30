@@ -63,10 +63,11 @@
       </section>
 
       <section class="proxy-controls">
-        <label class="node-picker">
+        <button class="node-picker-btn" id="proxyNodeBtn" type="button" aria-haspopup="dialog">
           <span>加速节点</span>
-          <select id="proxyNodeSelect"><option value="">自动选择（最低延迟）</option></select>
-        </label>
+          <strong id="proxyNodeName">自动选择</strong>
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 8 4 4 4-4" /></svg>
+        </button>
         <div class="mode-toggle" id="proxyModeSwitch">
           <button data-mode="tun">TUN</button>
           <button data-mode="system">系统代理</button>
@@ -74,6 +75,19 @@
       </section>
     </main>
   </div>
+  <div class="modal-backdrop" id="nodeModal" hidden>
+    <div class="modal picker">
+      <div class="modal-head">
+        <div>
+          <h3>选择加速节点</h3>
+          <p>手动选择后会锁定不再自动切换；点「自动选择」恢复测速选优。</p>
+        </div>
+        <button class="icon-btn small" id="closeNodeModal" aria-label="关闭">×</button>
+      </div>
+      <div class="pick-list" id="nodePickerList"></div>
+    </div>
+  </div>
+
   <div class="toast" id="toast" role="status"></div>
   <script type="module" src="/proxy.js"></script>
 </body>
