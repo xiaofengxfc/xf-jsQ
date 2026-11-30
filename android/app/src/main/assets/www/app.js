@@ -1,6 +1,6 @@
 const $ = (selector) => document.querySelector(selector);
 const $$ = (selector) => Array.from(document.querySelectorAll(selector));
-const state = { status: null, tab: "home", busy: false, games: [] };
+const state = { status: null, tab: "home", busy: false, games: [], scanning: false };
 let toastTimer = null;
 
 async function api(path, body) {
@@ -45,6 +45,15 @@ function currentLatency(status) {
 }
 
 function render() {
+  try {
+    renderUnsafe();
+  } catch (error) {
+    // 单个区块出错时宁可少一块，也不能整页空白，更不能让节点列表跟着消失。
+    console.error("render failed: " + (error && error.message));
+  }
+}
+
+function renderUnsafe() {
   const status = state.status;
   if (!status) return;
   const connected = Boolean(status.connected);
@@ -84,6 +93,7 @@ function render() {
   $("#subMeta").textContent = status.subscription?.count
     ? "已导入 " + status.subscription.count + " 个节点" + (status.subscription.format ? " · " + status.subscription.format : "")
     : "尚未导入";
+  renderSubscriptions(status.subscriptions || []);
   const tested = status.settings?.lastTestAt;
   $("#testedText").textContent = tested
     ? "上次测速 " + new Date(tested).toLocaleTimeString("zh-CN", { hour12: false })
@@ -109,14 +119,19 @@ function render() {
   $$("#scopeSwitch button").forEach((button) => {
     button.classList.toggle("active", button.dataset.scope === (scope === "selected" ? "games" : "all"));
   });
-  const picked = status.settings?.gamePackages || [];
+  // 服务端历史版本可能把包名列表序列化成字符串，这里统一归一成数组，
+  // 否则一次类型不符就会让整个 render 抛错，节点列表也跟着空白。
+  const rawPicked = status.settings?.gamePackages;
+  const picked = Array.isArray(rawPicked)
+    ? rawPicked.filter((item) => typeof item === "string" && item)
+    : typeof rawPicked === "string"
+      ? rawPicked.split(",").map((item) => item.trim()).filter(Boolean)
+      : [];
   $("#gameCount").textContent = picked.length + " 个";
   $("#scopeHint").textContent = scope === "selected"
     ? "只把勾选的游戏放进加速通道，其他应用直连"
     : "全局加速：所有应用都走加速通道";
-  $("#gameList").hidden = scope !== "selected";
-  $("#scanGames").hidden = scope !== "selected";
-  $("#gameEmpty").hidden = scope !== "selected" || state.games.length > 0;
+  $("#gameEmpty").hidden = state.games.length > 0;
   renderGames(picked);
 
   const list = $("#nodeList");
@@ -137,14 +152,47 @@ function render() {
   $("#subUrl").placeholder = status.subscription?.url || "https://example.com/sub";
 }
 
+function renderSubscriptions(list) {
+  const box = $("#subList");
+  if (!box) return;
+  const signature = list.map((item) => item.id + ":" + item.count).join("|");
+  if (box.dataset.signature === signature) return;
+  box.dataset.signature = signature;
+  if (!list.length) {
+    box.innerHTML = "";
+    return;
+  }
+  box.innerHTML = list.map((item) => (
+    '<div class="sub-row"><div class="sub-row-main"><strong>' + escapeHtml(item.name || ("订阅 " + item.id)) + '</strong>' +
+    '<small>' + escapeHtml(item.url) + '</small></div>' +
+    '<span class="sub-count">' + item.count + " 个</span>" +
+    '<button class="link-btn sub-remove" data-id="' + item.id + '">删除</button></div>'
+  )).join("");
+  $$(".sub-remove").forEach((button) => button.addEventListener("click", async () => {
+    button.disabled = true;
+    try {
+      state.status = await api("/api/subscriptions/remove", { id: Number(button.dataset.id) });
+      box.dataset.signature = "";
+      render();
+      toast("订阅已删除", true);
+    } catch (error) {
+      toast(error.message || String(error));
+    } finally {
+      button.disabled = false;
+    }
+  }));
+}
+
 function renderGames(picked) {
   const list = $("#gameList");
   if (!list) return;
-  const signature = state.games.map((game) => game.package).join(",") + "|" + picked.join(",");
+  const pickedList = Array.isArray(picked) ? picked : [];
+  const signature = state.games.map((game) => game.package).join(",") + "|" + pickedList.join(",");
   if (list.dataset.signature === signature) return;
+  // 扫描结果为空时也要把签名记下来并清空旧内容，否则列表会一直停留在上一次的状态。
   list.dataset.signature = signature;
   list.innerHTML = state.games.map((game) => {
-    const checked = picked.includes(game.package);
+    const checked = pickedList.includes(game.package);
     return '<label class="game-row"><input type="checkbox" data-pkg="' + escapeHtml(game.package) + '"' + (checked ? " checked" : "") + ' />' +
       '<span><strong>' + escapeHtml(game.label) + '</strong><small>' + escapeHtml(game.package) + '</small></span></label>';
   }).join("");
@@ -153,32 +201,48 @@ function renderGames(picked) {
   });
 }
 
-async function saveGames() {
+async function saveGames(event) {
   const picked = $$("#gameList input[type=checkbox]:checked").map((box) => box.dataset.pkg);
+  // 先本地回显，避免等服务端返回时勾选框闪回未选中。
+  if (state.status?.settings) state.status.settings.gamePackages = picked;
+  $("#gameCount").textContent = picked.length + " 个";
   try {
     state.status = await api("/api/settings", { gamePackages: picked });
+    $("#gameList").dataset.signature = "";
     render();
-    toast("已勾选 " + picked.length + " 个游戏", true);
+    toast(picked.length ? "已添加 " + picked.length + " 个游戏" : "已清空游戏列表", true);
   } catch (error) {
     toast(error.message || String(error));
+    if (event?.target) event.target.checked = !event.target.checked;
   }
 }
 
 async function scanGames() {
+  if (state.scanning) return;
+  state.scanning = true;
   const button = $("#scanGames");
   button.disabled = true;
   button.textContent = "扫描中…";
   try {
     const data = await api("/api/games");
-    state.games = data.games || [];
+    const scanned = data.games || [];
+    if (!scanned.length) {
+      const installed = data.installed;
+      toast(installed
+        ? "共 " + installed + " 个应用，没有识别到游戏，可先安装游戏后再扫描"
+        : "没有读取到已安装应用，请确认权限后重试");
+    }
+    state.games = scanned;
+    state.status = await api("/api/status");
     $("#gameList").dataset.signature = "";
     render();
     toast("扫描到 " + state.games.length + " 个游戏", true);
   } catch (error) {
-    toast(error.message || String(error));
+    toast("扫描失败：" + (error.message || String(error)));
   } finally {
+    state.scanning = false;
     button.disabled = false;
-    button.textContent = "扫描已安装游戏";
+    button.textContent = "扫描";
   }
 }
 
@@ -212,6 +276,8 @@ function switchTab(tab) {
   $$(".tab").forEach((button) => button.classList.toggle("active", button.dataset.tab === tab));
   $$(".page").forEach((page) => page.classList.toggle("active", page.id === "page-" + tab));
   window.scrollTo({ top: 0, behavior: "instant" });
+  // 第一次进入游戏页时自动扫一次，不用用户先点扫描才知道有哪些游戏。
+  if (tab === "games" && state.games.length === 0 && !state.scanning) scanGames();
 }
 
 async function selectNode(name) {
@@ -286,7 +352,9 @@ async function importSubscription() {
   try {
     state.status = await api("/api/subscription", { url });
     render();
-    toast("订阅导入成功，共 " + state.status.nodes.length + " 个节点", true);
+    $("#subList").dataset.signature = "";
+    render();
+    toast("订阅已添加，当前共 " + state.status.nodes.length + " 个节点", true);
     input.value = "";
   } catch (error) {
     toast(error.message || String(error));
@@ -305,7 +373,7 @@ function bind() {
   $("#checkUpdate").addEventListener("click", () => nativeAction("check-update"));
   $("#openGithub").addEventListener("click", () => nativeAction("open:https://github.com/xiaofengxfc/xf-jsQ"));
   $("#nodeSelect").addEventListener("change", (event) => selectNode(event.target.value));
-  $("#scanGames").addEventListener("click", scanGames);
+  $$("#scanGames").forEach((button) => button.addEventListener("click", scanGames));
   $$("#scopeSwitch button").forEach((button) => {
     button.addEventListener("click", () => setScope(button.dataset.scope === "games" ? "selected" : "all"));
   });

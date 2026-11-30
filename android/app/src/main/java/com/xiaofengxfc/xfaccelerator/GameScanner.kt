@@ -13,8 +13,10 @@ import org.json.JSONObject
 object GameScanner {
     // Android 把游戏归在 CATEGORY_GAME；部分渠道包不设置分类，再按包名关键词兜底。
     private val KEYWORDS = listOf(
-        "game", "games", "tmgp", "mihoyo", "tencent.tmgp", "netease", "hypergryph",
+        "game", "games", "tmgp", "mihoyo", "tencent", "netease", "hypergryph",
         "kuro", "lilith", "supercell", "riot", "moonton", "habby", "epicgames",
+        "hoyoverse", "bilibili", "garena", "funplus", "century", "perfectworld",
+        "yingxiong", "hikari", "shadowverse", "pokemon", "sports", "arcade",
     )
 
     fun isGame(packageName: String): Boolean {

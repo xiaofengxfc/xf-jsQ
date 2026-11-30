@@ -105,6 +105,14 @@ object LocalServer {
                     val data = AppController.selectNode(node)
                     return sendJson(output, 200, JSONObject().put("ok", true).put("data", data))
                 }
+                if (path == "/api/subscriptions/remove" && method == "POST") {
+                    val id = JSONObject(body).optInt("id")
+                    return sendJson(output, 200, JSONObject().put("ok", true).put("data", AppController.removeSubscription(id)))
+                }
+                if (path == "/api/subscriptions/refresh" && method == "POST") {
+                    val id = JSONObject(body).optInt("id")
+                    return sendJson(output, 200, JSONObject().put("ok", true).put("data", AppController.refreshSubscription(id)))
+                }
                 if (path == "/api/games" && method == "GET") {
                     val data = AppController.scanGames()
                     return sendJson(output, 200, JSONObject().put("ok", true).put("data", data))

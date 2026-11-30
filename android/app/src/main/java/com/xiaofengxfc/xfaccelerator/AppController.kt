@@ -55,12 +55,58 @@ object AppController {
         appContext = context.applicationContext
         prefs = AppPrefs(appContext)
         MihomoManager.init(appContext)
-        val (loadedNodes, meta) = NodeStore.load(appContext)
-        nodes = loadedNodes.toMutableList()
-        subscription = meta.copy(count = if (meta.count > 0) meta.count else loadedNodes.size)
+        subscriptions = NodeStore.loadSubscriptions(appContext).toMutableList()
+        rebuildNodes()
+        subscription = SubscriptionMeta(
+            url = subscriptions.map { it.url }.joinToString("\n"),
+            importedAt = subscriptions.map { it.importedAt }.maxOrNull() ?: "",
+            format = subscriptions.map { it.format }.filter { it.isNotBlank() }.distinct().joinToString("+"),
+            count = nodes.size
+        )
         selected = prefs.selectedNode.takeIf { name -> name.isNotBlank() && nodes.any { it.name == name } }
         log("客户端已启动 v" + BuildConfig.VERSION_NAME)
         if (nodes.isNotEmpty()) log("已加载 " + nodes.size + " 个节点")
+    }
+
+    var subscriptions: MutableList<SubscriptionEntry> = mutableListOf()
+        private set
+
+    /** 把多条订阅的节点合并成一个列表，重名节点加后缀，避免互相覆盖。 */
+    fun rebuildNodes() {
+        val seen = HashMap<String, Int>()
+        val merged = ArrayList<ProxyNode>()
+        for (entry in subscriptions) {
+            for (node in entry.nodes) {
+                val base = node.name.ifBlank { "未命名节点" }
+                val seenCount = seen[base] ?: 0
+                seen[base] = seenCount + 1
+                val name = if (seenCount == 0) base else base + " #" + (seenCount + 1)
+                merged.add(node.copy(name = name, proxy = node.proxy + ("name" to name)))
+            }
+        }
+        nodes = merged
+        subscription = SubscriptionMeta(
+            url = subscriptions.joinToString("\n") { it.url },
+            importedAt = subscriptions.map { it.importedAt }.maxOrNull() ?: "",
+            format = subscriptions.map { it.format }.filter { it.isNotBlank() }.distinct().joinToString("+"),
+            count = merged.size
+        )
+    }
+
+    fun subscriptionsJson(): JSONArray {
+        val array = JSONArray()
+        for (entry in subscriptions) {
+            array.put(
+                JSONObject()
+                    .put("id", entry.id)
+                    .put("url", entry.url)
+                    .put("name", entry.name)
+                    .put("count", entry.nodes.size)
+                    .put("format", entry.format)
+                    .put("importedAt", entry.importedAt)
+            )
+        }
+        return array
     }
 
     fun context(): Context = appContext
@@ -122,6 +168,7 @@ object AppController {
             .put("busy", busy ?: JSONObject.NULL)
             .put("lastError", lastError ?: JSONObject.NULL)
             .put("nodes", nodeArray)
+            .put("subscriptions", subscriptionsJson())
             .put(
                 "subscription",
                 JSONObject()
@@ -136,7 +183,7 @@ object AppController {
                     .put("autoSelect", prefs.autoSelect)
                     .put("autoInterval", prefs.autoInterval)
                     .put("accelScope", prefs.accelScope)
-                    .put("gamePackages", GameScanner.selected(appContext, prefs))
+                    .put("gamePackages", org.json.JSONArray(GameScanner.selected(appContext, prefs)))
                     .put("pinned", prefs.pinnedNode)
                     .put("lastTestAt", lastTestAt)
                     .put("mixedPort", MihomoManager.mixedPort())
@@ -173,15 +220,27 @@ object AppController {
         try {
             val proxyPort = if (MihomoManager.running) MihomoManager.mixedPort() else null
             val result = SubscriptionParser.fetch(url, proxyPort)
-            nodes = result.nodes.toMutableList()
-            subscription = SubscriptionMeta(result.source, result.importedAt, result.format, result.nodes.size)
+            val clean = url.trim()
+            // 同一个链接重复导入时覆盖原来那条，不堆出重复节点。
+            val index = subscriptions.indexOfFirst { it.url == clean }
+            val id = if (index >= 0) subscriptions[index].id else ((subscriptions.maxOfOrNull { it.id } ?: 0) + 1)
+            val entry = SubscriptionEntry(
+                id = id,
+                url = clean,
+                name = if (index >= 0) subscriptions[index].name else "订阅 " + id,
+                nodes = result.nodes,
+                format = result.format,
+                importedAt = result.importedAt
+            )
+            if (index >= 0) subscriptions[index] = entry else subscriptions.add(entry)
+            rebuildNodes()
             latencies.clear()
             selected = null
             prefs.selectedNode = ""
-            prefs.subscriptionUrl = url
-            NodeStore.save(appContext, nodes, subscription)
+            prefs.subscriptionUrl = clean
+            NodeStore.saveSubscriptions(appContext, subscriptions)
             startAutoLoop()
-            log("订阅导入成功: " + result.nodes.size + " 个节点 (" + result.format + ")" + if (result.errors.isNotEmpty()) "，" + result.errors.size + " 条解析失败" else "")
+            log("订阅导入成功: " + result.nodes.size + " 个节点 (" + result.format + ")，当前共 " + subscriptions.size + " 个订阅 / " + nodes.size + " 个节点" + if (result.errors.isNotEmpty()) "，" + result.errors.size + " 条解析失败" else "")
             return statusJson()
         } catch (error: Exception) {
             lastError = error.message ?: error.toString()
@@ -190,6 +249,24 @@ object AppController {
         } finally {
             setBusy(null)
         }
+    }
+
+    fun removeSubscription(id: Int): JSONObject {
+        if (busy != null) throw IllegalStateException("有任务正在进行，请稍后")
+        val target = subscriptions.firstOrNull { it.id == id } ?: throw IllegalArgumentException("订阅不存在")
+        subscriptions.remove(target)
+        rebuildNodes()
+        latencies.clear()
+        selected = null
+        prefs.selectedNode = ""
+        NodeStore.saveSubscriptions(appContext, subscriptions)
+        log("已删除订阅: " + target.name + "，剩余 " + subscriptions.size + " 个订阅 / " + nodes.size + " 个节点")
+        return statusJson()
+    }
+
+    fun refreshSubscription(id: Int): JSONObject {
+        val target = subscriptions.firstOrNull { it.id == id } ?: throw IllegalArgumentException("订阅不存在")
+        return importSubscription(target.url)
     }
 
     private fun ensureTestCore() {
@@ -460,8 +537,9 @@ object AppController {
 
     fun scanGames(): JSONObject {
         val array = GameScanner.scan(appContext)
-        log("已扫描到 " + array.length() + " 个游戏应用")
-        return JSONObject().put("games", array).put("selected", org.json.JSONArray(GameScanner.selected(appContext, prefs)))
+        val installed = appContext.packageManager.getInstalledPackages(0).size
+        log("扫描完成: 共 " + installed + " 个应用，识别到 " + array.length() + " 个游戏")
+        return JSONObject().put("games", array).put("selected", org.json.JSONArray(GameScanner.selected(appContext, prefs))).put("installed", appContext.packageManager.getInstalledPackages(0).size)
     }
 
     fun updateSettings(body: JSONObject): JSONObject {

@@ -191,3 +191,11 @@ button { border: 0; }
 .game-row span { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .game-row strong { font-size: 13px; font-weight: 600; }
 .game-row small { color: var(--muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 多订阅 */
+.sub-list { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
+.sub-row { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 13px; background: var(--surface); }
+.sub-row-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
+.sub-row-main strong { font-size: 13px; font-weight: 600; }
+.sub-row-main small { color: var(--muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sub-count { font-size: 11px; color: var(--muted); white-space: nowrap; }
+.sub-remove { color: var(--red); font-size: 12px; }

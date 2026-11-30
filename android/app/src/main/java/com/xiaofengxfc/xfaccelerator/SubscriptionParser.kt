@@ -35,6 +35,108 @@ object SubscriptionParser {
         else -> value
     }
 
+
+    /**
+     * 内置的 proxies 段解析：只处理 Clash 订阅里节点真正用到的写法。
+     * 当完整 YAML 库在个别机场配置上崩溃时用这条路径兜底。
+     */
+    private fun parseProxiesSection(text: String): List<Map<String, Any?>> {
+        val lines = text.split(Regex("\\r?\\n"))
+        var startIndex = -1
+        var blockIndent = 0
+        for ((i, raw) in lines.withIndex()) {
+            if (Regex("^\\s*proxies\\s*:").containsMatchIn(raw)) {
+                startIndex = i
+                blockIndent = raw.length - raw.trimStart().length
+                break
+            }
+        }
+        if (startIndex < 0) return emptyList()
+
+        val body = ArrayList<String>()
+        for (i in (startIndex + 1) until lines.size) {
+            val raw = lines[i]
+            if (raw.isBlank()) continue
+            val indent = raw.length - raw.trimStart().length
+            if (indent <= blockIndent && Regex("^\\s*[A-Za-z_-]+\\s*:").containsMatchIn(raw)) break
+            body.add(raw)
+        }
+        if (body.isEmpty()) return emptyList()
+
+        val itemIndent = body.firstOrNull { it.trimStart().startsWith("- ") }?.let { it.length - it.trimStart().length } ?: return emptyList()
+        val items = ArrayList<MutableList<String>>()
+        var current: MutableList<String>? = null
+        for (raw in body) {
+            val indent = raw.length - raw.trimStart().length
+            val trimmed = raw.trimStart()
+            if (indent == itemIndent && (trimmed.startsWith("- ") || trimmed == "-")) {
+                val bucket = ArrayList<String>()
+                items.add(bucket)
+                current = bucket
+                bucket.add(trimmed.removePrefix("-").trim())
+            } else if (current != null) {
+                current.add(trimmed)
+            }
+        }
+
+        val out = ArrayList<Map<String, Any?>>()
+        for (item in items) {
+            val map = parseProxyItem(item)
+            if (map["name"] != null && map["type"] != null && map["server"] != null) out.add(map)
+        }
+        return out
+    }
+
+    private fun parseProxyItem(lines: List<String>): Map<String, Any?> {
+        val map: MutableMap<String, Any?> = LinkedHashMap()
+        val stack = ArrayList<Pair<Int, MutableMap<String, Any?>>>()
+        stack.add(-1 to map)
+        for (line in lines) {
+            if (line.isBlank()) continue
+            val indent = line.length - line.trimStart().length
+            val content = line.trim()
+            while (stack.size > 1 && indent <= stack[stack.size - 1].first) stack.removeAt(stack.size - 1)
+            val parent = stack[stack.size - 1].second
+            if (content.endsWith(":")) {
+                val key = unquote(content.dropLast(1).trim())
+                val child = LinkedHashMap<String, Any?>()
+                parent[key] = child
+                stack.add(indent to child)
+                continue
+            }
+            val sep = content.indexOf(":")
+            if (sep <= 0) continue
+            val key = unquote(content.substring(0, sep).trim())
+            parent[key] = parseScalar(content.substring(sep + 1).trim())
+        }
+        return map
+    }
+
+    private fun unquote(value: String): String {
+        val text = value.trim()
+        val first = if (text.isNotEmpty()) text[0] else ' '
+        val last = if (text.isNotEmpty()) text[text.length - 1] else ' '
+        val quoted = text.length >= 2 && first == '"' && last == '"'
+        val single = text.length >= 2 && first == '\'' && last == '\''
+        return if (quoted || single) text.substring(1, text.length - 1) else text
+    }
+
+    private fun parseScalar(raw: String): Any? {
+        if (raw.isEmpty()) return ""
+        if (raw.startsWith("[") && raw.endsWith("]")) {
+            val inner = raw.substring(1, raw.length - 1).trim()
+            if (inner.isEmpty()) return emptyList<String>()
+            return inner.split(",").map { unquote(it.trim()) }
+        }
+        val text = unquote(raw)
+        return when {
+            text == "true" -> true
+            text == "false" -> false
+            text.toIntOrNull() != null -> text.toInt()
+            else -> text
+        }
+    }
+
     fun parse(content: String, sourceUrl: String = ""): SubscriptionResult {
         val text = content.trim()
         if (text.isEmpty()) throw IllegalArgumentException("订阅内容为空")
@@ -44,13 +146,29 @@ object SubscriptionParser {
 
         if (looksLikeClashYaml(text)) {
             format = "clash"
-            val document = try {
-                Yaml(SafeConstructor(LoaderOptions())).load<Any?>(text)
+            var proxies: List<*>? = null
+            var lastError: Exception? = null
+            // 先试标准 YAML 解析；个别机场配置会让 SnakeYAML 内部越界，
+            // 这时退回内置的 proxies 段落解析，保证 Clash 订阅不会整体不可用。
+            try {
+                val options = LoaderOptions().apply {
+                    isAllowDuplicateKeys = true
+                    codePointLimit = 32 * 1024 * 1024
+                    maxAliasesForCollections = 1000
+                }
+                val document = Yaml(SafeConstructor(options)).load<Any?>(text)
+                val root = document as? Map<*, *> ?: throw IllegalArgumentException("Clash 订阅格式不正确")
+                proxies = root["proxies"] as? List<*>
             } catch (error: Exception) {
-                throw IllegalArgumentException("Clash 订阅 YAML 解析失败: " + (error.message ?: ""))
+                lastError = error
             }
-            val root = document as? Map<*, *> ?: throw IllegalArgumentException("Clash 订阅格式不正确")
-            val proxies = root["proxies"] as? List<*> ?: throw IllegalArgumentException("Clash 订阅中没有可用的 proxies 节点")
+            if (proxies == null || proxies.isEmpty()) {
+                proxies = parseProxiesSection(text)
+                if (proxies.isEmpty() && lastError != null) {
+                    val detail = (lastError.message ?: "").ifBlank { lastError.toString() }
+                    throw IllegalArgumentException("Clash 订阅 YAML 解析失败: " + detail.take(200))
+                }
+            }
             if (proxies.isEmpty()) throw IllegalArgumentException("Clash 订阅中没有可用的 proxies 节点")
             nodes = proxies.mapIndexedNotNull { index, item ->
                 val map = stringifyKeys(item) as? Map<*, *> ?: return@mapIndexedNotNull null
