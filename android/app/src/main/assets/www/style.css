@@ -228,3 +228,58 @@ button { border: 0; }
 .segmented button { flex: 1; padding: 10px 12px; border: 0; border-radius: 11px; background: transparent;
   color: var(--text-2); font-size: 13px; font-weight: 600; font-family: inherit; }
 .segmented button.active { background: var(--surface); color: var(--accent); box-shadow: 0 1px 3px rgba(16, 24, 40, .1); }
+.accel-actions { display: flex; align-items: center; gap: 8px; flex: 0 0 auto; }
+.accel-actions .ghost-btn.small { padding: 9px 14px; font-size: 12px; }
+/* ---------- 全屏加速页 ---------- */
+.accel-screen { position: fixed; inset: 0; z-index: 60; background: linear-gradient(180deg, #eef3ff 0%, #f6f7f9 46%, #ffffff 100%);
+  display: flex; flex-direction: column; padding: calc(env(safe-area-inset-top, 0px) + 18px) 20px calc(env(safe-area-inset-bottom, 0px) + 22px); }
+.accel-top { display: flex; align-items: center; justify-content: space-between; }
+.accel-close { width: 38px; height: 38px; border-radius: 50%; border: 1px solid var(--line); background: rgba(255,255,255,.8);
+  font-size: 22px; line-height: 1; color: var(--text-2); font-family: inherit; }
+.accel-pill { display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; border-radius: 999px;
+  background: var(--green-soft); color: var(--green); font-size: 12px; font-weight: 600; }
+.accel-pill i { width: 7px; height: 7px; border-radius: 50%; background: var(--green); }
+.accel-hero { display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 26px 0 18px; }
+.accel-icon { width: 96px; height: 96px; border-radius: 26px; overflow: hidden; display: grid; place-items: center;
+  background: #fff; box-shadow: 0 12px 30px rgba(16,24,40,.14); font-size: 34px; font-weight: 700; color: var(--accent); }
+.accel-icon img { width: 100%; height: 100%; object-fit: cover; }
+.accel-hero h2 { margin: 4px 0 0; font-size: 20px; font-weight: 700; }
+.accel-hero p { margin: 0; color: var(--muted); font-size: 12px; }
+.accel-node { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
+.accel-node-main { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.accel-node-label { font-size: 11px; color: var(--muted); }
+.accel-node-main strong { font-size: 14px; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.accel-node-side { display: flex; align-items: center; gap: 10px; flex: 0 0 auto; }
+.accel-node-lat { font-size: 13px; font-weight: 650; color: var(--text-2); }
+.accel-node-lat.good { color: var(--green); }
+.accel-node-lat.mid { color: var(--amber); }
+.accel-node-lat.bad { color: var(--red); }
+.accel-auto { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.accel-auto strong { font-size: 13px; font-weight: 600; }
+.accel-auto small { display: block; margin-top: 3px; font-size: 11px; color: var(--muted); }
+.accel-bottom { margin-top: auto; display: flex; gap: 10px; }
+
+/* 节点选择面板 */
+.node-sheet { position: fixed; inset: 0; z-index: 70; background: rgba(16,24,40,.42); display: flex; align-items: flex-end; }
+.node-sheet-panel { width: 100%; max-height: 72vh; background: var(--surface); border-radius: 22px 22px 0 0; padding: 16px 16px calc(env(safe-area-inset-bottom, 0px) + 16px); display: flex; flex-direction: column; }
+.node-sheet-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+.node-sheet-head strong { font-size: 15px; }
+.node-sheet-list { overflow-y: auto; display: flex; flex-direction: column; gap: 6px; }
+.node-option { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 13px;
+  border: 1px solid var(--line); border-radius: 14px; background: var(--surface); font-family: inherit; text-align: left; }
+.node-option.active { border-color: var(--accent); background: var(--accent-soft); }
+.node-option span { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.node-option strong { font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.node-option small { font-size: 11px; color: var(--muted); }
+.node-option em { font-style: normal; font-size: 12px; color: var(--muted); }
+.node-option em.good { color: var(--green); }
+.node-option em.mid { color: var(--amber); }
+.node-option em.bad { color: var(--red); }
+/* 底部按钮统一尺寸：结束加速与开始游戏同一高度、同一圆角 */
+.accel-bottom .ghost-btn,
+.accel-bottom .primary-btn {
+  flex: 1 1 0; height: 52px; margin-top: 0; border-radius: 16px;
+  font-size: 15px; font-weight: 600; display: inline-flex; align-items: center; justify-content: center;
+}
+.accel-bottom .ghost-btn { background: #fff; border: 1px solid #fecdca; color: var(--red); }
+.accel-bottom .ghost-btn:active { background: #fff5f4; }

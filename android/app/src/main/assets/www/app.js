@@ -1,6 +1,6 @@
 const $ = (selector) => document.querySelector(selector);
 const $$ = (selector) => Array.from(document.querySelectorAll(selector));
-const state = { status: null, tab: "home", busy: false, games: [], scanning: false, gameCategory: "全部", gameQuery: "", pickedGame: null };
+const state = { status: null, tab: "home", busy: false, games: [], scanning: false, gameCategory: "全部", gameQuery: "", pickedGame: null, accelScreenOpen: false, nodeSheetOpen: false };
 let toastTimer = null;
 
 async function api(path, body) {
@@ -40,8 +40,14 @@ function latencyClass(value) {
   return "bad";
 }
 function currentLatency(status) {
-  const node = status.nodes.find((item) => item.name === status.selected);
-  return node?.latency?.avg ?? null;
+  // 选中节点优先；自动选择时用当前实际在用的（最低延迟）节点，
+  // 否则出口节点会一直显示 "--"。
+  const picked = status.selected ? status.nodes.find((item) => item.name === status.selected) : null;
+  if (picked?.latency?.avg != null) return picked.latency.avg;
+  const best = status.nodes
+    .filter((item) => item.latency && item.latency.avg != null)
+    .sort((a, b) => a.latency.avg - b.latency.avg)[0];
+  return best?.latency?.avg ?? null;
 }
 
 function render() {
@@ -150,6 +156,7 @@ function renderUnsafe() {
   }
   $("#nodeEmpty").hidden = status.nodes.length > 0;
   $("#subUrl").placeholder = status.subscription?.url || "https://example.com/sub";
+  renderAccelScreen(status);
 }
 
 function renderSubscriptions(list) {
@@ -250,10 +257,86 @@ function renderAccelBar(pickedList) {
   bar.hidden = false;
   $("#accelName").textContent = game.name;
   const accelerating = Boolean(state.status?.connected) && pickedList.includes(game.id);
-  $("#accelState").textContent = accelerating ? "加速中" : "已安装 · 可加速";
+  $("#accelState").textContent = accelerating ? "加速中 · 可以直接启动游戏" : "已安装 · 可加速";
   const btn = $("#accelBtn");
-  btn.textContent = accelerating ? "加速中" : "立即加速";
-  btn.disabled = accelerating;
+  // 加速成功后同一个位置变成「启动游戏」，这就是用户要的"开始游戏"入口。
+  btn.textContent = accelerating ? "启动游戏" : "立即加速";
+  btn.disabled = false;
+  const stop = $("#stopBtn");
+  if (stop) stop.hidden = !accelerating;
+}
+
+function pickedGameEntry() {
+  // 可能通过别处发起连接（例如上次会话还在加速），优先用当前加速的勾选游戏。
+  const picked = state.status?.settings?.gamePackages;
+  const list = Array.isArray(picked) ? picked : [];
+  const id = state.pickedGame || list[0] || null;
+  if (id && !state.pickedGame) state.pickedGame = id;
+  return state.games.find((item) => item.id === id) || null;
+}
+
+function renderAccelScreen(status) {
+  const screen = $("#accelScreen");
+  if (!screen) return;
+  const connected = Boolean(status?.connected);
+  if (!connected) {
+    screen.hidden = true;
+    return;
+  }
+  if (state.games.length === 0 && !state.scanning) scanGames();
+  const game = pickedGameEntry();
+  if (game) {
+    $("#accelIcon").innerHTML = game.icon
+      ? '<img src="' + game.icon + '" alt="" />'
+      : escapeHtml(game.short || game.name.slice(0, 1));
+    $("#accelGameName").textContent = game.name;
+    $("#accelSubtitle").textContent = "游戏流量已走加速通道";
+  }
+  const nodeName = status.selected || "自动选择（最低延迟）";
+  $("#accelNodeName").textContent = nodeName;
+  const latency = currentLatency(status);
+  const lat = $("#accelNodeLatency");
+  lat.textContent = formatMs(latency);
+  lat.className = "accel-node-lat " + latencyClass(latency);
+  $("#accelAuto").checked = Boolean(status.settings?.autoSelect);
+  if (!state.accelScreenOpen && connected) {
+    screen.hidden = false;
+    state.accelScreenOpen = true;
+  }
+  if (state.nodeSheetOpen) renderNodeSheet(status);
+}
+
+function renderNodeSheet(status) {
+  const list = $("#nodeSheetList");
+  if (!list) return;
+  const nodes = [...status.nodes].sort((a, b) => {
+    const left = a.latency?.avg ?? Number.POSITIVE_INFINITY;
+    const right = b.latency?.avg ?? Number.POSITIVE_INFINITY;
+    return left - right;
+  });
+  const autoActive = !status.selected;
+  list.innerHTML = '<button class="node-option' + (autoActive ? " active" : "") + '" data-node="">' +
+    '<span><strong>自动选择</strong><small>实时测速，自动切最低延迟</small></span></button>' +
+    nodes.map((node) => {
+      const value = node.latency?.avg ?? null;
+      const active = node.name === status.selected;
+      return '<button class="node-option' + (active ? " active" : "") + '" data-node="' + escapeHtml(node.name) + '">' +
+        '<span><strong>' + escapeHtml(node.name) + '</strong><small>' + escapeHtml(String(node.type).toUpperCase()) + '</small></span>' +
+        '<em class="' + latencyClass(value) + '">' + (value === null ? "--" : Math.round(value) + " ms") + "</em></button>";
+    }).join("");
+  $$("#nodeSheetList .node-option").forEach((button) => {
+    button.addEventListener("click", () => switchNode(button.dataset.node));
+  });
+}
+
+async function switchNode(name) {
+  try {
+    state.status = await api("/api/select", { node: name });
+    render();
+    toast(name ? "已切换到 " + name : "已切换为自动选择", true);
+  } catch (error) {
+    toast(error.message || String(error));
+  }
 }
 
 async function pickGame(id) {
@@ -270,13 +353,15 @@ async function acceleratePicked() {
   button.disabled = true;
   button.textContent = "启动中…";
   try {
-    await api("/api/settings", { accelScope: "selected", gamePackages: id });
+    // gamePackages 必须是数组，服务端按数组解析。
+    await api("/api/settings", { gamePackages: [id], accelScope: "selected" });
     const status = await api("/api/status");
     state.status = status;
     $("#gameList").dataset.key = "";
     render();
     nativeAction(status.connected ? "disconnect" : "connect");
     toast(status.connected ? "已切换加速游戏" : "正在为 " + ($("#accelName").textContent || "该游戏") + " 建立加速…");
+    state.accelScreenOpen = false;
   } catch (error) {
     toast(error.message || String(error));
   } finally {
@@ -383,6 +468,7 @@ function nativeAction(action) {
       else if (action === "disconnect") bridge.disconnect();
       else if (action === "check-update") bridge.checkUpdate();
       else if (action.startsWith("open:")) bridge.openUrl(action.substring(5));
+      else if (action.startsWith("launch:")) bridge.launchGame(action.substring(7));
       return;
     }
     window.location.href = "xf://" + action;
@@ -459,7 +545,58 @@ function bind() {
   $("#openGithub").addEventListener("click", () => nativeAction("open:https://github.com/xiaofengxfc/xf-jsQ"));
   $("#nodeSelect").addEventListener("change", (event) => selectNode(event.target.value));
   $$("#scanGames").forEach((button) => button.addEventListener("click", scanGames));
-  $("#accelBtn").addEventListener("click", acceleratePicked);
+  $("#accelClose").addEventListener("click", () => {
+    $("#accelScreen").hidden = true;
+    state.accelScreenOpen = false;
+  });
+  $("#accelStop").addEventListener("click", () => {
+    nativeAction("disconnect");
+    $("#accelScreen").hidden = true;
+    state.accelScreenOpen = false;
+    toast("正在结束加速…");
+  });
+  $("#accelStartGame").addEventListener("click", () => {
+    if (state.pickedGame) nativeAction("launch:" + state.pickedGame);
+    else toast("请先在游戏页选择游戏");
+  });
+  $("#changeNode").addEventListener("click", () => {
+    state.nodeSheetOpen = true;
+    $("#nodeSheet").hidden = false;
+    $("#nodeSheetList").dataset.key = "";
+    renderNodeSheet(state.status || { nodes: [], selected: null });
+  });
+  $("#nodeSheetClose").addEventListener("click", () => {
+    state.nodeSheetOpen = false;
+    $("#nodeSheet").hidden = true;
+  });
+  $("#nodeSheet").addEventListener("click", (event) => {
+    if (event.target.id === "nodeSheet") {
+      state.nodeSheetOpen = false;
+      $("#nodeSheet").hidden = true;
+    }
+  });
+  $("#accelAuto").addEventListener("change", async (event) => {
+    try {
+      state.status = await api("/api/settings", { autoSelect: event.target.checked });
+      render();
+      toast(event.target.checked ? "已开启自动选择最低延迟" : "已关闭自动选择", true);
+    } catch (error) {
+      toast(error.message || String(error));
+    }
+  });
+  $("#accelBtn").addEventListener("click", () => {
+    const picked = state.status?.settings?.gamePackages;
+    const pickedList = Array.isArray(picked) ? picked : [];
+    if (state.status?.connected && state.pickedGame && pickedList.includes(state.pickedGame)) {
+      nativeAction("launch:" + state.pickedGame);
+    } else {
+      acceleratePicked();
+    }
+  });
+  $("#stopBtn").addEventListener("click", () => {
+    nativeAction("disconnect");
+    toast("正在断开…");
+  });
   $("#gameSearch").addEventListener("input", (event) => {
     state.gameQuery = event.target.value;
     $("#gameList").dataset.key = "";

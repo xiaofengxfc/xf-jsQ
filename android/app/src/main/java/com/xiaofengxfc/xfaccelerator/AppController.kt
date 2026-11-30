@@ -41,6 +41,8 @@ object AppController {
     @Volatile var lastTestAt: Long = 0L
         private set
     @Volatile private var testing = false
+    @Volatile private var latencyProbeRunning = false
+    private var lastLatencyProbeAt = 0L
     @Volatile private var appVisible = false
     private var autoLoop: Thread? = null
 
@@ -131,6 +133,8 @@ object AppController {
     private fun setBusy(value: String?) { busy = value }
 
     fun statusJson(): JSONObject {
+        // 先补测当前节点的延迟，让界面能显示出口节点的实时数值。
+        ensureSelectedLatency()
         val nodeArray = JSONArray()
         for (node in nodes) {
             val item = JSONObject()
@@ -204,6 +208,29 @@ object AppController {
                     .put("mode", MihomoManager.mode)
             )
             .put("logs", logArray)
+    }
+
+    /**
+     * 当前节点还没测过延迟时补测一次（后台进行）。
+     * 否则界面右上角/全屏页的"当前延迟"会一直是 "--"。
+     */
+    private fun ensureSelectedLatency() {
+        val name = selected ?: return
+        if (!connected || latencies.containsKey(name)) return
+        if (latencyProbeRunning) return
+        val busyNow = System.currentTimeMillis()
+        if (busyNow - lastLatencyProbeAt < 5000) return
+        lastLatencyProbeAt = busyNow
+        latencyProbeRunning = true
+        Thread {
+            try {
+                val delay = MihomoManager.proxyDelay(name, prefs.testUrl, 5000)
+                latencies[name] = NodeLatency(delay, null)
+            } catch (_: Exception) {
+            } finally {
+                latencyProbeRunning = false
+            }
+        }.apply { isDaemon = true }.start()
     }
 
     fun bestNode(): String? {
@@ -547,17 +574,17 @@ object AppController {
     }
 
     fun updateSettings(body: JSONObject): JSONObject {
-        if (body.has("accelScope")) {
-            val scope = if (body.optString("accelScope") == "selected") "selected" else "all"
-            // 只有已经勾选了游戏才允许切到"仅加速游戏"，否则给出明确提示。
-            if (scope == "selected" && GameScanner.selected(appContext, prefs).isEmpty()) {
-                throw IllegalStateException("请先勾选要加速的游戏")
-            }
-            prefs.accelScope = scope
-            log("加速范围已切换为: " + if (scope == "selected") "仅选中的游戏" else "全局加速")
-        }
+        // 先把本次请求里的改动都解析出来，再统一校验。
+        // 之前是先处理 accelScope 再存勾选，导致“选中游戏 + 立即加速”会误报“请先勾选”。
+        var incomingGames: List<String>? = null
         if (body.has("gamePackages")) {
-            val array = body.optJSONArray("gamePackages") ?: org.json.JSONArray()
+            // 兼容传数组或单个字符串两种情况，避免误判成"没勾选"。
+            val raw = body.opt("gamePackages")
+            val array = when (raw) {
+                is org.json.JSONArray -> raw
+                null -> org.json.JSONArray()
+                else -> org.json.JSONArray().put(raw.toString())
+            }
             val list = ArrayList<String>()
             for (i in 0 until array.length()) {
                 val value = array.optString(i).trim()
@@ -567,11 +594,26 @@ object AppController {
                     else GameLibrary.GAMES.firstOrNull { entry -> entry.packages.contains(value) }?.id ?: value
                 list.add(id)
             }
-            GameScanner.saveSelection(prefs, list)
-            log("已选 " + list.size + " 个游戏:" + list.joinToString(","))
-            if (prefs.accelScope == "selected" && list.isEmpty()) {
-                throw IllegalStateException("请先勾选要加速的游戏")
-            }
+            incomingGames = list
+        }
+        var incomingScope: String? = null
+        if (body.has("accelScope")) {
+            incomingScope = if (body.optString("accelScope") == "selected") "selected" else "all"
+        }
+
+        val effectiveGames = incomingGames ?: GameScanner.selected(appContext, prefs)
+        val effectiveScope = incomingScope ?: prefs.accelScope
+        if (effectiveScope == "selected" && effectiveGames.isEmpty()) {
+            throw IllegalStateException("请先勾选要加速的游戏")
+        }
+
+        if (incomingGames != null) {
+            GameScanner.saveSelection(prefs, incomingGames)
+            log("已选 " + incomingGames.size + " 个游戏:" + incomingGames.joinToString(","))
+        }
+        if (incomingScope != null) {
+            prefs.accelScope = incomingScope
+            log("加速范围已切换为: " + if (incomingScope == "selected") "仅选中的游戏" else "全局加速")
         }
         if (body.has("autoSelect")) prefs.autoSelect = body.optBoolean("autoSelect", prefs.autoSelect)
         if (body.has("subscriptionUrl")) prefs.subscriptionUrl = body.optString("subscriptionUrl", prefs.subscriptionUrl)

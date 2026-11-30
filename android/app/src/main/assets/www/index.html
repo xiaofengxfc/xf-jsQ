@@ -117,7 +117,10 @@
         <div class="empty" id="gameEmpty">正在读取游戏库…</div>
         <div class="accel-bar" id="accelBar" hidden>
           <div class="accel-info"><strong id="accelName">--</strong><small id="accelState">已就绪</small></div>
-          <button class="primary-btn small" id="accelBtn">立即加速</button>
+          <div class="accel-actions">
+            <button class="ghost-btn small" id="stopBtn" hidden>断开</button>
+            <button class="primary-btn small" id="accelBtn">立即加速</button>
+          </div>
         </div>
       </section>
 
@@ -188,6 +191,43 @@
       </button>
     </nav>
   </div>
+  <div class="accel-screen" id="accelScreen" hidden>
+    <div class="accel-top">
+      <button class="accel-close" id="accelClose" aria-label="返回">‹</button>
+      <span class="accel-pill"><i></i>加速中</span>
+    </div>
+    <div class="accel-hero">
+      <div class="accel-icon" id="accelIcon"></div>
+      <h2 id="accelGameName">--</h2>
+      <p id="accelSubtitle">游戏流量已走加速通道</p>
+    </div>
+    <div class="accel-node card" id="accelNodeCard">
+      <div class="accel-node-main">
+        <span class="accel-node-label">当前节点</span>
+        <strong id="accelNodeName">自动选择</strong>
+      </div>
+      <div class="accel-node-side">
+        <span class="accel-node-lat" id="accelNodeLatency">--</span>
+        <button class="link-btn" id="changeNode">切换</button>
+      </div>
+    </div>
+    <label class="accel-auto card">
+      <div><strong>自动选择最低延迟</strong><small>持续测速，自动切到最快节点</small></div>
+      <input type="checkbox" id="accelAuto" />
+    </label>
+    <div class="accel-bottom">
+      <button class="ghost-btn wide" id="accelStop">结束加速</button>
+      <button class="primary-btn wide" id="accelStartGame">开始游戏</button>
+    </div>
+  </div>
+
+  <div class="node-sheet" id="nodeSheet" hidden>
+    <div class="node-sheet-panel">
+      <div class="node-sheet-head"><strong>选择节点</strong><button class="link-btn" id="nodeSheetClose">关闭</button></div>
+      <div class="node-sheet-list" id="nodeSheetList"></div>
+    </div>
+  </div>
+
   <div class="toast" id="toast"></div>
   <script src="/app.js"></script>
 </body>

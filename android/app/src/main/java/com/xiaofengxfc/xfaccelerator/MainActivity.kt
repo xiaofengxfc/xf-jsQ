@@ -164,12 +164,37 @@ class MainActivity : Activity() {
         }
 
         @JavascriptInterface
+        fun launchGame(gameId: String) {
+            runOnUiThread { launchGameById(gameId) }
+        }
+
+        @JavascriptInterface
         fun toast(message: String) {
             runOnUiThread { Toast.makeText(this@MainActivity, message, Toast.LENGTH_SHORT).show() }
         }
 
         @JavascriptInterface
         fun version(): String = BuildConfig.VERSION_NAME
+    }
+
+    /** 按游戏库 id 拉起对应游戏；没装或没有启动入口时给出提示。 */
+    private fun launchGameById(gameId: String) {
+        val pkg = GameLibrary.packageFor(this, gameId)
+        if (pkg == null) {
+            Toast.makeText(this, "没有找到这个游戏，请先安装", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val intent = packageManager.getLaunchIntentForPackage(pkg)
+        if (intent == null) {
+            Toast.makeText(this, "这个游戏没有可启动的界面", Toast.LENGTH_SHORT).show()
+            return
+        }
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        try {
+            startActivity(intent)
+        } catch (error: Exception) {
+            Toast.makeText(this, "启动失败：" + (error.message ?: ""), Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun requestVpnAndConnect() {
