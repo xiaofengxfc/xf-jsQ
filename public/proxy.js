@@ -56,7 +56,8 @@ function render() {
   const circle = $("#vpnCircle");
   circle.classList.toggle("connected", connected);
   circle.classList.toggle("busy", Boolean(state.busy));
-  circle.disabled = Boolean(state.busy || status.busy || status.warming);
+  // 预热期间也允许直接连接：connect 会接管预热，不需要让用户干等（G1）。
+  circle.disabled = Boolean(state.busy || status.busy);
   circle.setAttribute("aria-pressed", connected ? "true" : "false");
 
   const label = connected ? "点击断开" : state.busy === "connect" ? "连接中…" : "点击连接";
@@ -77,7 +78,8 @@ function render() {
   const nodeName = exitNodeName(status);
   $("#proxyNode").textContent = nodeName;
   $("#proxyNodeName").textContent = nodeName;
-  $("#proxyNodeBtn").disabled = Boolean(state.busy || status.busy || status.warming);
+  // 与游戏页一致：测速预热期间也能选节点（G4）。
+  $("#proxyNodeBtn").disabled = Boolean(state.busy || status.busy);
 
   const node = selectedNode();
   const latency = node?.latency?.avg ?? null;

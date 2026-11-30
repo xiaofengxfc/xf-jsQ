@@ -4,6 +4,7 @@ import {
   formatLatency, latencyTone, categoriesOf, filterGames, selectGame, gameById,
   acceleratingGameId, accelerateScope, isAccelerating, chipHtml, railItemHtml, currentNode,
   formatDuration, formatLoss, sparklinePoints, networkLabel, exitNodeName, isAutoMode, pickListHtml,
+  needsAccelerateBeforeLaunch,
 } from "/shared/game-library.js";
 
 const $ = (selector) => document.querySelector(selector);
@@ -58,7 +59,9 @@ function renderHeader() {
   const pickerButton = $("#nodePickerBtn");
   $("#topNodeName").textContent = nodeName;
   pickerButton.title = "当前线路：" + nodeName + " · 点击切换";
-  pickerButton.disabled = Boolean(state.busy || status.busy || status.warming);
+  // 预热只是后台测速，节点选择不依赖测速结果：之前测速没完成时按钮是禁用的，
+  // 打开程序后要好几分钟才能换线路（G4）。连不连接、选哪条线路都应该随时可点。
+  pickerButton.disabled = Boolean(state.busy || status.busy);
   const node = currentNode(status);
   const latencyNode = $("#nodeLatency");
   latencyNode.textContent = formatMs(node?.latency?.avg);
@@ -148,8 +151,10 @@ function renderSelected() {
   accelerate.classList.toggle("disconnect", accelerating);
   // 全局代理在跑时点这里是"切换为只加速此游戏"，文案要跟行为一致。
   label.textContent = accelerating ? "结束加速" : scope === "idle" ? "开始加速" : "切换加速";
-  accelerate.disabled = Boolean(state.busy || status?.busy || status?.warming);
-  $("#playBtn").disabled = Boolean(state.busy || status?.busy || status?.warming);
+  // 启动预热只是后台测速，后端本来就允许预热期间建连（connect 会接管），
+  // 之前把主按钮一并禁用，用户打开程序后要等全部节点测完才能加速（G1）。
+  accelerate.disabled = Boolean(state.busy || status?.busy);
+  $("#playBtn").disabled = Boolean(state.busy || status?.busy);
   $$("#modeToggle button").forEach((button) => button.classList.toggle("active", button.dataset.mode === state.mode));
   const statMode = $("#statMode");
   if (statMode) statMode.textContent = state.mode === "tun" ? "TUN 模式" : "系统代理";
@@ -334,6 +339,10 @@ async function accelerate() {
   }
 }
 
+/**
+ * 「开始游戏 / 打开游戏」：没加速时先按这个游戏建连（顺带把本地代理带起来），再启动游戏；
+ * 已经加速（游戏分流或全局代理）就只启动游戏，不改当前加速范围（F2/F3）。
+ */
 async function play() {
   const game = selectedGame();
   if (!game) return;
@@ -342,8 +351,31 @@ async function play() {
     return;
   }
   await withBusy("launch", async () => {
+    // 轮询有 2.5 秒间隔，点之前先取一次最新状态，别把"其实已经连上"当成没加速。
+    let status = state.status;
+    try {
+      status = await api("/api/status");
+      state.status = status;
+    } catch {}
+    const needsConnect = needsAccelerateBeforeLaunch(status);
+    let startedAcceleration = false;
+    let warning = "";
+    if (needsConnect && !status?.subscription?.count) {
+      warning = "还没有导入节点订阅，本次只启动游戏，没有加速";
+    } else if (needsConnect) {
+      try {
+        await api("/api/connect", { mode: state.mode, gameId: game.id });
+        startedAcceleration = true;
+      } catch (error) {
+        warning = error.code === "ELEVATION_REQUIRED"
+          ? "TUN 模式需要管理员权限，加速没开起来，本次只启动游戏"
+          : "加速没开起来（" + (error.message || error) + "），本次只启动游戏";
+      }
+    }
     await api("/api/games/launch", { id: game.id });
-    toast("正在启动 " + game.name, true);
+    if (warning) toast(warning);
+    else if (startedAcceleration) toast("已加速，正在启动 " + game.name, true);
+    else toast("正在启动 " + game.name, true);
   });
 }
 

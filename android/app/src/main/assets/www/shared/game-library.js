@@ -77,6 +77,15 @@ export function isAccelerating(status, gameId) {
   return Boolean(gameId) && acceleratingGameId(status) === gameId;
 }
 
+/**
+ * 「开始游戏 / 打开游戏」是否要先建连再启动（G1）：
+ * 还没加速 → 先按这个游戏建连（游戏分流，同时把本地代理带起来），再启动游戏；
+ * 已经在加速（游戏或全局都算）→ 只启动游戏，不改变当前加速范围（F2/F3）。
+ */
+export function needsAccelerateBeforeLaunch(status) {
+  return !status || !status.connected;
+}
+
 export function globalConnected(status) {
   return accelerateScope(status) === "global";
 }

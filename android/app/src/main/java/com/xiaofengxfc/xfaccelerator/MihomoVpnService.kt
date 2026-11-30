@@ -20,18 +20,34 @@ class MihomoVpnService : VpnService() {
         const val EXTRA_STATE = "state"
         const val EXTRA_MESSAGE = "message"
 
+        /** 节点变化（自动选路或手动切换）时发一次，磁贴展开期间据此重绘副标题（G3）。 */
+        const val ACTION_NODE = "com.xiaofengxfc.xfaccelerator.action.NODE"
+
         /** 本次连接范围：global = 整机加速，game = 只加速选中的应用。 */
         const val EXTRA_SCOPE = "scope"
         const val NOTIFICATION_ID = 1001
         private const val CHANNEL_ID = "xf_vpn"
         private const val TAG = "XFVpnService"
+
+        /** 运行中的服务实例：节点变了由 AppController 通过它刷新通知栏（G3）。 */
+        @Volatile
+        private var instance: MihomoVpnService? = null
+
+        /** 通知栏显示实际在用的线路，不能停在连接那一刻的节点名。 */
+        fun updateNode(node: String?) {
+            instance?.refreshNode(node)
+        }
     }
 
     private var vpnInterface: ParcelFileDescriptor? = null
     private var started = false
+    /** 本次连接的范围文案（全局加速 / 仅加速 N 个游戏），和节点名一起拼成通知文本。 */
+    private var scopeText = ""
+    private var lastNotificationText = ""
 
     override fun onCreate() {
         super.onCreate()
+        instance = this
         createChannel()
     }
 
@@ -69,8 +85,31 @@ class MihomoVpnService : VpnService() {
 
     private fun notifyState(state: String, message: String) {
         sendBroadcast(Intent(ACTION_STATE).setPackage(packageName).putExtra(EXTRA_STATE, state).putExtra(EXTRA_MESSAGE, message))
+        lastNotificationText = message
         val manager = getSystemService(NotificationManager::class.java)
         manager.notify(NOTIFICATION_ID, buildNotification(message))
+    }
+
+    private fun notificationText(node: String?): String {
+        return (scopeText.ifBlank { "加速中" }) + " · " + (node ?: "自动选择")
+    }
+
+    private fun scopeLabel(scope: String): String {
+        return if (scope == "game") {
+            "仅加速 " + GameScanner.selected(this, AppController.prefs).size + " 个游戏"
+        } else {
+            "全局加速"
+        }
+    }
+
+    /** 节点变化后刷新通知栏；文本没变就不打扰系统通知栏。 */
+    fun refreshNode(node: String?) {
+        if (!started || !AppController.connected) return
+        val text = notificationText(node)
+        if (text == lastNotificationText) return
+        lastNotificationText = text
+        getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, buildNotification(text))
+        sendBroadcast(Intent(ACTION_NODE).setPackage(packageName))
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -106,13 +145,8 @@ class MihomoVpnService : VpnService() {
                 vpnInterface = ParcelFileDescriptor.adoptFd(tunFd)
                 notifyState("connecting", "正在启动加速内核…")
                 AppController.connectVpn(tunFd, scope)
-                val scopeText = if (scope == "game") {
-                    val games = GameScanner.selected(this, AppController.prefs).size
-                    "仅加速 " + games + " 个游戏"
-                } else {
-                    "全局加速"
-                }
-                notifyState("connected", scopeText + " · " + (AppController.selected ?: "自动选择"))
+                scopeText = scopeLabel(scope)
+                notifyState("connected", notificationText(AppController.selected))
             } catch (error: Exception) {
                 Log.e(TAG, "vpn start failed", error)
                 AppController.log("VPN 启动失败: " + (error.message ?: error.toString()), "error")
@@ -178,6 +212,8 @@ class MihomoVpnService : VpnService() {
         try { vpnInterface?.close() } catch (_: Exception) {}
         vpnInterface = null
         started = false
+        lastNotificationText = ""
+        if (instance === this) instance = null
         if (!silent) notifyState("disconnected", "已断开")
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -193,6 +229,8 @@ class MihomoVpnService : VpnService() {
         try { vpnInterface?.close() } catch (_: Exception) {}
         vpnInterface = null
         started = false
+        lastNotificationText = ""
+        if (instance === this) instance = null
         super.onDestroy()
     }
 }

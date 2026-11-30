@@ -17,18 +17,18 @@ const MIME = {
 };
 
 const GAMES = [
-  { id: "cs2", name: "CS2", short: "CS2", category: "FPS", installed: true, icon: "/game-icons/cs2.png" },
-  { id: "lol", name: "英雄联盟", short: "LOL", category: "MOBA", installed: true, icon: "/game-icons/lol.png" },
-  { id: "genshin", name: "原神", short: "原", category: "开放世界", installed: true, icon: "/game-icons/genshin.png" },
-  { id: "valorant", name: "无畏契约", short: "VAL", category: "FPS", installed: true, icon: "/game-icons/valorant.png" },
-  { id: "pubg", name: "PUBG", short: "PUBG", category: "战术竞技", installed: true, icon: "/game-icons/pubg.png" },
-  { id: "apex", name: "APEX 英雄", short: "APEX", category: "FPS", installed: true, icon: "/game-icons/apex.png" },
-  { id: "zzz", name: "绝区零", short: "绝", category: "动作", installed: true, icon: "/game-icons/zzz.png" },
-  { id: "starrail", name: "崩坏：星穹铁道", short: "星", category: "回合制", installed: true, icon: "/game-icons/starrail.png" },
-  { id: "dota2", name: "DOTA2", short: "D2", category: "MOBA", installed: true, icon: "/game-icons/dota2.png" },
-  { id: "naraka", name: "永劫无间", short: "永", category: "动作竞技", installed: true, icon: "/game-icons/naraka.png" },
-  { id: "overwatch", name: "守望先锋", short: "OW", category: "FPS", installed: true, icon: "/game-icons/overwatch.png" },
-  { id: "palworld", name: "幻兽帕鲁", short: "帕", category: "开放世界", installed: true, icon: "/game-icons/palworld.png" },
+  { id: "cs2", name: "CS2", short: "CS2", category: "FPS", installed: true, detectedPath: "C:\\Games\\cs2\\cs2.exe", icon: "/game-icons/cs2.png" },
+  { id: "lol", name: "英雄联盟", short: "LOL", category: "MOBA", installed: true, detectedPath: "C:\\Games\\lol\\lol.exe", icon: "/game-icons/lol.png" },
+  { id: "genshin", name: "原神", short: "原", category: "开放世界", installed: true, detectedPath: "C:\\Games\\genshin\\genshin.exe", icon: "/game-icons/genshin.png" },
+  { id: "valorant", name: "无畏契约", short: "VAL", category: "FPS", installed: true, detectedPath: "C:\\Games\\valorant\\valorant.exe", icon: "/game-icons/valorant.png" },
+  { id: "pubg", name: "PUBG", short: "PUBG", category: "战术竞技", installed: true, detectedPath: "C:\\Games\\pubg\\pubg.exe", icon: "/game-icons/pubg.png" },
+  { id: "apex", name: "APEX 英雄", short: "APEX", category: "FPS", installed: true, detectedPath: "C:\\Games\\apex\\apex.exe", icon: "/game-icons/apex.png" },
+  { id: "zzz", name: "绝区零", short: "绝", category: "动作", installed: true, detectedPath: "C:\\Games\\zzz\\zzz.exe", icon: "/game-icons/zzz.png" },
+  { id: "starrail", name: "崩坏：星穹铁道", short: "星", category: "回合制", installed: true, detectedPath: "C:\\Games\\starrail\\starrail.exe", icon: "/game-icons/starrail.png" },
+  { id: "dota2", name: "DOTA2", short: "D2", category: "MOBA", installed: true, detectedPath: "C:\\Games\\dota2\\dota2.exe", icon: "/game-icons/dota2.png" },
+  { id: "naraka", name: "永劫无间", short: "永", category: "动作竞技", installed: true, detectedPath: "C:\\Games\\naraka\\naraka.exe", icon: "/game-icons/naraka.png" },
+  { id: "overwatch", name: "守望先锋", short: "OW", category: "FPS", installed: true, detectedPath: "C:\\Games\\overwatch\\overwatch.exe", icon: "/game-icons/overwatch.png" },
+  { id: "palworld", name: "幻兽帕鲁", short: "帕", category: "开放世界", installed: true, detectedPath: "C:\\Games\\palworld\\palworld.exe", icon: "/game-icons/palworld.png" },
 ];
 
 let tick = 0;
@@ -40,7 +40,7 @@ function status(scenario, state) {
   tick += 1;
   const wave = Math.round(7 * Math.sin(tick / 2));
   const base = {
-    connected: false, connecting: false, busy: null, warming: false,
+    connected: false, connecting: false, busy: null, warming: Boolean(state.warming),
     nodes: [
       { name: "HK-01 VLESS 优选", type: "vless", server: "hk01.example.com", port: 443, latency: { avg: 68 + wave, min: 61, max: 92, jitter: 4, loss: 0, score: 74 } },
       { name: "JP-02 Hysteria2", type: "hysteria2", server: "jp02.example.com", port: 443, latency: { avg: 92, min: 84, max: 120, jitter: 7, loss: 0.01, score: 110 } },
@@ -54,7 +54,8 @@ function status(scenario, state) {
     version: "0.4.1", activeGame: null, globalProxy: false, subscriptions: [], logs: [],
   };
   if (scenario === "game") {
-    return { ...base, connected: true, scope: "game", activeGame: { id: "cs2", name: "CS2" } };
+    const active = GAMES.find((game) => game.id === state.activeGameId) || GAMES[0];
+    return { ...base, connected: true, scope: "game", activeGame: { id: active.id, name: active.name } };
   }
   if (scenario === "global") {
     return { ...base, connected: true, scope: "global", globalProxy: true };
@@ -80,7 +81,9 @@ function serveFile(response, filePath) {
 
 export function startPreview({ mode = "desktop", port = 5181 } = {}) {
   let currentScenario = "idle";
-  const state = { selectedNode: "", pinned: false, autoSelect: true };
+  const state = { selectedNode: "", pinned: false, autoSelect: true, activeGameId: "", warming: false };
+  // 验收用：按顺序记录页面真正发出的写操作，用来确认「先建连、再启动游戏」。
+  const requests = [];
   const server = http.createServer(async (request, response) => {
     const url = new URL(request.url, "http://127.0.0.1");
     const pathname = url.pathname;
@@ -104,20 +107,39 @@ export function startPreview({ mode = "desktop", port = 5181 } = {}) {
     }
     if (pathname === "/api/__scenario") {
       currentScenario = url.searchParams.get("name") || "idle";
+      requests.length = 0;
       response.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
       return response.end(JSON.stringify({ ok: true, data: currentScenario }));
     }
-    if (pathname === "/api/select") {
+    if (pathname === "/api/__warming") {
+      state.warming = url.searchParams.get("value") === "1";
+      response.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+      return response.end(JSON.stringify({ ok: true, data: { warming: state.warming } }));
+    }
+    if (pathname === "/api/__requests") {
+      response.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+      return response.end(JSON.stringify({ ok: true, data: requests }));
+    }
+    if (pathname === "/api/connect" || pathname === "/api/games/launch" || pathname === "/api/disconnect" || pathname === "/api/select") {
       const chunks = [];
       for await (const chunk of request) chunks.push(chunk);
-      try {
-        const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
-        state.selectedNode = String(body.node || "");
+      let body = {};
+      try { body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}"); } catch {}
+      requests.push({ path: pathname, body });
+      if (pathname === "/api/connect") {
+        // 建连后进入「按游戏加速」状态，后续轮询能拿到 connected。
+        currentScenario = "game";
+        state.activeGameId = String(body.gameId || "");
+      } else if (pathname === "/api/disconnect") {
+        currentScenario = "idle";
+        state.activeGameId = "";
+      } else if (pathname === "/api/select") {
         // 选了具体节点就锁定；选「自动选择」（空值）就解锁，和真实后端语义一致。
+        state.selectedNode = String(body.node || "");
         state.pinned = Boolean(state.selectedNode);
-      } catch {}
+      }
       response.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
-      return response.end(JSON.stringify({ ok: true, data: status(currentScenario, state) }));
+      return response.end(JSON.stringify({ ok: true, data: pathname === "/api/games/launch" ? { path: "C:/Games/" + body.id } : status(currentScenario, state) }));
     }
     if (pathname === "/api/settings") {
       const chunks = [];

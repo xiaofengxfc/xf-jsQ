@@ -358,6 +358,7 @@ object AppController {
                     prefs.selectedNode = best
                     if (connected) runCatching { MihomoManager.select("GAME", best) }
                     log("自动选路: " + (from ?: "初始") + " → " + best + " (" + (latencies[best]?.avg ?: 0) + "ms)", "switch")
+                    syncNotificationNode()
                 }
             }
             lastTestAt = System.currentTimeMillis()
@@ -417,7 +418,9 @@ object AppController {
 
     fun onAppBackground() {
         appVisible = false
-        stopAutoLoop()
+        // 已连接时不能停：用户切到游戏后仍在加速，后台也要按间隔测速并自动切节点（G2）。
+        // 未连接时后台本来就不测速（见 startAutoLoop 里的判断），停掉循环省电。
+        if (!connected) stopAutoLoop()
     }
 
     private fun tcpPing(host: String, port: Int): Int? {
@@ -462,6 +465,8 @@ object AppController {
             prefs.selectedNode = selected ?: ""
             if (selected != null) runCatching { MihomoManager.select("GAME", selected!!) }
             log((if (activeScope == "game") "游戏加速已连接: " else "全局加速已连接: ") + (selected ?: "自动选择"))
+            // 入口可能来自磁贴或通知拉起，没有界面也要开始周期测速与自动选路（G2）。
+            startAutoLoop()
         } catch (error: Exception) {
             stopTunnel()
             connected = false
@@ -562,6 +567,8 @@ object AppController {
             connected = false
             connecting = false
             activeScope = "global"
+            // 断开后不再需要后台测速；界面在前台时保留循环继续刷新延迟。
+            if (!appVisible) stopAutoLoop()
             log("加速已断开")
         }
     }
@@ -582,7 +589,13 @@ object AppController {
             if (connected) MihomoManager.select("GAME", node.name)
             log("已选择节点: " + node.name)
         }
+        syncNotificationNode()
         return statusJson()
+    }
+
+    /** 通知栏与磁贴上的「当前节点」要跟着变化（G3）。 */
+    private fun syncNotificationNode() {
+        try { MihomoVpnService.updateNode(selected) } catch (_: Exception) {}
     }
 
     /** 内置游戏库（含是否已安装），供游戏页直接展示。 */

@@ -4,6 +4,7 @@ import {
   escapeHtml, formatLatency, latencyTone, categoriesOf, filterGames, selectGame,
   accelerateScope, acceleratingGameId, isAccelerating, nodeSignature, bestNode,
   railItemHtml, gridItemHtml, rowItemHtml, pickRowHtml, pickListHtml, isAutoMode, exitNodeName,
+  needsAccelerateBeforeLaunch,
   formatDuration, formatLoss, sparklinePoints, networkLabel,
 } from "../shared/game-library.js";
 
@@ -81,6 +82,15 @@ test("按游戏加速时只认那一个游戏", () => {
   const desktop = { connected: true, activeGame: { id: "lol" } };
   assert.equal(isAccelerating(desktop, "lol"), true);
   assert.equal(isAccelerating(desktop, "cs2"), false);
+});
+
+test("G1 回归：开始游戏时未加速要先建连，已加速只启动游戏", () => {
+  assert.equal(needsAccelerateBeforeLaunch(null), true, "状态未知时按需要衔接处理");
+  assert.equal(needsAccelerateBeforeLaunch({ connected: false }), true, "未加速时点开始游戏要先建连");
+  assert.equal(needsAccelerateBeforeLaunch({ connected: false, subscription: { count: 12 } }), true);
+  // 已经加速时不论游戏分流还是全局代理，都只启动游戏，不改变当前加速范围。
+  assert.equal(needsAccelerateBeforeLaunch({ connected: true, scope: "game", activeGame: { id: "cs2" } }), false);
+  assert.equal(needsAccelerateBeforeLaunch({ connected: true, scope: "global", globalProxy: true }), false);
 });
 
 test("nodeSignature 区分不同节点列表", () => {

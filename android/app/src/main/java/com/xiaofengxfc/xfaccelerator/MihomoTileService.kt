@@ -43,10 +43,15 @@ class MihomoTileService : TileService() {
 
     private val stateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action != MihomoVpnService.ACTION_STATE) return
-            pending = null
-            attempt++
-            render()
+            when (intent?.action) {
+                // 自动/手动换了节点：只刷新副标题，不动进行中的点按状态（G3）。
+                MihomoVpnService.ACTION_NODE -> render()
+                MihomoVpnService.ACTION_STATE -> {
+                    pending = null
+                    attempt++
+                    render()
+                }
+            }
         }
     }
 
@@ -65,7 +70,10 @@ class MihomoTileService : TileService() {
                 ContextCompat.registerReceiver(
                     this,
                     stateReceiver,
-                    IntentFilter(MihomoVpnService.ACTION_STATE),
+                    IntentFilter().apply {
+                        addAction(MihomoVpnService.ACTION_STATE)
+                        addAction(MihomoVpnService.ACTION_NODE)
+                    },
                     ContextCompat.RECEIVER_NOT_EXPORTED
                 )
                 receiving = true

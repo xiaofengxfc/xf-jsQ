@@ -337,6 +337,7 @@ export class AcceleratorApp {
     this.lastError = null;
     try {
       await this.ensureTestCore();
+      const coreAtStart = this.core.startedAt;
       const samples = Number(options.samples) || Number(this.settings.samples) || 3;
       const results = await measureAll(this.core, targets, {
         url: this.settings.testUrl,
@@ -344,6 +345,12 @@ export class AcceleratorApp {
         timeout: 5000,
         concurrency: 4,
       });
+      // 预热/后台测速途中用户点了「开始加速」会重启内核，这一轮往返全部作废。
+      // 不丢掉的话会把所有节点延迟刷成 "--"，还会用空结果参与自动选路。
+      if (this.core.startedAt !== coreAtStart) {
+        this.log("测速期间内核重新加载，本轮结果作废");
+        return [];
+      }
       // TCP 握手单独放在展示字段里，并且不阻塞选路：它只说明"到接入机房有多近"，
       // 同一机场多个节点常共用 CDN 入口，握手时间几乎相同，不能用来比较线路好坏。
       await Promise.all(results.map(async (result) => {
