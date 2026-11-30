@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { detectGame, gameProfile, getGame, GAMES, validateGamePath } from "../src/games.js";
+import { detectGame, gameProfile, getGame, GAMES, registryKeywords, validateGamePath } from "../src/games.js";
 
 test("游戏库包含 Steam 与主流游戏", () => {
   assert.ok(GAMES.length >= 12);
@@ -28,6 +28,16 @@ test("Steam 与游戏 profile 包含进程和域名", () => {
   const cs2 = gameProfile("cs2");
   assert.deepEqual(cs2.processes, ["cs2.exe"]);
   assert.deepEqual(cs2.domains, []);
+});
+
+test("注册表关键词：清单没写 keywords 时用游戏名和路径线索兜底", () => {
+  const cs2 = registryKeywords(getGame("cs2"));
+  assert.ok(cs2.includes("CS2"));
+  assert.ok(cs2.includes("Counter-Strike Global Offensive"));
+  const explicit = registryKeywords({ name: "x", keywords: ["League"], pathHints: ["Riot Games/League of Legends"] });
+  assert.deepEqual(explicit, ["League"], "显式 keywords 优先");
+  assert.deepEqual(registryKeywords(null), []);
+  assert.deepEqual(registryKeywords({ name: "x", pathHints: [] }), [], "过短的名字不参与匹配");
 });
 
 test("手动保存的游戏路径优先使用", () => {

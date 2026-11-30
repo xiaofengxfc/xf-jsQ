@@ -59,16 +59,17 @@
 - 不动 `/proxy`、`/settings` 两个页面的外观与交互（只允许复用新增的公共样式变量）。
 - 不引入构建工具、框架或新依赖。
 
-## 4. Bug 清单
+## 4. Bug 清单（已修）
 
-排查中：读代码 + 复现 + 跑测试，逐条记录「现象 / 原因 / 修法」，最终结果写回本文档与提交信息。
+| # | 现象 | 原因 | 修法 |
+| --- | --- | --- | --- |
+| 1 | 电脑端加速 A 游戏后再点选 B，全屏加速页和「加速中」悬浮条显示成 B | renderAccelScreen 用 state.selectedId 取游戏，没看正在加速的是谁 | 改用共享的 acceleratingGameId(status) |
+| 2 | 电脑端每 2.5 秒轮询都重建左栏，悬停/点击态闪断、图标反复加载 | renderGames() 无条件重写 innerHTML | 先比内容签名，没变就跳过重建 |
+| 3 | 手机端点「刷新」后列表可能不更新（增删游戏但数量没变时） | 刷新清的是 dataset.signature，列表判据却是 dataset.key | 统一用 dataset.key |
+| 4 | 手机端遗留的复选框逻辑一旦被调用会清空加速列表 | toggleGame / saveGames 还在读已删除的 #gameList input[type=checkbox] | 删除死代码 |
+| 5 | 注册表探测从未生效，非 Steam 安装的游戏只能靠常见路径猜 | findInRegistry 读 game.keywords，但 GAMES 里没有这个字段 | registryKeywords() 用游戏名和 pathHints 目录名兜底，并补测试 |
 
-已知可疑点（待复现确认）：
-
-1. 电脑端已加速 A 游戏时，在列表里点选 B 游戏，全屏加速页会显示 B 的图标和名称（应为正在加速的 A）。
-2. 电脑端每 2.5s 轮询都会整块重建游戏列表 DOM，导致悬停/点击态闪断、图标重载。
-3. 两端「加速中」判定不一致：电脑端只看 `activeGame`，未校验 `globalProxy`；手机端已修（F3）。
-4. 手机端选中游戏后立即写 `gamePackages`，连续点选存在竞态，可能把上一次的选择写回。
+另外把「某个游戏是否正在加速」的判定收敛到 shared/game-library.js（accelerateScope / acceleratingGameId），避免两端各写一套、改一处漏一处。
 
 ## 5. 测试与验收
 

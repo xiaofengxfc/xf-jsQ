@@ -75,7 +75,11 @@ Windows 端使用 electron-updater 的 GitHub provider；Android 端直接请求
 
 ## 游戏列表
 
-首批游戏清单在 `src/games.js` 的 `GAMES` 数组里，新增游戏只需要加一个条目（名称、进程名、exe 名、Steam 文件夹或常见路径）。Steam 平台本身作为"Steam 平台"条目，加速的是 Steam 客户端，不是单个游戏。
+游戏库界面按 biubiu 加速器的布局做：电脑端是「左侧竖排游戏栏 + 右侧游戏大图舞台」，手机端是「搜索 + 分类胶囊 + 四列图标栅格 + 底部加速条」，配色从 biubiu 的暗色换成本项目的白色主题。加速后两端都进入同一个白色全屏加速页（游戏大图、节点与延迟、结束加速/开始游戏）。
+
+游戏清单在 `src/games.js` 的 `GAMES` 数组里，新增游戏只需要加一个条目（名称、进程名、exe 名、Steam 文件夹或常见路径）。Steam 平台本身作为"Steam 平台"条目，加速的是 Steam 客户端，不是单个游戏。
+
+两端的列表渲染、筛选和「加速中」判定共用 `shared/` 下的模块（手机端用 `npm run sync-shared` 同步副本，`npm test` 会检查副本有没有漂移）。
 
 ## 测速与选路原理
 
@@ -105,6 +109,10 @@ public/index.html    游戏库主页
 public/settings.html 设置页（节点控制台）
 public/home.js       主页交互
 public/app.js        设置页交互
+shared/              两端共用的游戏库与 API 模块（唯一源）
+scripts/sync-shared.mjs      把 shared/ 同步到手机端 assets
+scripts/preview-server.mjs   假数据预览服务（只用来调界面/截图）
+scripts/capture.ps1          Edge 无头截图
 src/games.js         游戏清单、路径探测、启动
 src/steam.js         Steam 路径识别
 src/protocols.js     节点 URI 解析
@@ -134,6 +142,14 @@ test/                单元测试
 | POST | `/api/select` | `{ "node": "..." }` 手动选节点，空字符串恢复自动 |
 | POST | `/api/disconnect` | 断开并恢复系统代理 |
 | GET | `/api/config` | 查看生成的 mihomo 配置（脱敏） |
+
+## 界面预览与截图
+
+预览服务只用假数据，不启动 mihomo 内核，适合调样式和出对照截图。
+
+    node scripts/preview-server.mjs --run --mode android --port 5181
+    node scripts/preview-server.mjs --run --mode desktop --port 5182
+    powershell -ExecutionPolicy Bypass -File scripts/capture.ps1 -Url "http://127.0.0.1:5181/frame?w=390&h=900&src=/%3Ftab%3Dgames" -Out shots/android.png
 
 ## 测试
 

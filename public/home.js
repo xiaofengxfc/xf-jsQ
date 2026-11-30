@@ -234,6 +234,9 @@ function selectGameById(id) {
   state.selectedId = id;
   localStorage.setItem("xf.selectedGame", id);
   render();
+  // 选中的游戏可能在左栏滚动区外，滚进来但不改动页面整体滚动。
+  const item = document.querySelector('.rail-item.selected');
+  if (item) item.scrollIntoView({ block: "nearest" });
 }
 
 function openPathModal(game, action) {

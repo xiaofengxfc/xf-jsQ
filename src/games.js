@@ -121,11 +121,22 @@ Get-ItemProperty -Path $paths -ErrorAction SilentlyContinue |
   return items;
 }
 
+/** 注册表匹配关键词：清单里没写 keywords 时，用游戏名和路径线索的目录名兜底。 */
+export function registryKeywords(game) {
+  if (!game) return [];
+  const explicit = Array.isArray(game.keywords) ? game.keywords.filter(Boolean).map(String) : [];
+  if (explicit.length) return explicit;
+  const hints = (game.pathHints || []).map((hint) => path.basename(String(hint)));
+  return [game.name, ...hints].filter((item) => item && item.length >= 2);
+}
+
 function findInRegistry(game) {
-  if (!game.keywords || !game.keywords.length) return null;
+  // 以前这里直接读 game.keywords，但清单里从来没有这个字段，注册表探测等于没跑。
+  const keywords = registryKeywords(game);
+  if (!keywords.length) return null;
   for (const item of registryPrograms()) {
     const name = String(item.DisplayName || "").toLowerCase();
-    if (!game.keywords.some((keyword) => name.includes(keyword.toLowerCase()))) continue;
+    if (!keywords.some((keyword) => name.includes(keyword.toLowerCase()))) continue;
     const candidates = [item.InstallLocation];
     if (item.DisplayIcon) candidates.push(String(item.DisplayIcon).replace(/,\d+$/, "").replace(/^"|"$/g, ""));
     for (const candidate of candidates) {
