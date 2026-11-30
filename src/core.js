@@ -189,8 +189,18 @@ export class MihomoCore {
     // 上一次异常退出可能留下没被回收的内核进程：它占着端口，新内核就会绑定失败，
     // 而对外只表现为"等待 API 超时"，用户看到的则是连上了却打不开网页。
     const survivors = await this.reapStaleCores();
+    // DNS 端口被占用时换一个，不必因此让整个连接失败。
+    if (config.dns) {
+      const wanted = Number(String(config.dns.listen || "").split(":")[1]) || 1053;
+      const free = this.pickFreePort([wanted, 1054, 1055, 1056, 1057, 1058]);
+      if (free !== wanted) {
+        const host = String(config.dns.listen || "").split(":")[0] || "127.0.0.1";
+        config.dns.listen = host + ":" + free;
+        this.pushLog("DNS 端口 " + wanted + " 被占用，改用 " + free, "info");
+      }
+    }
     const mixed = Number(config["mixed-port"]) || 0;
-    const busy = this.busyPorts([mixed, this.controlPortOf(config), 1053]);
+    const busy = this.busyPorts([mixed, this.controlPortOf(config)]);
     if (busy.length) {
       const reason = survivors.length
         ? "上一次用管理员权限启动的内核还在占用 " + busy.join("、") + "，请用「管理员启动」重新打开控制台，或在任务管理器结束 mihomo.exe"
@@ -237,6 +247,14 @@ export class MihomoCore {
 
   controlPortOf(config) {
     return Number(String(config["external-controller"] || "").split(":")[1]) || 9090;
+  }
+
+  pickFreePort(candidates) {
+    for (const port of candidates) {
+      const count = this.busyPorts([port]).length;
+      if (!count) return port;
+    }
+    return candidates[candidates.length - 1];
   }
 
   busyPorts(ports) {

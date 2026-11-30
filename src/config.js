@@ -15,9 +15,11 @@ const PRIVATE_RULES = [
 ];
 
 function buildDns(settings, tunEnabled) {
+  // DNS 端口可被上一轮残留的内核占用，这里允许指定，用 0.0.0.0 只在 TUN 时需要。
+  const dnsPort = Number(settings.dnsPort) || 1053;
   return {
     enable: true,
-    listen: tunEnabled ? "0.0.0.0:1053" : "127.0.0.1:1053",
+    listen: tunEnabled ? "0.0.0.0:" + dnsPort : "127.0.0.1:" + dnsPort,
     ipv6: false,
     "enhanced-mode": tunEnabled ? "fake-ip" : "redir-host",
     "fake-ip-range": "198.18.0.1/16",
