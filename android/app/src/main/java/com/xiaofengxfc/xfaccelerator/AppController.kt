@@ -429,7 +429,9 @@ object AppController {
         lastError = null
         try {
             if (nodes.isEmpty()) throw IllegalStateException("还没有导入节点订阅")
-            if (selected.isNullOrBlank()) selected = bestNode() ?: nodes.first().name
+            // 没测速时 bestNode() 是空的，直接退回第一个节点，连接不该依赖测速结果。
+            if (selected.isNullOrBlank()) selected = bestNode() ?: nodes.firstOrNull()?.name
+            if (selected.isNullOrBlank()) throw IllegalStateException("没有可用节点，请先导入订阅")
             // mihomo 只负责本地 SOCKS/HTTP 代理；TUN 转发交给 tun2socks。
             val config = MihomoConfig.build(nodes, prefs, 0, MihomoManager.newSecret(), prefs.testUrl)
             MihomoManager.start(config, 0)

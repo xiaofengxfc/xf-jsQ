@@ -82,8 +82,10 @@ button { border: 0; }
   box-shadow: inset 0 0 0 10px rgba(255,255,255,.1), 0 20px 44px rgba(14,159,110,.32);
 }
 .vpn-circle.busy { opacity: .82; }
-.vpn-circle .power { width: 54px; height: 54px; margin-top: 20px; }
-.vpn-circle .vpn-label { position: absolute; left: 0; right: 0; bottom: 44px; font-size: 12px; font-weight: 600; letter-spacing: .02em; }
+/* 圆圈内图标与文案作为整体垂直居中，避免"点击连接"贴到底部显得没对齐 */
+.vpn-circle { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; }
+.vpn-circle .power { width: 54px; height: 54px; margin: 0; }
+.vpn-circle .vpn-label { position: static; font-size: 13px; font-weight: 600; letter-spacing: .02em; }
 .orbit { position: absolute; border-radius: 50%; border: 1px dashed rgba(37,99,235,.16); pointer-events: none; }
 .orbit-a { inset: -16px; animation: spin 24s linear infinite; }
 .orbit-b { inset: -32px; border-color: rgba(37,99,235,.09); animation: spin 38s linear infinite reverse; }

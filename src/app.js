@@ -172,7 +172,7 @@ export class AcceleratorApp {
         uptime,
       },
       connected: this.connected,
-      selected: this.selected,
+      selected: this.selected || (this.connected ? this.fastestNodeName() : null),
       activeGame: this.activeGame,
       globalProxy: this.globalProxy,
       mode: this.settings.mode,
@@ -196,6 +196,15 @@ export class AcceleratorApp {
       lastError: this.lastError,
       logs: this.logs(80),
     };
+  }
+
+  fastestNodeName() {
+    let best = null;
+    for (const [name, item] of this.latencies) {
+      if (item?.avg == null) continue;
+      if (!best || item.avg < best.avg) best = { name, avg: item.avg };
+    }
+    return best?.name || null;
   }
 
   logs(limit = 200) {
@@ -380,9 +389,12 @@ export class AcceleratorApp {
   }
 
   async connect(options = {}) {
-    if (this.busy) throw new Error("有任务正在进行，请稍后");
-    if (this.warming) throw new Error("正在自动选择节点，请稍候几秒再试");
+    // 连接不依赖测速结果：启动预热或后台测速正在跑时也要能连上，
+    // 否则"还没测速就点加速"会直接被拒绝。
+    if (this.busy && this.busy !== "test") throw new Error("有任务正在进行，请稍后");
     if (!this.nodes.length) throw new Error("请先导入订阅");
+    if (this.warming) this.warming = false;
+    this.busy = "connect";
     const mode = options.mode === "tun" ? "tun" : "system";
     const game = options.gameId ? getGame(options.gameId) : options.profile === "steam" ? getGame("steam") : null;
     const profile = game ? gameProfile(game.id) : null;
@@ -396,11 +408,18 @@ export class AcceleratorApp {
     try {
       const config = this.buildConfig(mode, [], profile, globalProxy);
       await this.core.start(config, { mode });
+      // 没测速时没有任何延迟数据，selected 可能为空；AUTO 组仍会由内核自己选，不需要测速。
       const target = options.node && this.nodes.some((node) => node.name === options.node) ? options.node : "AUTO";
       await this.core.select("GAME", target);
+      // 内核可能因为端口占用换了端口，系统代理必须指向实际在用的那个。
+      const actualMixedPort = this.core.mixedPort || Number(this.settings.mixedPort) || 7890;
+      if (actualMixedPort !== Number(this.settings.mixedPort)) {
+        this.settings.mixedPort = actualMixedPort;
+        this.log("本地代理端口已调整为 " + actualMixedPort);
+      }
       if (mode === "system") {
         backupSystemProxy(DATA_DIR);
-        setSystemProxy("127.0.0.1:" + (Number(this.settings.mixedPort) || 7890));
+        setSystemProxy("127.0.0.1:" + actualMixedPort);
       } else {
         clearSystemProxy(DATA_DIR);
       }

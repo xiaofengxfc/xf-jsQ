@@ -199,17 +199,25 @@ export class MihomoCore {
         this.pushLog("DNS 端口 " + wanted + " 被占用，改用 " + free, "info");
       }
     }
-    const mixed = Number(config["mixed-port"]) || 0;
-    const busy = this.busyPorts([mixed, this.controlPortOf(config)]);
+    const mixedWanted = Number(config["mixed-port"]) || 7890;
+    const controlWanted = this.controlPortOf(config);
+    const busy = this.busyPorts([mixedWanted, controlWanted]);
     if (busy.length) {
-      const reason = survivors.length
-        ? "上一次用管理员权限启动的内核还在占用 " + busy.join("、") + "，请用「管理员启动」重新打开控制台，或在任务管理器结束 mihomo.exe"
-        : "本地端口被占用: " + busy.join("、") + "，请关闭占用该端口的程序后重试";
-      const error = new Error(reason);
-      error.code = survivors.length ? "STALE_CORE_ELEVATED" : "PORT_IN_USE";
-      throw error;
+      // 端口被占（常见于上次异常退出留下的内核）时自动换端口，
+      // 拦住用户连接只会让"系统代理/加速"看起来彻底不可用。
+      if (busy.includes(mixedWanted)) {
+        const free = this.pickFreePort([mixedWanted, 7891, 7892, 7893, 7894, 7895, 27890, 27891]);
+        config["mixed-port"] = free;
+        this.pushLog("代理端口 " + mixedWanted + " 被占用，改用 " + free, "info");
+      }
+      if (busy.includes(controlWanted)) {
+        const free = this.pickFreePort([controlWanted, 9091, 9092, 9093, 9094, 29090, 29091]);
+        config["external-controller"] = "127.0.0.1:" + free;
+        this.pushLog("控制端口 " + controlWanted + " 被占用，改用 " + free, "info");
+      }
     }
     this.port = Number(config["external-controller"]?.split(":")[1]) || 9090;
+    this.mixedPort = Number(config["mixed-port"]) || 7890;
     this.secret = config.secret || "";
     this.mode = options.mode || "system";
     this.configPath = path.join(this.dataDir, "config.yaml");
