@@ -305,7 +305,8 @@ function parseSocks(uri, name) {
     address = main.slice(at + 1);
   }
   const { host, port } = splitHostPort(address);
-  const proxy = { name, type: scheme === "socks" ? "socks5" : scheme, server: host, port, udp: true };
+  const type = scheme === "socks" ? "socks5" : scheme === "https" ? "http" : scheme;
+  const proxy = { name, type, server: host, port, udp: type === "socks5" };
   if (username) proxy.username = username;
   if (password) proxy.password = password;
   return { type: proxy.type, server: host, port, proxy };
@@ -323,10 +324,57 @@ const PARSERS = {
   socks5: parseSocks,
   socks: parseSocks,
   http: parseSocks,
+  // mihomo 没有 "https" 这个代理类型，写成 https 会让整份配置加载失败；HTTPS 代理按 http 处理。
   https: parseSocks,
 };
 
 export const SUPPORTED_PROTOCOLS = Object.keys(PARSERS);
+
+// mihomo 认的代理类型。配置里只要混进一个不认识的类型，mihomo 会整份配置校验失败，
+// 表现就是"所有协议忽然都不能用"，所以入库前必须逐条过滤，并给出可读的原因。
+const MIHOMO_PROXY_TYPES = new Set([
+  "ss", "ssr", "vmess", "vless", "trojan", "hysteria", "hysteria2", "tuic",
+  "socks5", "http", "wireguard", "snell", "anytls", "ssh",
+]);
+
+function b64ByteLength(value) {
+  const clean = String(value || "").replace(/=+$/, "").replace(/-/g, "+").replace(/_/g, "/");
+  return Math.floor((clean.length * 3) / 4);
+}
+
+/**
+ * 校验并清洗一条代理配置。返回 { proxy } 或 { error }。
+ * 校验依据是 mihomo 自身的加载规则，宁可丢弃单个坏节点，也不能让整份配置起不来。
+ */
+export function sanitizeProxy(proxy) {
+  if (!proxy || typeof proxy !== "object") return { error: "节点配置为空" };
+  let type = String(proxy.type || "").trim().toLowerCase();
+  // Clash 订阅里偶尔出现 "https" 类型，mihomo 没有这个名字，按 http + TLS 处理。
+  const fromHttps = type === "https";
+  if (fromHttps) type = "http";
+  if (!MIHOMO_PROXY_TYPES.has(type)) return { error: "不支持的协议类型: " + (type || "未知") };
+  if (!proxy.server) return { error: "缺少服务器地址" };
+  if (!Number.isFinite(Number(proxy.port)) || Number(proxy.port) <= 0) return { error: "端口无效" };
+  const out = { ...proxy, type };
+  if (fromHttps) out.tls = true;
+
+  if (type === "vless" && out["reality-opts"]) {
+    const opts = out["reality-opts"] || {};
+    const publicKey = String(opts["public-key"] || "").trim();
+    // REALITY 公钥必须是 32 字节的 base64url，长度不对时 mihomo 会直接拒绝整份配置。
+    if (b64ByteLength(publicKey) !== 32) return { error: "REALITY public-key 无效（需要 32 字节 base64）" };
+    out["reality-opts"] = { ...opts, "public-key": publicKey };
+    if (!out.flow) out.flow = "xtls-rprx-vision";
+    out.tls = true;
+  }
+  if (out["ws-opts"]?.path && !String(out["ws-opts"].path).startsWith("/")) {
+    out["ws-opts"] = { ...out["ws-opts"], path: "/" + out["ws-opts"].path };
+  }
+  if (out.alpn && !Array.isArray(out.alpn)) {
+    out.alpn = String(out.alpn).split(",").map((item) => item.trim()).filter(Boolean);
+  }
+  return { proxy: out };
+}
 
 export function parseNodeUri(uri, index = 0) {
   const trimmed = String(uri || "").trim();
@@ -338,15 +386,17 @@ export function parseNodeUri(uri, index = 0) {
   const { body, name } = splitName(trimmed);
   const parsed = parser(body, name);
   const displayName = (name || "").trim() || (parsed.defaultName || "").trim() || (parsed.type + "-" + parsed.server + ":" + parsed.port);
+  const checked = sanitizeProxy({ ...parsed.proxy, name: displayName });
+  if (checked.error) throw new ProtocolError(checked.error + "（" + displayName + "）", trimmed);
   return {
     id: "n" + (index + 1),
     name: displayName,
-    type: parsed.type,
+    type: checked.proxy.type,
     server: parsed.server,
     port: Number(parsed.port),
     uri: trimmed,
     origin: "uri",
-    proxy: { ...parsed.proxy, name: displayName },
+    proxy: checked.proxy,
   };
 }
 
@@ -362,4 +412,23 @@ export function proxyFromClash(proxy, index = 0) {
     origin: "clash",
     proxy: { ...proxy, name },
   };
+}
+
+/**
+ * 从 Clash 订阅里筛出能用的节点：保留顺序、跳过核不认识的条目并记录原因，
+ * 避免一个坏节点拖垮整份订阅。
+ */
+export function filterClashProxies(proxies, startIndex = 0) {
+  const nodes = [];
+  const errors = [];
+  for (const proxy of proxies) {
+    if (!proxy || !proxy.name || !proxy.type || !proxy.server) continue;
+    const checked = sanitizeProxy(proxy);
+    if (checked.error) {
+      errors.push({ name: String(proxy.name), message: checked.error });
+      continue;
+    }
+    nodes.push(proxyFromClash(checked.proxy, startIndex + nodes.length));
+  }
+  return { nodes, errors };
 }

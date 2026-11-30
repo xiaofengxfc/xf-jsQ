@@ -1,4 +1,5 @@
 import YAML from "yaml";
+import { sanitizeProxy } from "./protocols.js";
 
 const PRIVATE_RULES = [
   "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
@@ -71,6 +72,26 @@ export function buildMihomoConfig(options) {
     settings = {},
   } = options;
   if (!Array.isArray(nodes) || nodes.length === 0) throw new Error("没有可用节点，无法生成配置");
+  // 兜底清洗：老缓存里可能留着内核不认的代理，混进去会让整份配置校验失败。
+  const usable = [];
+  const rejected = [];
+  for (const node of nodes) {
+    const checked = sanitizeProxy(node.proxy);
+    if (checked.error) {
+      rejected.push({ name: node.name, message: checked.error });
+      continue;
+    }
+    usable.push({ ...node, proxy: checked.proxy });
+  }
+  if (!usable.length) throw new Error("没有可用节点，全部被内核拒绝:" + rejected.map((item) => item.name + "(" + item.message + ")").join("；"));
+  const config = buildConfigWith(usable, { mode, testUrl, settings });
+  // 把被丢弃的节点挂到配置对象上，调用方可以据此写日志/提示，不必重复计算。
+  Object.defineProperty(config, "rejectedNodes", { value: rejected, enumerable: false });
+  return config;
+}
+
+function buildConfigWith(nodes, options) {
+  const { mode = "system", testUrl = "https://www.gstatic.com/generate_204", settings = {} } = options;
   const names = nodes.map((node) => node.name);
   const tunEnabled = mode === "tun";
   const controlPort = Number(settings.controlPort) || 9090;
@@ -102,12 +123,15 @@ export function buildMihomoConfig(options) {
     proxies: nodes.map((node) => node.proxy),
     "proxy-groups": [
       {
+        // AUTO 只作为"没有手动选节点"时的兜底分组。lazy=true 让内核在自己的测速之外
+        // 不再周期性轰炸全部节点：对 Hysteria2/TUIC 这类 UDP 协议，频繁并发探测会造成
+        // 明显掉线和延迟抖动，游戏里就表现为卡顿、掉线。
         name: "AUTO",
         type: "url-test",
         url: testUrl,
-        interval: Number(settings.urlTestInterval) || 300,
+        interval: Math.max(300, Number(settings.urlTestInterval) || 600),
         tolerance: Number(settings.tolerance) || 30,
-        lazy: false,
+        lazy: true,
         proxies: names,
       },
       {

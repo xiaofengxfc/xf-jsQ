@@ -1,5 +1,5 @@
 import YAML from "yaml";
-import { ProtocolError, decodeBase64, parseNodeUri, proxyFromClash } from "./protocols.js";
+import { ProtocolError, decodeBase64, filterClashProxies, parseNodeUri } from "./protocols.js";
 
 function looksLikeClashYaml(text) {
   return /^\s*(proxies|proxy-groups|mixed-port|port|socks-port|proxy-providers)\s*:/m.test(text);
@@ -30,9 +30,10 @@ export function parseSubscription(content, options = {}) {
     if (!Array.isArray(document?.proxies) || document.proxies.length === 0) {
       throw new Error("Clash 订阅中没有可用的 proxies 节点");
     }
-    nodes = document.proxies
-      .filter((proxy) => proxy && proxy.name && proxy.type && proxy.server)
-      .map((proxy, index) => proxyFromClash(proxy, index));
+    // 先按 mihomo 的加载规则清洗：一条不认识的类型或无效 REALITY 公钥会让整份配置起不来。
+    const filtered = filterClashProxies(document.proxies);
+    nodes = filtered.nodes;
+    for (const item of filtered.errors) errors.push({ line: item.name, message: item.message });
   } else {
     let payload = text;
     if (!payload.includes("://")) {
