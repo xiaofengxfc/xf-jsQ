@@ -1,4 +1,4 @@
-<!-- deep-ptc:project-cards v1 next=R1,F14,Q1,T3 -->
+<!-- deep-ptc:project-cards v1 next=R1,F14,Q1,T4 -->
 # Project cards
 
 > Maintained by Deep PTC in DeepSeek Harness: edit in a Deep PTC conversation, view 特点卡片 / Project cards.
@@ -23,7 +23,8 @@
 
 
 ## Completed tasks / 已完成任务
-<!-- card id=tasks kind=tasks rev=2 updated=2026-11-30T19:01:22.105Z -->
+<!-- card id=tasks kind=tasks rev=3 updated=2026-11-30T19:13:59.125Z -->
 
 - **T1** [done] 修复电脑端打开程序不能直接加速的问题 — 修复电脑端打开程序不能直接加速、手机端后台不自动选路、通知栏不更新节点三项，预览与真机验证通过 (12/01)
 - **T2** [done] 修复电脑端不能选择节点的 bug — 修复电脑端测速未完成（预热）时无法选择节点：节点按钮不再被 warming 禁用，游戏页/加速页/代理页均可选，锁定与解锁规则不变 (12/01)
+- **T3** [done] 打包新的电脑端与手机端客户端，更新版本号并推送 release — 发布 v0.4.2：版本号升至 0.4.2，Windows 安装包与 Android APK 本地构建通过，tag 推送后 CI 构建并发布 GitHub Release（5 个产物全部上传） (12/01)
