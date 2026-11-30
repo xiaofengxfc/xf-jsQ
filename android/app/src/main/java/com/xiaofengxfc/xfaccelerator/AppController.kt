@@ -38,6 +38,12 @@ object AppController {
     @Volatile var coreVersion: String? = null
         private set
 
+    @Volatile var lastTestAt: Long = 0L
+        private set
+    @Volatile private var testing = false
+    @Volatile private var appVisible = false
+    private var autoLoop: Thread? = null
+
     private val logs = ArrayList<LogEntry>()
     private val executor = Executors.newFixedThreadPool(4)
     private var tunnelPid = 0
@@ -128,6 +134,11 @@ object AppController {
                 "settings",
                 JSONObject()
                     .put("autoSelect", prefs.autoSelect)
+                    .put("autoInterval", prefs.autoInterval)
+                    .put("accelScope", prefs.accelScope)
+                    .put("gamePackages", GameScanner.selected(appContext, prefs))
+                    .put("pinned", prefs.pinnedNode)
+                    .put("lastTestAt", lastTestAt)
                     .put("mixedPort", MihomoManager.mixedPort())
                     .put("controlPort", MihomoManager.controlPort())
                     .put("githubToken", if (prefs.githubToken.isBlank()) "" else "***")
@@ -169,6 +180,7 @@ object AppController {
             prefs.selectedNode = ""
             prefs.subscriptionUrl = url
             NodeStore.save(appContext, nodes, subscription)
+            startAutoLoop()
             log("订阅导入成功: " + result.nodes.size + " 个节点 (" + result.format + ")" + if (result.errors.isNotEmpty()) "，" + result.errors.size + " 条解析失败" else "")
             return statusJson()
         } catch (error: Exception) {
@@ -195,40 +207,94 @@ object AppController {
             setBusy("test")
         }
         lastError = null
+        if (quiet && testing) return statusJson()
+        testing = true
         try {
             if (nodes.isEmpty()) throw IllegalStateException("请先导入订阅")
             if (!connected) ensureTestCore()
             val tasks = nodes.map { node ->
                 executor.submit {
                     try {
+                        // 延迟只采信内核的真实往返：同一机场多个节点常共用接入 IP，
+                        // TCP 握手对所有节点几乎一样，拿它当延迟会选出走不通的线路。
                         val delay = MihomoManager.proxyDelay(node.name, prefs.testUrl, 5000)
                         latencies[node.name] = NodeLatency(delay, tcpPing(node.server, node.port))
                     } catch (_: Exception) {
-                        // 某些节点无法通过内核测延迟时，退回 TCP 握手延迟，至少给出一个可比较的值。
-                        val ping = tcpPing(node.server, node.port)
-                        if (ping != null) latencies[node.name] = NodeLatency(ping, ping) else latencies.remove(node.name)
+                        // 真实往返失败就是这条线路不可用，不能退回 TCP 握手冒充延迟。
+                        latencies.remove(node.name)
                     }
                 }
             }
             tasks.forEach { it.get() }
-            if (prefs.autoSelect && !connected) {
+            // 自动选路：未手动锁定节点时，始终切到当前可用的最低延迟节点。
+            if (prefs.autoSelect && !prefs.pinnedNode) {
                 val best = bestNode()
                 if (best != null && best != selected) {
+                    val from = selected
                     selected = best
                     prefs.selectedNode = best
-                    runCatching { MihomoManager.select("GAME", best) }
-                    log("自动选择节点: " + best + " (" + (latencies[best]?.avg ?: 0) + "ms)", "switch")
+                    if (connected) runCatching { MihomoManager.select("GAME", best) }
+                    log("自动选路: " + (from ?: "初始") + " → " + best + " (" + (latencies[best]?.avg ?: 0) + "ms)", "switch")
                 }
             }
-            log("测速完成: " + latencies.size + "/" + nodes.size + " 个节点可用")
+            lastTestAt = System.currentTimeMillis()
+            val alive = latencies.size
+            log("测速完成: " + alive + "/" + nodes.size + " 个节点可用")
             return statusJson()
         } catch (error: Exception) {
             lastError = error.message ?: error.toString()
             if (!quiet) throw error
             return statusJson()
         } finally {
+            testing = false
             if (!quiet) setBusy(null)
         }
+    }
+
+    /**
+     * 定时测速：打开应用后每隔 autoInterval 秒重测一次并刷新延迟，同时自动选路。
+     * 之前只在启动时测一次，界面上的延迟会一直停在打开应用那一刻。
+     */
+    fun startAutoLoop() {
+        // 已经在跑就不要重复开线程，否则每次回到前台都会多出一条计时器。
+        if (autoLoop?.isAlive == true) return
+        if (nodes.isEmpty()) return
+        val seconds = maxOf(15, prefs.autoInterval)
+        autoLoop = Thread {
+            try {
+                while (!Thread.currentThread().isInterrupted) {
+                    Thread.sleep(seconds * 1000L)
+                    if (testing || busy != null || nodes.isEmpty()) continue
+                    // 已连接时后台也要刷新延迟；未连接时只在界面前台才测，避免空转耗电。
+                    if (!connected && !appVisible) continue
+                    try {
+                        testNodes(quiet = true)
+                    } catch (_: Exception) {
+                    }
+                }
+            } catch (_: InterruptedException) {
+            }
+        }.apply { isDaemon = true; name = "xf-auto-loop" }
+        autoLoop?.start()
+    }
+
+    fun stopAutoLoop() {
+        autoLoop?.interrupt()
+        autoLoop = null
+    }
+
+    fun onAppForeground() {
+        appVisible = true
+        startAutoLoop()
+        // 回到前台先补一次测速，避免看到上次退出时的旧延迟。
+        Thread {
+            runCatching { Thread.sleep(600); if (!testing) testNodes(quiet = true) }
+        }.apply { isDaemon = true }.start()
+    }
+
+    fun onAppBackground() {
+        appVisible = false
+        stopAutoLoop()
     }
 
     private fun tcpPing(host: String, port: Int): Int? {
@@ -248,8 +314,9 @@ object AppController {
             try {
                 Thread.sleep(1200)
                 if (nodes.isNotEmpty() && !connected) testNodes(quiet = true)
+                startAutoLoop()
             } catch (_: Exception) {}
-        }.start()
+        }.apply { isDaemon = true }.start()
     }
 
     fun connectVpn(tunFd: Int) {
@@ -376,23 +443,51 @@ object AppController {
         if (name.isBlank()) {
             selected = null
             prefs.selectedNode = ""
+            prefs.pinnedNode = false
             if (connected) runCatching { MihomoManager.select("GAME", "AUTO") }
             log("已切换为自动选择")
         } else {
             val node = nodes.firstOrNull { it.name == name } ?: throw IllegalArgumentException("节点不存在")
             selected = node.name
             prefs.selectedNode = node.name
+            // 手动选过就锁定，自动选路不再把用户的选择抢走；点「自动」才解锁。
+            prefs.pinnedNode = true
             if (connected) MihomoManager.select("GAME", node.name)
             log("已选择节点: " + node.name)
         }
         return statusJson()
     }
 
+    fun scanGames(): JSONObject {
+        val array = GameScanner.scan(appContext)
+        log("已扫描到 " + array.length() + " 个游戏应用")
+        return JSONObject().put("games", array).put("selected", org.json.JSONArray(GameScanner.selected(appContext, prefs)))
+    }
+
     fun updateSettings(body: JSONObject): JSONObject {
+        if (body.has("accelScope")) {
+            val scope = if (body.optString("accelScope") == "selected") "selected" else "all"
+            prefs.accelScope = scope
+            if (scope == "selected" && GameScanner.selected(appContext, prefs).isEmpty()) {
+                throw IllegalStateException("请先勾选要加速的游戏")
+            }
+            log("加速范围已切换为: " + if (scope == "selected") "仅选中的游戏" else "全局加速")
+        }
+        if (body.has("gamePackages")) {
+            val array = body.optJSONArray("gamePackages") ?: org.json.JSONArray()
+            val list = ArrayList<String>()
+            for (i in 0 until array.length()) list.add(array.optString(i))
+            GameScanner.saveSelection(prefs, list)
+            log("已勾选 " + list.size + " 个游戏")
+        }
         if (body.has("autoSelect")) prefs.autoSelect = body.optBoolean("autoSelect", prefs.autoSelect)
         if (body.has("subscriptionUrl")) prefs.subscriptionUrl = body.optString("subscriptionUrl", prefs.subscriptionUrl)
         if (body.has("githubToken")) prefs.githubToken = body.optString("githubToken", prefs.githubToken)
         if (body.has("testUrl")) prefs.testUrl = body.optString("testUrl", prefs.testUrl)
+        if (body.has("autoInterval")) prefs.autoInterval = maxOf(15, body.optInt("autoInterval", prefs.autoInterval))
+        if (body.has("autoSelect")) {
+            if (prefs.autoSelect) startAutoLoop() else stopAutoLoop()
+        }
         return statusJson()
     }
 

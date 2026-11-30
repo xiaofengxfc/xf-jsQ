@@ -215,6 +215,8 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        // 回到前台开始定时测速，离开时停掉，避免后台一直发请求耗电。
+        try { AppController.onAppForeground() } catch (_: Exception) {}
         UpdateManager.attach(this)
         UpdateManager.retryPendingInstall(this)
         handleOpenUpdateIntent()
@@ -265,6 +267,7 @@ class MainActivity : Activity() {
             try { unregisterReceiver(receiver) } catch (_: Exception) {}
             receiverRegistered = false
         }
+        try { AppController.onAppBackground() } catch (_: Exception) {}
         super.onStop()
     }
 

@@ -181,3 +181,13 @@ button { border: 0; }
   opacity: 0; pointer-events: none; transition: opacity .2s, transform .2s; text-align: center;
 }
 .toast.show { opacity: 1; transform: translate(-50%, 0); }
+/* 加速范围与游戏勾选 */
+.segmented { display: flex; gap: 6px; padding: 4px; background: var(--bg); border: 1px solid var(--line); border-radius: 14px; margin: 12px 0; }
+.segmented button { flex: 1; padding: 9px 10px; border: 0; border-radius: 11px; background: transparent; color: var(--text-2); font-size: 13px; font-weight: 600; font-family: inherit; }
+.segmented button.active { background: var(--surface); color: var(--accent); box-shadow: 0 1px 2px rgba(16, 24, 40, .08); }
+.game-list { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; max-height: 320px; overflow-y: auto; }
+.game-row { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 13px; background: var(--surface); }
+.game-row input { width: 18px; height: 18px; accent-color: var(--accent); }
+.game-row span { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.game-row strong { font-size: 13px; font-weight: 600; }
+.game-row small { color: var(--muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

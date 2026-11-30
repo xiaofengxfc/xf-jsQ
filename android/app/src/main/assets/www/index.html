@@ -84,6 +84,20 @@
           <label class="switch"><input type="checkbox" id="autoSelect" /><span></span></label>
         </div>
 
+        <div class="card">
+          <div class="card-head">
+            <div><h3>加速范围</h3><p id="scopeHint">全局加速：所有应用都走加速通道</p></div>
+          </div>
+          <div class="segmented" id="scopeSwitch">
+            <button data-scope="all">全局加速</button>
+            <button data-scope="games">仅加速游戏</button>
+          </div>
+          <div class="row"><span>已勾选游戏</span><strong id="gameCount">0 个</strong></div>
+          <button class="ghost-btn wide" id="scanGames">扫描已安装游戏</button>
+          <div class="game-list" id="gameList"></div>
+          <div class="empty" id="gameEmpty" hidden>没有扫描到游戏，或当前是全局加速。</div>
+        </div>
+
         <div class="node-list" id="nodeList"></div>
         <div class="empty" id="nodeEmpty" hidden>还没有节点，先去设置导入订阅。</div>
       </section>
@@ -121,6 +135,7 @@
           <div class="row"><span>mihomo 内核</span><strong id="coreText">--</strong></div>
           <div class="row"><span>本地端口</span><strong id="portText">7890</strong></div>
           <div class="row"><span>分流模式</span><strong>全局代理</strong></div>
+          <div class="row"><span>延迟刷新</span><strong id="testedText">尚未测速</strong></div>
         </div>
 
         <div class="card about-card">

@@ -21,6 +21,26 @@ class AppPrefs(context: Context) {
         get() = prefs.getString("githubToken", "") ?: ""
         set(value) = prefs.edit().putString("githubToken", value).apply()
 
+    /** 勾选要加速的游戏包名，逗号分隔。 */
+    var gamePackages: String
+        get() = prefs.getString("gamePackages", "") ?: ""
+        set(value) = prefs.edit().putString("gamePackages", value).apply()
+
+    /** 加速范围：all 表示全局加速，selected 表示只加速勾选的游戏。 */
+    var accelScope: String
+        get() = prefs.getString("accelScope", "all") ?: "all"
+        set(value) = prefs.edit().putString("accelScope", value).apply()
+
+    /** 自动测速间隔（秒），到点后重测并刷新延迟。 */
+    var autoInterval: Int
+        get() = prefs.getInt("autoInterval", 60)
+        set(value) = prefs.edit().putInt("autoInterval", value).apply()
+
+    /** 用户手动指定过节点：为 true 时自动选路不再抢用户的选择。 */
+    var pinnedNode: Boolean
+        get() = prefs.getBoolean("pinnedNode", false)
+        set(value) = prefs.edit().putBoolean("pinnedNode", value).apply()
+
     var testUrl: String
         get() = prefs.getString("testUrl", "https://www.gstatic.com/generate_204") ?: "https://www.gstatic.com/generate_204"
         set(value) = prefs.edit().putString("testUrl", value).apply()

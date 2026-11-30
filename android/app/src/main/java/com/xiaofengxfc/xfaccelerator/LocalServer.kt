@@ -105,6 +105,10 @@ object LocalServer {
                     val data = AppController.selectNode(node)
                     return sendJson(output, 200, JSONObject().put("ok", true).put("data", data))
                 }
+                if (path == "/api/games" && method == "GET") {
+                    val data = AppController.scanGames()
+                    return sendJson(output, 200, JSONObject().put("ok", true).put("data", data))
+                }
                 if (path == "/api/settings" && method == "POST") {
                     val data = AppController.updateSettings(JSONObject(body))
                     return sendJson(output, 200, JSONObject().put("ok", true).put("data", data))

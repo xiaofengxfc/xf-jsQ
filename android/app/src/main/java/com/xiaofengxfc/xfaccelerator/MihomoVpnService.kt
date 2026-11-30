@@ -94,6 +94,7 @@ class MihomoVpnService : VpnService() {
                     .addDnsServer("1.1.1.1")
                     .addDisallowedApplication(packageName)
                     .setBlocking(false)
+                applyScope(builder)
                 val iface = builder.establish()
                     ?: throw IllegalStateException("VPN 建立失败，请检查是否允许了 VPN 权限")
                 // detachFd 把 TUN fd 的所有权直接交给 mihomo，避免 ParcelFileDescriptor 生命周期干扰。
@@ -101,7 +102,13 @@ class MihomoVpnService : VpnService() {
                 vpnInterface = ParcelFileDescriptor.adoptFd(tunFd)
                 notifyState("connecting", "正在启动加速内核…")
                 AppController.connectVpn(tunFd)
-                notifyState("connected", "已连接 · " + (AppController.selected ?: "自动选择"))
+                val scopeText = if (AppController.prefs.accelScope == "selected") {
+                    val games = GameScanner.selected(this, AppController.prefs).size
+                    "仅加速 " + games + " 个游戏"
+                } else {
+                    "全局加速"
+                }
+                notifyState("connected", scopeText + " · " + (AppController.selected ?: "自动选择"))
             } catch (error: Exception) {
                 Log.e(TAG, "vpn start failed", error)
                 AppController.log("VPN 启动失败: " + (error.message ?: error.toString()), "error")
@@ -110,6 +117,29 @@ class MihomoVpnService : VpnService() {
             }
         }.start()
         return START_NOT_STICKY
+    }
+
+    /**
+     * 按用户选择决定加速范围：
+     * all      = 全局加速，除本应用外所有流量进 VPN；
+     * selected = 只把勾选的游戏放进 VPN，其他应用保持直连。
+     * 用 addAllowedApplication 而不是在 tun2socks 里做分包，是因为 TUN 层拿不到可靠的包名。
+     */
+    private fun applyScope(builder: Builder) {
+        val scope = AppController.prefs.accelScope
+        AppController.log("加速范围: " + if (scope == "selected") "仅选中的游戏" else "全局")
+        if (scope != "selected") return
+        val games = GameScanner.selected(this, AppController.prefs)
+        if (games.isEmpty()) {
+            throw IllegalStateException("还没有勾选要加速的游戏，请先在节点页选择")
+        }
+        for (pkg in games) {
+            try {
+                builder.addAllowedApplication(pkg)
+            } catch (error: Exception) {
+                AppController.log("跳过无法加入的包: " + pkg + " (" + (error.message ?: "") + ")", "error")
+            }
+        }
     }
 
     private fun stopVpn(silent: Boolean = false) {
