@@ -219,10 +219,15 @@ export function pickRowHtml(node, { active = false, auto = false, current = "" }
     ? (current ? "当前线路 " + current + " · 自动测速选优" : "实时测速，自动切最低延迟")
     : [String(node?.type || "").toUpperCase(), String(node?.server || "")].filter(Boolean).join(" · ");
   const value = node?.latency?.avg ?? null;
+  // 测过但拿不到延迟 = 不可用：跟"还没测"要区分开，
+  // 否则用户看到一列 "--" 会以为测速根本没测到这些节点。
+  const unavailable = value == null && node?.tested === true;
+  const latencyText = value == null ? (unavailable ? "不可用" : "--") : Math.round(Number(value)) + " ms";
+  const tone = value == null ? (unavailable ? "bad" : "none") : latencyTone(value);
   return '<button type="button" class="pick-row' + (active ? " active" : "") + '" data-node="' + escapeHtml(auto ? "" : name) + '">'
     + '<span class="pick-radio" aria-hidden="true"></span>'
     + '<span class="pick-info"><strong>' + escapeHtml(name) + "</strong><small>" + escapeHtml(sub) + "</small></span>"
-    + (auto ? "" : '<em class="pick-lat ' + latencyTone(value) + '">' + (value == null ? "--" : Math.round(Number(value)) + " ms") + "</em>")
+    + (auto ? "" : '<em class="pick-lat ' + tone + '">' + latencyText + "</em>")
     + "</button>";
 }
 
@@ -233,8 +238,14 @@ export function pickRowHtml(node, { active = false, auto = false, current = "" }
 export function pickListHtml(status) {
   const auto = isAutoMode(status);
   const current = exitNodeName(status);
+  const rank = (node) => {
+    if (node?.latency?.avg != null) return 0;
+    return node?.tested ? 2 : 1;
+  };
   const rows = [...(status?.nodes || [])]
     .sort((a, b) => {
+      const byRank = rank(a) - rank(b);
+      if (byRank !== 0) return byRank;
       const left = a.latency?.avg ?? Number.POSITIVE_INFINITY;
       const right = b.latency?.avg ?? Number.POSITIVE_INFINITY;
       return left - right;

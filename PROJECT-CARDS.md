@@ -1,11 +1,11 @@
-<!-- deep-ptc:project-cards v1 next=R1,F14,Q1,T4 -->
+<!-- deep-ptc:project-cards v1 next=R1,F20,Q1,T5 -->
 # Project cards
 
 > Maintained by Deep PTC in DeepSeek Harness: edit in a Deep PTC conversation, view 特点卡片 / Project cards.
 > User-approved settings guide this project. Features and requirements are records that can be checked and corrected.
 
 ## 功能记录
-<!-- card id=features kind=features rev=13 updated=2026-11-30T19:01:17.462Z -->
+<!-- card id=features kind=features rev=15 updated=2026-12-01T05:02:30.979Z -->
 
 - **F1** 手机控制中心磁贴（MihomoTileService）：点一下开/关加速，不打开 App；状态 ACTIVE/INACTIVE + 副标题；首次未授权时拉起 App 自动连接；长按经 QS_TILE_PREFERENCES 直接进 App。真机（Android 17）已验证点击开关与长按。
 - **F2** 加速范围由入口决定（手机端+电脑端）：代理页/控制中心磁贴=全局代理，游戏页=只加速选中游戏；电脑端游戏分流以 MATCH,DIRECT 收尾，手机端按 addAllowedApplication 收包名。已删除「加速范围」开关与 accelScope 字段。真机验证：全局连接放行全部 uid，游戏连接只放行目标游戏 uid。
@@ -20,11 +20,18 @@
 - **F11** 手机端后台自动选路：连接成功即启动周期测速循环（磁贴/服务拉起的连接也生效）；界面切到后台且已连接时不再停循环，只在未连接或后台断开时停。验证：真机小米 23049RAD8C（178 节点）切后台后 86 秒完成一轮测速（测速完成 31/178）并自动选路。
 - **F12** 手机端通知栏/磁贴节点实时更新：自动选路或手动换节点即刷新前台服务通知「范围 · 节点名」，并广播 ACTION_NODE 让磁贴副标题同步；文本未变不重复通知。验证：真机通知从「全局加速 · 自动选择」更新为自动选中的「全局加速 · 🇯🇵 VLESS-优选-shlii-日本大流量落地」；release 包已重新构建并安装。
 - **F13** 电脑端测速未完成也能选节点：顶栏节点按钮与代理页节点按钮不再因启动预热（warming）禁用，打开程序后可立刻换线路；手动选节点仍锁定、选「自动选择」解锁，加速页与顶栏同步显示新线路。验证：.probe/verify-desktop-node-picker.mjs（正常选择、加速页切换、自动选择解锁、预热中换节点、代理页弹窗五项通过）。
+- **F14** F14 本机游戏库：扫描所有 Steam 库的 appmanifest_*.acf 与 steamapps/common，把本机下载了但不在内置清单里的游戏并入 /api/games；按用户要求左栏仍是单一的「我的游戏」列表（不做我的游戏/游戏库切换），只显示已安装/已下载的游戏。验证：真实 /api/games 19 款、已安装 3 款（Steam、超级动物大逃杀 appid 843380、街霸6 appid 1364780）；预览截图 shots/new-desktop-home.png。
+- **F15** F15 Steam 游戏经 Steam 启动：解析 appmanifest 得到 appid，用 steam://rungameid/<appid> 经 shell 拉起 Steam 由 Steam 启动游戏，不再直接 spawn exe（避免以管理员跑 TUN 时游戏继承管理员权限、Steamworks 连不上普通权限的 Steam 客户端）。验证：/api/games/launch 返回 via=steam；Steam 控制台日志 ExecCommandLine steam.exe -- steam://rungameid/843380；游戏进程父进程为 steam.exe。TUN 加速下的游戏内表现待用户确认。
+- **F16** F16 测速修复：并发 4→12（手机 16）、结果逐条回填、失败节点补测一次、状态带测速进度与「不可用」标记；AUTO 组从 url-test 改为 select，内核不再自行全量体检，连接时选具体线路不选 AUTO。验证：真实 178 节点手动全量测速 25.0s、178/178 全部测到、128 可用、进度 0→178 逐条增长；单测覆盖回填与补测。
+- **F17** F17 网络卡顿与下载：全量测速从每 60 秒一轮改为每 5 分钟一轮（游戏进行中只探当前线路），去掉每轮 178 个 TCP 入口握手，find-process-mode 改 strict；全局代理默认国内直连（GEOIP,CN + Steam 下载 CDN 直连），设置页可关闭。验证：调度单测、配置单测、真实测速 25s/178；未做长时间吞吐浸泡。
+- **F18** F18 手机端同步：AUTO 组改 select、并发 16、失败补测、测速进度与不可用标记、全量测速降频；APK 编译通过（assembleRelease BUILD SUCCESSFUL）。真机验证待用户安装后确认。
+- **F19** Google Play 下载慢：全局 VPN 下 Google 会把 Play 下载 302 到国内缓存 gvt1-cn.com（203.208.32.0/19），旧配置把这段流量塞进境外节点，节点侧连不上国内缓存（实测 19 秒超时），商店页面资源也会被同样拖慢。手机端 MihomoConfig 增加 IP-CIDR,203.208.32.0/19,DIRECT，让 Google 国内缓存直连手机网络；其余流量与加速范围不变。验证：真机小米 23049RAD8C + 香港节点 + 全局加速，Play 商店页面正常加载，Google Keep 12.6MB 下载 2.46MB/s 并安装成功（测完已卸载）；游戏页仍是「仅加速 1 个游戏（绝区零）」，全局页仍是全局。
 
 
 ## Completed tasks / 已完成任务
-<!-- card id=tasks kind=tasks rev=3 updated=2026-11-30T19:13:59.125Z -->
+<!-- card id=tasks kind=tasks rev=4 updated=2026-12-01T04:41:06.019Z -->
 
 - **T1** [done] 修复电脑端打开程序不能直接加速的问题 — 修复电脑端打开程序不能直接加速、手机端后台不自动选路、通知栏不更新节点三项，预览与真机验证通过 (12/01)
 - **T2** [done] 修复电脑端不能选择节点的 bug — 修复电脑端测速未完成（预热）时无法选择节点：节点按钮不再被 warming 禁用，游戏页/加速页/代理页均可选，锁定与解锁规则不变 (12/01)
 - **T3** [done] 打包新的电脑端与手机端客户端，更新版本号并推送 release — 发布 v0.4.2：版本号升至 0.4.2，Windows 安装包与 Android APK 本地构建通过，tag 推送后 CI 构建并发布 GitHub Release（5 个产物全部上传） (12/01)
+- **T4** [done] 电脑端左侧「我的游戏」正常但「游戏库」（本机已下载游戏扫描结果）不显示，需要修好本机游戏扫描/展示 — 修复本机游戏扫描、Steam 游戏启动报错、测速只测一小部分、开加速下载慢/卡顿四项；75 项单测、真实 178 节点 25s 测速、Steam 父进程验证、国内下载吞吐对照通过。 (12/01)

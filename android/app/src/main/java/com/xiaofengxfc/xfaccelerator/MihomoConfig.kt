@@ -17,6 +17,16 @@ object MihomoConfig {
         "DOMAIN,localhost,DIRECT"
     )
 
+    /**
+     * Google Play 下载会被 302 到 gvt1-cn.com（Google 中国缓存，203.208.32.0/19）。
+     * 全局加速时这段流量如果也塞进境外节点，节点侧连不上国内缓存：
+     * 实测 302 后 19 秒超时，Play 商店的下载就一直卡在很低的速率。
+     * 这一段直连手机自己的网络（中国移动/联通/电信）反而是最快的。
+     */
+    private val vpnDirectRules = listOf(
+        "IP-CIDR,203.208.32.0/19,DIRECT,no-resolve"
+    )
+
     fun build(
         nodes: List<ProxyNode>,
         settings: AppPrefs,
@@ -61,12 +71,10 @@ object MihomoConfig {
             "proxies" to usable.map { it.proxy },
             "proxy-groups" to listOf(
                 linkedMapOf(
+                    // 不要用 url-test：内核会周期性对全部节点做健康检查，
+                    // 和应用的测速互相抢连接，刚连上只测出一小部分节点、下载也会被拖慢。
                     "name" to "AUTO",
-                    "type" to "url-test",
-                    "url" to testUrl,
-                    "interval" to 300,
-                    "tolerance" to 30,
-                    "lazy" to false,
+                    "type" to "select",
                     "proxies" to names
                 ),
                 linkedMapOf(
@@ -75,7 +83,8 @@ object MihomoConfig {
                     "proxies" to (listOf("AUTO") + names)
                 )
             ),
-            "rules" to (privateRules + listOf("MATCH,GAME"))
+            // 国内下载缓存直连，其余流量仍按原来的范围（全局/仅游戏）走 GAME。
+            "rules" to (privateRules + vpnDirectRules + listOf("MATCH,GAME"))
         )
 
         if (tunEnabled) {

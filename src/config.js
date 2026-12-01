@@ -44,6 +44,15 @@ function offlineRules() {
   ];
 }
 
+// 开着全局代理下载游戏更新/商店资源时，这些 CDN 没必要绕到国外节点：
+// 国内本来就有 Steam 的下载节点，直连反而更快。
+const STEAM_DOWNLOAD_RULES = [
+  "DOMAIN-SUFFIX,steamcontent.com,DIRECT",
+  "DOMAIN-SUFFIX,steamstatic.com,DIRECT",
+  "DOMAIN-SUFFIX,steamcdn-a.akamaihd.net,DIRECT",
+  "DOMAIN-SUFFIX,steampipe.akamaized.net,DIRECT",
+];
+
 // 游戏进程白名单：选中游戏的 profile 进程优先，其次用户在设置里自定义的进程。
 function profileProcesses(profile, settings) {
   const fromProfile = profile && Array.isArray(profile.processes) ? profile.processes : [];
@@ -64,6 +73,14 @@ function buildRules(settings) {
 
   if (settings.globalProxy) {
     rules.push(...PRIVATE_RULES);
+    rules.push(...offlineRules());
+    // 国内直连（默认开）：全局代理只代理真正需要的境外流量。
+    // 之前全局代理把下载/国内站点也塞进节点，几百 KB/s 的节点带宽就是下载慢的原因。
+    // 设置里关掉 splitChina 就恢复「所有流量都走节点」。
+    if (settings.splitChina !== false) {
+      rules.push(...STEAM_DOWNLOAD_RULES);
+      rules.push("GEOIP,CN,DIRECT");
+    }
     rules.push("MATCH,GAME");
     return rules;
   }
@@ -123,7 +140,9 @@ function buildConfigWith(nodes, options) {
     ipv6: false,
     "unified-delay": true,
     "tcp-concurrent": true,
-    "find-process-mode": settings.findProcessMode || "always",
+    // strict 只在进程规则真正需要时才查进程；always 会给每个连接都做一次查询，
+    // TUN 下连接多（下载、游戏）时代价明显。
+    "find-process-mode": settings.findProcessMode || "strict",
     profile: { "store-selected": true, "store-fake-ip": true },
     dns: buildDns(settings, tunEnabled),
     tun: {
@@ -138,15 +157,12 @@ function buildConfigWith(nodes, options) {
     proxies: nodes.map((node) => node.proxy),
     "proxy-groups": [
       {
-        // AUTO 只作为"没有手动选节点"时的兜底分组。lazy=true 让内核在自己的测速之外
-        // 不再周期性轰炸全部节点：对 Hysteria2/TUIC 这类 UDP 协议，频繁并发探测会造成
-        // 明显掉线和延迟抖动，游戏里就表现为卡顿、掉线。
+        // AUTO 只是"没有手动选节点"时的兜底分组，由应用侧测速来决定选谁。
+        // 这里坚决不能用 url-test：内核会对全部节点做健康检查，启动时和每 5 分钟
+        // 各扫一遍，既和应用的测速互相打架（刚连上只能测出一小部分节点），
+        // 又会周期性占满连接，下载和游戏里就会突然变慢/卡顿。
         name: "AUTO",
-        type: "url-test",
-        url: testUrl,
-        interval: Math.max(300, Number(settings.urlTestInterval) || 600),
-        tolerance: Number(settings.tolerance) || 30,
-        lazy: true,
+        type: "select",
         proxies: names,
       },
       {

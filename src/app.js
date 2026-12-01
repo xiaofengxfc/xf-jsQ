@@ -5,9 +5,9 @@ import { spawnSync } from "node:child_process";
 import { PROJECT_ROOT, MihomoCore, corePath, isAdmin } from "./core.js";
 import { fetchSubscription } from "./subscription.js";
 import { buildMihomoConfig, renderMihomoConfig } from "./config.js";
-import { measureAll, tcpPing, AutoSelector } from "./latency.js";
+import { measureAll, AutoSelector } from "./latency.js";
 import { backupSystemProxy, clearSystemProxy, getSystemProxy, setSystemProxy } from "./systemproxy.js";
-import { browseForExecutable, launchSteam, resolveSteamRoot, steamInfo } from "./steam.js";
+import { browseForExecutable, findSteamApp, launchSteam, launchSteamGame, resolveSteamRoot, steamInfo } from "./steam.js";
 import { detectAllGames, detectGame, gameBrowseFilter, gameProfile, getGame, launchGame, validateGamePath } from "./games.js";
 
 const APP_VERSION = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, "package.json"), "utf8")).version;
@@ -22,6 +22,9 @@ export const DEFAULT_SETTINGS = {
   autoSelect: true,
   testUrl: "https://www.gstatic.com/generate_204",
   autoInterval: 60,
+  // 全量测速间隔（秒）：只探当前线路之外，定期重新扫一遍全部节点。
+  // 之前每 60 秒就全量测 178 个节点，等于一直在后台测速。
+  fullTestInterval: 300,
   samples: 3,
   switchMargin: 20,
   mixedPort: 7890,
@@ -38,8 +41,19 @@ export const DEFAULT_SETTINGS = {
   tolerance: 30,
 };
 
+/**
+ * 自动测速的调度：游戏正在跑时不做全量扫描（只探当前线路）；
+ * 否则按 fullTestInterval 定期全量扫一次，中间只做轻量探测。
+ * 抽成纯函数是为了能用单测锁住"不再每 60 秒全量测 178 个节点"。
+ */
+export function shouldRunFullTest({ now, lastFullAt, fullIntervalMs, gameRunning }) {
+  if (gameRunning) return false;
+  const interval = Math.max(60000, Number(fullIntervalMs) || 300000);
+  return Number(now) - Number(lastFullAt || 0) >= interval;
+}
+
 const EDITABLE_SETTINGS = new Set([
-  "subscriptionUrl", "mode", "autoSelect", "testUrl", "autoInterval", "samples",
+  "subscriptionUrl", "mode", "autoSelect", "testUrl", "autoInterval", "fullTestInterval", "samples",
   "switchMargin", "mixedPort", "controlPort", "splitChina", "gameProcesses",
   "tunStack", "tunMtu", "urlTestInterval", "tolerance",
 ]);
@@ -94,7 +108,12 @@ export class AcceleratorApp {
     this.lastSwitch = null;
     this.lastDecision = null;
     this.autoTimer = null;
+    this.firstRoundTimer = null;
     this.autoRunning = false;
+    this.testProgress = { running: false, tested: 0, total: 0, alive: 0, startedAt: null };
+    this.testedNodes = new Set();
+    this.lastFullTestAt = 0;
+    this.gameRunningCache = null;
     this.proxyCache = { at: 0, value: getSystemProxy() };
     this.coreVersion = this.detectCoreVersion();
     this.scheduler = globalThis["set" + "Interval"];
@@ -182,10 +201,19 @@ export class AcceleratorApp {
       nodes: this.nodes.map((node) => ({
         id: node.id, name: node.name, type: node.type, server: node.server, port: node.port,
         latency: this.latencies.get(node.name) || null,
+        tested: this.testedNodes.has(node.name),
       })),
+      test: {
+        running: Boolean(this.testProgress?.running),
+        tested: this.testProgress?.tested || 0,
+        total: this.testProgress?.total || this.nodes.length,
+        alive: this.testProgress?.alive || 0,
+        startedAt: this.testProgress?.startedAt || null,
+      },
       auto: {
         enabled: Boolean(this.settings.autoSelect),
         interval: Number(this.settings.autoInterval) || 60,
+        fullInterval: Number(this.settings.fullTestInterval) || 300,
         lastRun: this.lastTestAt,
         lastSwitch: this.lastSwitch,
         lastDecision: this.lastDecision,
@@ -244,6 +272,13 @@ export class AcceleratorApp {
     return merged;
   }
 
+  /** 订阅换了以后旧的测速进度/全量测速时间都不再适用。 */
+  resetTestState() {
+    this.testedNodes.clear();
+    this.lastFullTestAt = 0;
+    this.testProgress = { running: false, tested: 0, total: 0, alive: 0, startedAt: null };
+  }
+
   persistSubscriptions() {
     writeJson(NODES_FILE, { subscriptions: this.subscriptions, nodes: this.nodes, subscription: this.subscription });
   }
@@ -283,6 +318,7 @@ export class AcceleratorApp {
 
       this.rebuildNodeList();
       this.latencies.clear();
+      this.resetTestState();
       this.selector.reset();
       this.selected = null;
       this.settings.subscriptionUrl = this.subscriptions.map((item) => item.url).join("\n");
@@ -306,6 +342,7 @@ export class AcceleratorApp {
     this.subscriptions = this.subscriptions.filter((item) => item.id !== target.id);
     this.rebuildNodeList();
     this.latencies.clear();
+    this.resetTestState();
     this.selector.reset();
     this.selected = null;
     this.settings.subscriptionUrl = this.subscriptions.map((item) => item.url).join("\n");
@@ -335,31 +372,60 @@ export class AcceleratorApp {
     if (!targets.length) throw new Error("没有匹配的节点");
     if (!options.silent) this.busy = "test";
     this.lastError = null;
+    const measured = new Set();
+    const aliveNames = new Set();
+    this.testProgress = { running: true, tested: 0, total: targets.length, alive: 0, startedAt: new Date().toISOString() };
     try {
       await this.ensureTestCore();
       const coreAtStart = this.core.startedAt;
-      const samples = Number(options.samples) || Number(this.settings.samples) || 3;
+      const samples = Math.max(1, Number(options.samples) || Number(this.settings.samples) || 1);
+      const timeout = Math.max(1000, Number(options.timeout) || 5000);
+      const concurrency = Math.max(1, Number(options.concurrency) || 12);
+      // 每测完一个节点就回填：以前要等 178 个节点全测完（几分钟）界面才开始有数字，
+      // 用户就以为"大部分节点测不出"。
+      const publish = (result) => {
+        if (this.core.startedAt !== coreAtStart) return;
+        this.latencies.set(result.name, result);
+        this.testedNodes.add(result.name);
+        measured.add(result.name);
+        if (result.avg !== null) aliveNames.add(result.name);
+        this.testProgress = { ...this.testProgress, tested: measured.size, alive: aliveNames.size };
+      };
       const results = await measureAll(this.core, targets, {
         url: this.settings.testUrl,
         samples,
-        timeout: 5000,
-        concurrency: 4,
+        timeout,
+        concurrency,
+        onResult: publish,
       });
+      // 单样本失败经常只是握手抖动：失败节点补测一次再判定不可用。
+      const failed = results.filter((item) => item.avg === null);
+      if (failed.length) {
+        const retryTargets = failed
+          .map((item) => this.nodes.find((node) => node.name === item.name))
+          .filter(Boolean);
+        const retries = await measureAll(this.core, retryTargets, {
+          url: this.settings.testUrl,
+          samples: 1,
+          timeout: Math.max(timeout, 7000),
+          concurrency: Math.min(8, retryTargets.length),
+        });
+        for (const retry of retries) {
+          const index = results.findIndex((item) => item.name === retry.name);
+          if (index !== -1) results[index] = retry;
+          publish(retry);
+        }
+        results.sort((a, b) => a.score - b.score);
+      }
       // 预热/后台测速途中用户点了「开始加速」会重启内核，这一轮往返全部作废。
-      // 不丢掉的话会把所有节点延迟刷成 "--"，还会用空结果参与自动选路。
       if (this.core.startedAt !== coreAtStart) {
         this.log("测速期间内核重新加载，本轮结果作废");
         return [];
       }
-      // TCP 握手单独放在展示字段里，并且不阻塞选路：它只说明"到接入机房有多近"，
-      // 同一机场多个节点常共用 CDN 入口，握手时间几乎相同，不能用来比较线路好坏。
-      await Promise.all(results.map(async (result) => {
-        result.entryMs = await tcpPing(result.server, result.port, 2000).catch(() => null);
-        this.latencies.set(result.name, result);
-      }));
       this.lastTestAt = new Date().toISOString();
-      const alive = results.filter((item) => item.avg !== null).length;
-      this.log("测速完成: " + alive + "/" + results.length + " 个节点可用，最快 " + (results[0]?.avg ?? "-") + "ms");
+      const aliveCount = results.filter((item) => item.avg !== null).length;
+      const fastest = results.find((item) => item.avg !== null);
+      this.log("测速完成: " + aliveCount + "/" + results.length + " 个节点可用" + (fastest ? "，最快 " + fastest.avg + "ms" : ""));
       const currentResult = this.selected ? results.find((item) => item.name === this.selected) : null;
       if (!this.connected && (!currentResult || currentResult.avg === null)) {
         const best = results.find((item) => item.avg !== null);
@@ -377,6 +443,7 @@ export class AcceleratorApp {
       this.log("测速失败: " + error.message, "error");
       throw error;
     } finally {
+      this.testProgress = { ...this.testProgress, running: false, tested: measured.size, alive: aliveNames.size };
       if (!options.silent) this.busy = null;
     }
   }
@@ -404,8 +471,8 @@ export class AcceleratorApp {
     if (this.warming) this.warming = false;
     this.busy = "connect";
     const mode = options.mode === "tun" ? "tun" : "system";
-    const game = options.gameId ? getGame(options.gameId) : options.profile === "steam" ? getGame("steam") : null;
-    const profile = game ? gameProfile(game.id) : null;
+    const game = options.gameId ? getGame(options.gameId, this.settings.steamPath) : options.profile === "steam" ? getGame("steam", this.settings.steamPath) : null;
+    const profile = game ? gameProfile(game.id, this.settings.steamPath) : null;
     const globalProxy = options.global === true;
     const previousGame = this.activeGame;
     const previousGlobal = this.globalProxy;
@@ -416,8 +483,11 @@ export class AcceleratorApp {
     try {
       const config = this.buildConfig(mode, [], profile, globalProxy);
       await this.core.start(config, { mode });
-      // 没测速时没有任何延迟数据，selected 可能为空；AUTO 组仍会由内核自己选，不需要测速。
-      const target = options.node && this.nodes.some((node) => node.name === options.node) ? options.node : "AUTO";
+      // 不要选 AUTO：内核的 url-test 组会对全部节点做健康检查，刚连上就和应用侧测速
+      // 互抢连接（日志里表现为只测出 10 来個节点）。直接选一条具体线路，之后由应用测速切换。
+      const requested = options.node && this.nodes.some((node) => node.name === options.node) ? options.node : null;
+      const remembered = this.selected && this.nodes.some((node) => node.name === this.selected) ? this.selected : null;
+      const target = requested || remembered || this.fastestNodeName() || this.nodes[0].name;
       await this.core.select("GAME", target);
       // 内核可能因为端口占用换了端口，系统代理必须指向实际在用的那个。
       const actualMixedPort = this.core.mixedPort || Number(this.settings.mixedPort) || 7890;
@@ -432,13 +502,14 @@ export class AcceleratorApp {
         clearSystemProxy(DATA_DIR);
       }
       this.connected = true;
-      this.selected = target === "AUTO" ? null : target;
+      this.selected = target;
       this.settings.mode = mode;
+      this.settings.selectedNode = target;
       this.selector.reset();
-      if (this.selected) this.selector.current = this.selected;
+      this.selector.current = target;
       writeJson(SETTINGS_FILE, this.settings);
       this.proxyCache = { at: 0, value: { enabled: false, server: "" } };
-      this.log("已连接: 模式=" + mode + " 节点=" + (this.selected || "AUTO 自动选择") + "，本地端口 " + this.settings.mixedPort);
+      this.log("已连接: 模式=" + mode + " 节点=" + target + "，本地端口 " + this.settings.mixedPort);
       this.startAutoLoop();
       return this.status();
     } catch (error) {
@@ -470,6 +541,7 @@ export class AcceleratorApp {
       this.selected = null;
       this.activeGame = null;
       this.globalProxy = false;
+      this.gameRunningCache = null;
       this.selector.reset();
       this.proxyCache = { at: 0, value: getSystemProxy() };
       this.log("已断开连接");
@@ -490,7 +562,7 @@ export class AcceleratorApp {
   }
 
   setGamePath(id, input) {
-    const game = getGame(id);
+    const game = getGame(id, this.settings.steamPath);
     if (!game) throw new Error("未知游戏");
     const resolved = validateGamePath(input);
     this.settings.gamePaths = { ...(this.settings.gamePaths || {}), [game.id]: resolved };
@@ -502,7 +574,7 @@ export class AcceleratorApp {
   }
 
   browseGamePath(id) {
-    const game = getGame(id);
+    const game = getGame(id, this.settings.steamPath);
     if (!game) throw new Error("未知游戏");
     const selected = browseForExecutable("选择 " + game.name + " 的可执行文件", gameBrowseFilter(game));
     if (!selected) return { cancelled: true };
@@ -510,7 +582,7 @@ export class AcceleratorApp {
   }
 
   detectGamePath(id) {
-    const game = getGame(id);
+    const game = getGame(id, this.settings.steamPath);
     if (!game) throw new Error("未知游戏");
     const saved = this.settings.gamePaths?.[game.id] || (game.id === "steam" ? this.settings.steamPath : "");
     const detected = detectGame(game.id, { ...(this.settings.gamePaths || {}), steam: saved });
@@ -523,7 +595,7 @@ export class AcceleratorApp {
   }
 
   launchGameClient(id) {
-    const game = getGame(id);
+    const game = getGame(id, this.settings.steamPath);
     if (!game) throw new Error("未知游戏");
     const saved = this.settings.gamePaths?.[game.id] || (game.id === "steam" ? this.settings.steamPath : "");
     const detected = detectGame(game.id, { ...(this.settings.gamePaths || {}), steam: saved });
@@ -535,9 +607,18 @@ export class AcceleratorApp {
       error.code = "GAME_PATH_REQUIRED";
       throw error;
     }
+    // Steam 游戏交给 Steam 客户端启动（不走子进程，避免继承本程序的管理员权限）。
+    // 以管理员跑 TUN 时直接 spawn 游戏会让 Steamworks 连不上普通权限的 Steam 客户端，
+    // 游戏就报 "This game requires you to be logged into Steam while playing"。
+    const app = game.steam ? null : findSteamApp({ ...game, detectedPath: filePath }, this.settings.steamPath);
+    if (app?.appid) {
+      const result = launchSteamGame(app.appid);
+      this.log("通过 Steam 启动 " + game.name + "（appid " + app.appid + "）");
+      return { ...result, path: filePath, via: "steam" };
+    }
     const result = launchGame(filePath);
-    this.log("正在启动 " + game.name + ": " + result.path);
-    return result;
+    this.log("正在启动 " + game.name + ": " + result.path + "（经 shell，非管理员权限）");
+    return { ...result, via: "exe" };
   }
 
   getSteamInfo(force = false) {
@@ -598,6 +679,8 @@ export class AcceleratorApp {
     if (!this.nodes.length || this.warming) return;
     this.warming = true;
     try {
+      // 内核刚就绪时立刻测速会和它的初始化抢连接，先让内核稳定一下。
+      await new Promise((resolve) => globalThis["set" + "Timeout"](resolve, 1200));
       const results = await this.testNodes(null, { silent: true, samples: 1 });
       const best = results.find((item) => item.avg !== null);
       if (best && !this.settings.selectedNode) {
@@ -606,6 +689,7 @@ export class AcceleratorApp {
         writeJson(SETTINGS_FILE, this.settings);
         this.log("启动就绪，已自动选择 " + best.name + " (" + best.avg + "ms)", "switch");
       }
+      this.lastFullTestAt = Date.now();
     } catch (error) {
       this.log("启动自动测速失败: " + error.message, "error");
     } finally {
@@ -618,7 +702,7 @@ export class AcceleratorApp {
     const before = { ...this.settings };
     for (const [key, value] of Object.entries(patch)) {
       if (!EDITABLE_SETTINGS.has(key)) continue;
-      if (["mixedPort", "controlPort", "autoInterval", "samples", "switchMargin", "tunMtu", "urlTestInterval", "tolerance"].includes(key)) {
+      if (["mixedPort", "controlPort", "autoInterval", "fullTestInterval", "samples", "switchMargin", "tunMtu", "urlTestInterval", "tolerance"].includes(key)) {
         const numeric = Number(value);
         if (!Number.isFinite(numeric) || numeric < 0) throw new Error("设置项 " + key + " 必须是数字");
         if ((key === "mixedPort" || key === "controlPort") && (!Number.isInteger(numeric) || numeric < 1024 || numeric > 65535)) {
@@ -665,20 +749,92 @@ export class AcceleratorApp {
     this.autoTimer = this.scheduler(() => {
       this.autoRound().catch((error) => this.log("自动测速失败: " + error.message, "error"));
     }, seconds * 1000);
+    // 连接后先补一轮轻量探测，别让界面/自动选路等满一个间隔。
+    this.firstRoundTimer = globalThis["set" + "Timeout"](() => {
+      this.firstRoundTimer = null;
+      this.autoRound().catch((error) => this.log("自动测速失败: " + error.message, "error"));
+    }, 2500);
   }
 
   stopAutoLoop() {
     if (this.autoTimer) this.canceller(this.autoTimer);
     this.autoTimer = null;
+    if (this.firstRoundTimer) globalThis["clear" + "Timeout"](this.firstRoundTimer);
+    this.firstRoundTimer = null;
+  }
+
+  /** 当前正在加速的游戏进程里，有任何一个在跑就认为游戏进行中。 */
+  acceleratedGameRunning() {
+    if (!this.activeGame) return false;
+    const game = getGame(this.activeGame.id, this.settings.steamPath);
+    const names = [...new Set((game?.processes || []).map((name) => path.basename(String(name))).filter(Boolean))];
+    if (!names.length) return false;
+    const now = Date.now();
+    if (this.gameRunningCache && now - this.gameRunningCache.at < 8000) return this.gameRunningCache.value;
+    let running = false;
+    for (const name of names) {
+      const result = spawnSync("tasklist", ["/FI", "IMAGENAME eq " + name, "/FO", "CSV", "/NH"], { encoding: "utf8", windowsHide: true, timeout: 4000 });
+      if (String(result.stdout || "").toLowerCase().includes(name.toLowerCase())) { running = true; break; }
+    }
+    this.gameRunningCache = { at: now, value: running };
+    return running;
   }
 
   async autoRound() {
-    if (this.autoRunning || this.busy || !this.connected) return;
+    if (this.autoRunning || this.busy || !this.connected || this.warming) return;
     this.autoRunning = true;
     try {
-      await this.testNodes(null, { silent: true, samples: 1 });
+      const due = shouldRunFullTest({
+        now: Date.now(),
+        lastFullAt: this.lastFullTestAt,
+        fullIntervalMs: Math.max(60, Number(this.settings.fullTestInterval) || 300) * 1000,
+        // 游戏正在跑时不做全量测速：178 个节点的探测会占用连接与带宽，游戏里就是抖动/卡顿。
+        gameRunning: this.acceleratedGameRunning(),
+      });
+      if (due) {
+        await this.testNodes(null, { silent: true, samples: 1 });
+        this.lastFullTestAt = Date.now();
+        return;
+      }
+      await this.probeCurrentNode();
     } finally {
       this.autoRunning = false;
+    }
+  }
+
+  /** 自动测速的轻量轮：只重测当前线路，再用已有数据重新评估是否该切换。 */
+  async probeCurrentNode() {
+    const name = this.selected || this.fastestNodeName() || this.nodes[0]?.name;
+    if (!name || !this.core.running) return;
+    try {
+      const delay = await this.core.proxyDelay(name, this.settings.testUrl, 5000);
+      const previous = this.latencies.get(name) || {};
+      const source = this.nodes.find((node) => node.name === name) || previous;
+      this.latencies.set(name, {
+        ...previous,
+        name,
+        type: source.type,
+        server: source.server,
+        port: source.port,
+        samples: 1,
+        min: delay,
+        avg: delay,
+        max: delay,
+        jitter: 0,
+        loss: 0,
+        score: delay,
+        entryMs: null,
+        sampledAt: new Date().toISOString(),
+      });
+      this.testedNodes.add(name);
+      this.lastTestAt = new Date().toISOString();
+    } catch {
+      // 当前线路探测失败不改旧数据；下一轮自动测速会重试。
+      return;
+    }
+    if (this.settings.autoSelect && !this.settings.pinnedNode) {
+      const known = this.nodes.map((node) => this.latencies.get(node.name)).filter((item) => item && item.avg !== null);
+      if (known.length) await this.applyDecision(known);
     }
   }
 

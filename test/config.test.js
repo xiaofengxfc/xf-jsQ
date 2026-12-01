@@ -13,8 +13,10 @@ test("系统代理模式关闭 TUN", () => {
   const config = buildMihomoConfig({ nodes, mode: "system", settings: { secret: "s" } });
   assert.equal(config.tun.enable, false);
   assert.equal(config["proxy-groups"][0].name, "AUTO");
-  assert.equal(config["proxy-groups"][0].type, "url-test");
+  // 不能再用 url-test：内核会对全部节点做健康检查，和应用的测速互相打架。
+  assert.equal(config["proxy-groups"][0].type, "select");
   assert.deepEqual(config["proxy-groups"][0].proxies, ["A", "B"]);
+  assert.equal(config["find-process-mode"], "strict");
   // 没有游戏、也不是全局代理时没有任何流量该进代理。
   assert.equal(config.rules.at(-1), "MATCH,DIRECT");
 });
@@ -56,11 +58,29 @@ test("游戏模式仍然放行私网", () => {
   assert.ok(lastPrivate < firstGame, "私网规则应早于游戏进程规则");
 });
 
-test("全局代理模式（代理页）一切走代理且不按国内分流", () => {
+test("全局代理默认国内直连，境外流量走节点", () => {
   const config = buildMihomoConfig({ nodes, mode: "tun", settings: { globalProxy: true, secret: "s" } });
   assert.equal(config.rules.at(-1), "MATCH,GAME");
   assert.ok(!config.rules.includes("MATCH,DIRECT"));
-  assert.ok(!config.rules.some((rule) => rule === "GEOIP,CN,DIRECT"));
+  // 国内站点直连，下载不再被节点带宽拖慢。
+  assert.ok(config.rules.includes("GEOIP,CN,DIRECT"));
+  // Steam 下载 CDN 也直连。
+  assert.ok(config.rules.includes("DOMAIN-SUFFIX,steamcontent.com,DIRECT"));
+  const splitIndex = config.rules.indexOf("GEOIP,CN,DIRECT");
+  assert.ok(splitIndex < config.rules.length - 1, "分流规则必须在 MATCH,GAME 之前");
+});
+
+test("关掉国内直连后，全局代理恢复所有流量走节点", () => {
+  const config = buildMihomoConfig({ nodes, mode: "tun", settings: { globalProxy: true, splitChina: false, secret: "s" } });
+  assert.equal(config.rules.at(-1), "MATCH,GAME");
+  assert.ok(!config.rules.some((rule) => rule.startsWith("GEOIP,CN")));
+  assert.ok(!config.rules.some((rule) => rule.startsWith("DOMAIN-SUFFIX,steamcontent.com")));
+});
+
+test("游戏加速不受国内直连影响，仍然只放行游戏流量", () => {
+  const config = buildMihomoConfig({ nodes, mode: "tun", settings: { profile: steamProfile, splitChina: true, secret: "s" } });
+  assert.equal(config.rules.at(-1), "MATCH,DIRECT");
+  assert.ok(!config.rules.some((rule) => rule.startsWith("GEOIP,CN")));
 });
 
 test("单个游戏按进程分流且不串到 Steam 域名", () => {
@@ -71,10 +91,11 @@ test("单个游戏按进程分流且不串到 Steam 域名", () => {
   assert.equal(config.rules.at(-1), "MATCH,DIRECT");
 });
 
-test("同一份设置下，全局与游戏配置只有兜底规则不同", () => {
+test("同一份设置下，全局与游戏配置的兜底规则不同", () => {
   const game = buildMihomoConfig({ nodes, mode: "system", settings: { profile: steamProfile, secret: "s" } });
   const global = buildMihomoConfig({ nodes, mode: "system", settings: { profile: steamProfile, globalProxy: true, secret: "s" } });
   assert.equal(game.rules.at(-1), "MATCH,DIRECT");
   assert.equal(global.rules.at(-1), "MATCH,GAME");
-  assert.ok(global.rules.length < game.rules.length);
+  assert.ok(!global.rules.some((rule) => rule.startsWith("PROCESS-NAME,")));
+  assert.ok(game.rules.some((rule) => rule.startsWith("PROCESS-NAME,steam.exe")));
 });

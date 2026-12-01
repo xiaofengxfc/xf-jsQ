@@ -55,6 +55,11 @@
               <button data-mode="system">系统代理</button>
             </div>
             <p class="hint" id="modeHint">TUN 接管 Steam 客户端流量（含 UDP），需要管理员权限。</p>
+            <label class="switch-row">
+              <span><strong>国内网站直连</strong><small>国内站点与 Steam 下载直连，不占用节点带宽</small></span>
+              <input id="splitChinaToggle" type="checkbox" />
+              <i></i>
+            </label>
           </section>
 
           <section class="panel">
@@ -65,9 +70,10 @@
               <i></i>
             </label>
             <div class="grid-2">
-              <label class="field compact"><span>测速间隔 (秒)</span><input id="autoInterval" type="number" min="15" step="5" /></label>
+              <label class="field compact"><span>当前线路探测 (秒)</span><input id="autoInterval" type="number" min="15" step="5" /></label>
               <label class="field compact"><span>切换阈值 (ms)</span><input id="switchMargin" type="number" min="0" step="5" /></label>
             </div>
+            <label class="field compact"><span>全量测速间隔 (秒)</span><input id="fullTestInterval" type="number" min="60" step="30" /></label>
             <label class="field compact"><span>测速目标</span><input id="testUrl" type="text" spellcheck="false" /></label>
           </section>
 
@@ -123,7 +129,6 @@
                   <th class="col-pick"></th>
                   <th>节点</th>
                   <th>协议</th>
-                  <th class="num" title="TCP 握手延迟；Hysteria2 等 UDP 节点可能没有此项">入口</th>
                   <th class="num" title="通过该节点实际请求测速目标的端到端延迟">代理延迟</th>
                   <th class="num" title="相邻样本延迟差值的平均值，越低越稳">抖动</th>
                   <th class="num" title="测速请求失败比例">丢包</th>

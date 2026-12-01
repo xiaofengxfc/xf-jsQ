@@ -31,10 +31,15 @@ class AppPrefs(context: Context) {
         get() = prefs.getString("gamePackages", "") ?: ""
         set(value) = prefs.edit().putString("gamePackages", value).apply()
 
-    /** 自动测速间隔（秒），到点后重测并刷新延迟。 */
+    /** 当前线路探测间隔（秒）：到点只重测当前线路，不再每轮全量测 178 个节点。 */
     var autoInterval: Int
         get() = prefs.getInt("autoInterval", 60)
         set(value) = prefs.edit().putInt("autoInterval", value).apply()
+
+    /** 全量测速间隔（秒）：定期重新扫一遍全部节点，用于自动选路。 */
+    var fullTestInterval: Int
+        get() = prefs.getInt("fullTestInterval", 300)
+        set(value) = prefs.edit().putInt("fullTestInterval", value).apply()
 
     /** 用户手动指定过节点：为 true 时自动选路不再抢用户的选择。 */
     var pinnedNode: Boolean

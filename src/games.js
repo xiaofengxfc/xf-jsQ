@@ -1,7 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
-import { browseForExecutable, steamInfo } from "./steam.js";
+import { browseForExecutable, launchDetached, steamInfo, steamLibraries } from "./steam.js";
+import { localGames } from "./local-games.js";
 
 const STEAM_DOMAINS = [
   "steampowered.com",
@@ -82,14 +83,20 @@ export const GAMES = [
 
 const GAME_MAP = new Map(GAMES.map((game) => [game.id, game]));
 
-export function getGame(id) {
-  return GAME_MAP.get(String(id || "")) || null;
+export function getGame(id, steamRoot = "") {
+  const key = String(id || "");
+  const builtin = GAME_MAP.get(key);
+  if (builtin) return builtin;
+  // 本机扫描出来的游戏（Steam appid / common 目录）也有 id，连接和启动都要能查到。
+  // steamRoot 用设置里的 Steam 路径，避免自定义安装目录时查不到。
+  return localGames(false, steamRoot).find((game) => game.id === key) || null;
 }
 
-export function gameProfile(id) {
-  const game = getGame(id);
+export function gameProfile(id, steamRoot = "") {
+  const game = getGame(id, steamRoot);
   if (!game) return null;
-  return { id: game.id, name: game.name, processes: game.processes, domains: game.domains || [] };
+  const processes = [...new Set((game.processes || []).map((name) => String(name || "").trim()).filter(Boolean))];
+  return { id: game.id, name: game.name, processes, domains: game.domains || [] };
 }
 
 let registryCache = null;
@@ -171,22 +178,6 @@ function findExecutable(directory, exeNames, maxDepth = 4) {
   return null;
 }
 
-let libraryCache = null;
-
-function steamLibraries() {
-  if (libraryCache && Date.now() - libraryCache.at < 300000) return libraryCache.paths;
-  const info = steamInfo("");
-  if (!info.installed) return [];
-  const libraries = new Set([info.steamPath]);
-  try {
-    const text = fs.readFileSync(path.join(info.steamPath, "steamapps", "libraryfolders.vdf"), "utf8");
-    for (const match of text.matchAll(/"path"\s+"([^"]+)"/g)) libraries.add(match[1].replace(/\\\\/g, "\\"));
-  } catch {}
-  const paths = [...libraries].filter((item) => fs.existsSync(path.join(item, "steamapps")));
-  libraryCache = { at: Date.now(), paths };
-  return paths;
-}
-
 function driveRoots() {
   const roots = [];
   for (let code = 67; code <= 90; code += 1) {
@@ -221,7 +212,10 @@ function findInCommon(game) {
 }
 
 export function detectGame(id, savedPaths = {}) {
-  const game = getGame(id);
+  // 本机扫描到的游戏路径由扫描结果直接给出，不再走注册表/目录猜测。
+  const local = localGames(false, savedPaths.steam || "").find((game) => game.id === String(id || ""));
+  if (local) return { path: local.exePath, source: "local" };
+  const game = GAME_MAP.get(String(id || ""));
   if (!game) return null;
   if (game.steam) {
     const info = steamInfo(savedPaths[id] || "");
@@ -232,16 +226,53 @@ export function detectGame(id, savedPaths = {}) {
   return findInSteam(game) || findInRegistry(game) || findInCommon(game) || null;
 }
 
+function samePath(left, right) {
+  try { return path.resolve(left).toLowerCase() === path.resolve(right).toLowerCase(); } catch { return false; }
+}
+
+/**
+ * 把扫描到的本机 Steam 游戏并进内置清单：
+ * - 清单里已有的（CS2、街霸6 这类）补上真实安装路径与 appid，仍然只出现一次；
+ * - 清单里没有的（RE4、PBZ 这类）作为「本机游戏」追加，左栏游戏库才能看到。
+ */
+function mergeLocalGames(catalog, scanned) {
+  const extras = [];
+  for (const item of scanned) {
+    const folders = [item.folder, item.name].map((value) => String(value || "").toLowerCase());
+    const target = catalog.find((game) => {
+      if (game.steamAppId && item.appid && String(game.steamAppId) === String(item.appid)) return true;
+      const hints = [...(game.steamFolders || []), ...(game.pathHints || []).map((hint) => path.basename(String(hint)))];
+      if (hints.some((hint) => folders.includes(String(hint).toLowerCase()))) return true;
+      return game.detectedPath ? samePath(game.detectedPath, item.exePath) : false;
+    });
+    if (target) {
+      target.installed = true;
+      if (!target.detectedPath || target.source !== "manual") target.detectedPath = item.exePath;
+      if (target.source !== "manual") target.source = item.source;
+      target.steamAppId = item.appid || null;
+      target.steamFolder = item.folder;
+      continue;
+    }
+    extras.push({ ...item, localGame: true });
+  }
+  return extras;
+}
+
 export function detectAllGames(savedPaths = {}) {
-  return GAMES.map((game) => {
+  const catalog = GAMES.map((game) => {
     let detected = null;
     try { detected = detectGame(game.id, savedPaths); } catch {}
     return {
       id: game.id, name: game.name, short: game.short, category: game.category, tone: game.tone,
       icon: "/game-icons/" + game.id + ".png",
       installed: Boolean(detected), detectedPath: detected?.path || null, source: detected?.source || null,
+      steamFolders: game.steamFolders || [], pathHints: game.pathHints || [],
+      processes: game.processes || [], steam: Boolean(game.steam),
     };
   });
+  let scanned = [];
+  try { scanned = localGames(false, savedPaths.steam || ""); } catch {}
+  return [...catalog, ...mergeLocalGames(catalog, scanned)];
 }
 
 export function validateGamePath(filePath) {
@@ -254,9 +285,9 @@ export function validateGamePath(filePath) {
 
 export function launchGame(filePath) {
   const resolved = validateGamePath(filePath);
-  const child = spawn(resolved, [], { cwd: path.dirname(resolved), detached: true, stdio: "ignore", windowsHide: false });
-  child.unref();
-  return { pid: child.pid, path: resolved };
+  // 经 shell 启动（explorer），子进程不会继承本程序的管理员权限：
+  // 以管理员跑 TUN 时，直接 spawn 会让游戏连不上普通权限的 Steam 客户端。
+  return { ...launchDetached(resolved), path: resolved };
 }
 
 export function gameBrowseFilter(game) {

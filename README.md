@@ -10,8 +10,10 @@
 
 ## 功能
 
-- **启动即可用**：打开控制台后自动测速全部节点，选中当前网络下延迟最低的节点
+- **启动即可用**：打开控制台后逐条回填节点延迟（178 个节点约 15–25 秒），失败节点自动补测一次；默认每 5 分钟才全量扫一遍，其余时间只探当前线路，游戏进行中暂停全量扫描
 - **19 款首批游戏**：Steam 平台、超级大动物逃杀、街霸6、英雄联盟、无畏契约、原神、崩坏：星穹铁道、绝区零、CS2、DOTA2、PUBG、APEX、永劫无间、三角洲行动、守望先锋、彩虹六号、幻兽帕鲁、命运 2、星际战甲
+- **本机游戏库**：扫描所有 Steam 库的 `appmanifest_*.acf` 与 `steamapps/common`，本机下载了但不在首批清单里的游戏也会出现在左栏（可手动指定路径）
+- **Steam 游戏经 Steam 启动**：解析 appmanifest 拿到 appid，用 `steam://rungameid/<appid>` 让 Steam 自己拉起游戏；客户端以管理员跑 TUN 时也不会把游戏变成管理员进程，避免 "This game requires you to be logged into Steam while playing"
 - **官方图标**：Steam 库官方封面、Steam 官方标志，以及 Riot / 米哈游官方图标；游戏卡片不再使用文字占位
 - **自动找路径**：Steam 库、注册表、常见安装目录自动探测；找不到时弹窗选择 exe，路径保存到本机
 - **范围由入口决定**：游戏页点加速只加速选中的那个游戏（按进程/域名分流，其他流量直连）；代理页点加速是全局代理。没有"加速范围"开关，也不用在设置里选来选去
@@ -20,7 +22,9 @@
 - **本地端口可编辑**：设置页可修改 1024–65535 的本地代理端口，保存后自动重启内核
 - **全协议节点**：Hysteria2、VLESS（WS / gRPC / Reality）、VMess、Trojan、Shadowsocks、SSR、TUIC、SOCKS5
 - **两种订阅格式**：Base64 节点列表、Clash YAML
-- **自动选路**：周期性测速 + 迟滞防抖（默认领先 20ms 且连续 2 轮才切换）
+- **自动选路**：当前线路每 60 秒轻量探测 + 每 5 分钟全量测速 + 迟滞防抖（默认领先 20ms 且连续 2 轮才切换）
+- **全局代理国内直连**：默认国内站点与 Steam 下载 CDN 直连，不占用节点带宽；设置里可以关掉
+- **Google Play 下载直连国内缓存**：手机的全局加速下，Google 会把 Play 下载 302 到国内缓存 gvt1-cn.com；手机端把这段（203.208.32.0/19）改为直连，下载不再绕境外节点卡住
 - **崩溃恢复**：退出时自动还原系统代理
 
 ## 快速开始
@@ -114,7 +118,8 @@ scripts/sync-shared.mjs      把 shared/ 同步到手机端 assets
 scripts/preview-server.mjs   假数据预览服务（只用来调界面/截图）
 scripts/capture.ps1          Edge 无头截图
 src/games.js         游戏清单、路径探测、启动
-src/steam.js         Steam 路径识别
+src/local-games.js   本机 Steam 库扫描（appmanifest + common 目录）
+src/steam.js         Steam 路径识别、appid 解析、Steam 启动
 src/protocols.js     节点 URI 解析
 src/subscription.js  订阅下载与格式识别
 src/config.js        mihomo 配置生成（按游戏进程/域名分流）
@@ -130,12 +135,12 @@ test/                单元测试
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/status` | 完整状态（节点、选中节点、内核、日志） |
-| GET | `/api/games` | 游戏库和安装路径 |
+| GET | `/api/status` | 完整状态（节点、选中节点、测速进度、内核、日志） |
+| GET | `/api/games` | 内置清单 + 本机扫描到的游戏（含安装路径与 appid） |
 | POST | `/api/games/detect` | `{ "id": "cs2" }` 自动检测路径 |
 | POST | `/api/games/path` | `{ "id": "cs2", "path": "..." }` 保存路径 |
 | POST | `/api/games/browse` | 打开 Windows 文件选择框 |
-| POST | `/api/games/launch` | `{ "id": "cs2" }` 启动游戏 |
+| POST | `/api/games/launch` | `{ "id": "cs2" }` 启动游戏；Steam 游戏走 Steam 客户端启动 |
 | POST | `/api/subscription` | `{ "url": "..." }` 导入订阅 |
 | POST | `/api/test` | `{ "samples": 3 }` 全部测速 |
 | POST | `/api/connect` | `{ "mode": "tun", "gameId": "cs2", "node": "..." }` |
@@ -157,7 +162,7 @@ test/                单元测试
 npm test
 ```
 
-目前 29 项：协议解析、订阅格式、游戏目录、配置分流、全局代理、Steam 路径、自动选路迟滞。
+目前 75 项：协议解析、订阅格式、游戏目录与本机扫描、配置分流、全局代理与国内直连、Steam appid、测速回填与补测、自动选路迟滞、测速降频调度。
 
 ## 安全说明
 

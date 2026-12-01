@@ -49,13 +49,19 @@ object AppController {
     @Volatile var lastTestAt: Long = 0L
         private set
     @Volatile private var testing = false
+    @Volatile private var lastFullTestAt = 0L
+    private val testedNodes: MutableSet<String> = java.util.Collections.synchronizedSet(HashSet<String>())
+    @Volatile private var testProgress: TestProgress? = null
+    private data class TestProgress(val running: Boolean, val tested: Int, val total: Int, val alive: Int, val startedAt: Long)
     @Volatile private var latencyProbeRunning = false
     private var lastLatencyProbeAt = 0L
     @Volatile private var appVisible = false
     private var autoLoop: Thread? = null
 
     private val logs = ArrayList<LogEntry>()
-    private val executor = Executors.newFixedThreadPool(4)
+    // 178 个节点、4 个线程时一轮要一两分钟，界面长时间只有一小部分节点有延迟；
+    // 16 个线程能把整轮压到十几秒，失败节点再补测一次。
+    private val executor = Executors.newFixedThreadPool(16)
     private var tunnelPid = 0
     private var lastTrafficAt = 0L
     private var downloadTotal = 0L
@@ -165,8 +171,11 @@ object AppController {
             if (latency != null) {
                 item.put("latency", JSONObject().put("avg", latency.avg).put("entryMs", latency.entryMs ?: JSONObject.NULL))
             }
+            // 区分"还没测"和"测了但不可用"：界面把后者显示成「不可用」而不是一列 "--"。
+            item.put("tested", testedNodes.contains(node.name))
             nodeArray.put(item)
         }
+        val progress = testProgress
 
         if (connected && System.currentTimeMillis() - lastTrafficAt > 1500) {
             lastTrafficAt = System.currentTimeMillis()
@@ -192,6 +201,15 @@ object AppController {
             .put("busy", busy ?: JSONObject.NULL)
             .put("lastError", lastError ?: JSONObject.NULL)
             .put("nodes", nodeArray)
+            .put(
+                "test",
+                JSONObject()
+                    .put("running", progress?.running ?: false)
+                    .put("tested", progress?.tested ?: 0)
+                    .put("total", progress?.total ?: nodes.size)
+                    .put("alive", progress?.alive ?: latencies.size)
+                    .put("startedAt", progress?.startedAt ?: 0L)
+            )
             .put("subscriptions", subscriptionsJson())
             .put(
                 "subscription",
@@ -332,9 +350,14 @@ object AppController {
         lastError = null
         if (quiet && testing) return statusJson()
         testing = true
+        val startedAt = System.currentTimeMillis()
+        val total = nodes.size
+        testProgress = TestProgress(true, 0, total, 0, startedAt)
         try {
             if (nodes.isEmpty()) throw IllegalStateException("请先导入订阅")
             if (!connected) ensureTestCore()
+            val finished = java.util.concurrent.atomic.AtomicInteger(0)
+            val alive = java.util.concurrent.atomic.AtomicInteger(0)
             val tasks = nodes.map { node ->
                 executor.submit {
                     try {
@@ -342,36 +365,75 @@ object AppController {
                         // TCP 握手对所有节点几乎一样，拿它当延迟会选出走不通的线路。
                         val delay = MihomoManager.proxyDelay(node.name, prefs.testUrl, 5000)
                         latencies[node.name] = NodeLatency(delay, tcpPing(node.server, node.port))
+                        alive.incrementAndGet()
                     } catch (_: Exception) {
                         // 真实往返失败就是这条线路不可用，不能退回 TCP 握手冒充延迟。
                         latencies.remove(node.name)
+                    } finally {
+                        testedNodes.add(node.name)
+                        testProgress = TestProgress(true, finished.incrementAndGet(), total, alive.get(), startedAt)
                     }
                 }
             }
             tasks.forEach { it.get() }
-            // 自动选路：未手动锁定节点时，始终切到当前可用的最低延迟节点。
-            if (prefs.autoSelect && !prefs.pinnedNode) {
-                val best = bestNode()
-                if (best != null && best != selected) {
-                    val from = selected
-                    selected = best
-                    prefs.selectedNode = best
-                    if (connected) runCatching { MihomoManager.select("GAME", best) }
-                    log("自动选路: " + (from ?: "初始") + " → " + best + " (" + (latencies[best]?.avg ?: 0) + "ms)", "switch")
-                    syncNotificationNode()
+            // 单次失败常常只是握手抖动：失败节点补测一次再判定不可用。
+            val failed = nodes.filter { latencies[it.name] == null }
+            if (failed.isNotEmpty()) {
+                val retries = failed.map { node ->
+                    executor.submit {
+                        try {
+                            val delay = MihomoManager.proxyDelay(node.name, prefs.testUrl, 7000)
+                            latencies[node.name] = NodeLatency(delay, null)
+                            alive.incrementAndGet()
+                        } catch (_: Exception) {
+                        } finally {
+                            testProgress = TestProgress(true, total, total, alive.get(), startedAt)
+                        }
+                    }
                 }
+                retries.forEach { it.get() }
             }
+            applyAutoSelection()
             lastTestAt = System.currentTimeMillis()
-            val alive = latencies.size
-            log("测速完成: " + alive + "/" + nodes.size + " 个节点可用")
+            lastFullTestAt = lastTestAt
+            log("测速完成: " + latencies.size + "/" + nodes.size + " 个节点可用")
+            testProgress = TestProgress(false, total, total, latencies.size, startedAt)
             return statusJson()
         } catch (error: Exception) {
             lastError = error.message ?: error.toString()
+            testProgress = testProgress?.copy(running = false)
             if (!quiet) throw error
             return statusJson()
         } finally {
             testing = false
             if (!quiet) setBusy(null)
+        }
+    }
+
+    /** 自动选路：未手动锁定节点时，切到当前可用的最低延迟节点。 */
+    private fun applyAutoSelection() {
+        if (!prefs.autoSelect || prefs.pinnedNode) return
+        val best = bestNode() ?: return
+        if (best == selected) return
+        val from = selected
+        selected = best
+        prefs.selectedNode = best
+        if (connected) runCatching { MihomoManager.select("GAME", best) }
+        log("自动选路: " + (from ?: "初始") + " → " + best + " (" + (latencies[best]?.avg ?: 0) + "ms)", "switch")
+        syncNotificationNode()
+    }
+
+    /** 轻量轮：只重测当前线路，再用已有数据决定是否切换。 */
+    private fun probeCurrentNode() {
+        val name = selected ?: bestNode() ?: nodes.firstOrNull()?.name ?: return
+        try {
+            val delay = MihomoManager.proxyDelay(name, prefs.testUrl, 5000)
+            latencies[name] = NodeLatency(delay, null)
+            testedNodes.add(name)
+            lastTestAt = System.currentTimeMillis()
+            applyAutoSelection()
+        } catch (_: Exception) {
+            // 探测失败不改旧数据，下一轮再试。
         }
     }
 
@@ -392,7 +454,11 @@ object AppController {
                     // 已连接时后台也要刷新延迟；未连接时只在界面前台才测，避免空转耗电。
                     if (!connected && !appVisible) continue
                     try {
-                        testNodes(quiet = true)
+                        // 不再每个间隔都全量测 178 个节点：只探当前线路，
+                        // 全量扫描按 fullTestInterval 定期做（默认 5 分钟）。
+                        val fullInterval = maxOf(60, prefs.fullTestInterval)
+                        val due = System.currentTimeMillis() - lastFullTestAt >= fullInterval * 1000L
+                        if (due) testNodes(quiet = true) else probeCurrentNode()
                     } catch (_: Exception) {
                     }
                 }
@@ -412,7 +478,13 @@ object AppController {
         startAutoLoop()
         // 回到前台先补一次测速，避免看到上次退出时的旧延迟。
         Thread {
-            runCatching { Thread.sleep(600); if (!testing) testNodes(quiet = true) }
+            runCatching {
+                Thread.sleep(600)
+                if (!testing) {
+                    val fullInterval = maxOf(60, prefs.fullTestInterval)
+                    if (System.currentTimeMillis() - lastFullTestAt >= fullInterval * 1000L) testNodes(quiet = true) else probeCurrentNode()
+                }
+            }
         }.apply { isDaemon = true }.start()
     }
 

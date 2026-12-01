@@ -47,34 +47,44 @@ export async function measureNode(core, node, options = {}) {
   const url = options.url || "https://www.gstatic.com/generate_204";
   const timeout = Number(options.timeout) || 5000;
   const values = [];
+  const errors = [];
   let failures = 0;
   for (let index = 0; index < samples; index += 1) {
     try {
       values.push(await core.proxyDelay(node.name, url, timeout));
-    } catch {
+    } catch (error) {
       failures += 1;
+      if (errors.length < 3) errors.push(String(error?.message || error || "超时"));
     }
   }
   const result = stats(values, failures, samples);
   // entryMs 只用于界面展示"接入机房握手有多快"，绝不参与打分：
   // 同机场的多个节点常常共用同一个 CDN 入口 IP，TCP 握手对所有节点几乎一样，
   // 加了它反而会把真正走不通的线路排到前面。
-  return { name: node.name, type: node.type, server: node.server, port: node.port, samples, entryMs: null, ...result };
+  return { name: node.name, type: node.type, server: node.server, port: node.port, samples, entryMs: null, ...result, errors };
 }
 
 export async function measureAll(core, nodes, options = {}) {
-  const concurrency = Math.max(1, Number(options.concurrency) || 4);
+  const concurrency = Math.max(1, Number(options.concurrency) || 12);
   const queue = [...nodes];
   const results = [];
+  const total = nodes.length;
+  const onResult = typeof options.onResult === "function" ? options.onResult : null;
+  let completed = 0;
   const worker = async () => {
     while (queue.length) {
       const node = queue.shift();
       if (!node) return;
+      let result;
       try {
-        results.push(await measureNode(core, node, options));
+        result = await measureNode(core, node, options);
       } catch (error) {
-        results.push({ name: node.name, type: node.type, server: node.server, port: node.port, samples: options.samples || 3, min: null, avg: null, max: null, jitter: null, loss: 1, score: Number.POSITIVE_INFINITY, entryMs: null, error: error.message });
+        result = { name: node.name, type: node.type, server: node.server, port: node.port, samples: options.samples || 1, min: null, avg: null, max: null, jitter: null, loss: 1, score: Number.POSITIVE_INFINITY, entryMs: null, errors: [String(error?.message || error)], error: error.message };
       }
+      results.push(result);
+      completed += 1;
+      // 逐条回填：界面不用等整轮测完才看到延迟。
+      try { onResult?.(result, completed, total); } catch {}
     }
   };
   await Promise.all(Array.from({ length: Math.min(concurrency, nodes.length) }, worker));

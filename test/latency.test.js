@@ -32,6 +32,32 @@ test("全部样本失败时记为不可用，不会退化成任何 TCP 猜测值
   assert.equal(result.entryMs, null);
 });
 
+test("测速结果逐条回填，不必等整轮结束", async () => {
+  const core = fakeCore({ a: 60, b: 80, c: 100 });
+  const seen = [];
+  const results = await measureAll(core, [
+    { name: "a", type: "vless", server: "1.1.1.1", port: 443 },
+    { name: "b", type: "vless", server: "2.2.2.2", port: 443 },
+    { name: "c", type: "vless", server: "3.3.3.3", port: 443 },
+  ], { samples: 1, concurrency: 2, onResult: (result, done, total) => seen.push([result.name, done, total]) });
+  assert.equal(seen.length, 3);
+  assert.deepEqual(seen.map((item) => item[1]), [1, 2, 3]);
+  assert.ok(seen.every((item) => item[2] === 3));
+  assert.equal(results.length, 3);
+  assert.equal(results[0].name, "a");
+});
+
+test("单条测速失败会记录原因，不会抛掉整轮", async () => {
+  const core = fakeCore({ a: 60 });
+  const results = await measureAll(core, [
+    { name: "a", type: "vless", server: "1.1.1.1", port: 443 },
+    { name: "dead", type: "vmess", server: "2.2.2.2", port: 80 },
+  ], { samples: 1, concurrency: 2 });
+  const dead = results.find((item) => item.name === "dead");
+  assert.equal(dead.avg, null);
+  assert.deepEqual(dead.errors, ["超时"]);
+});
+
 test("入口握手时间不参与综合分", async () => {
   const core = fakeCore({ a: 100, b: 100 });
   const [a, b] = await measureAll(core, [

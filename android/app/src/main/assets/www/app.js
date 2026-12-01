@@ -86,9 +86,12 @@ function renderUnsafe() {
     : "尚未导入";
   renderSubscriptions(status.subscriptions || []);
   const tested = status.settings?.lastTestAt;
-  $("#testedText").textContent = tested
-    ? "上次测速 " + new Date(tested).toLocaleTimeString("zh-CN", { hour12: false })
-    : "尚未测速";
+  const progress = status.test;
+  $("#testedText").textContent = progress?.running
+    ? "正在测速 " + (progress.tested || 0) + "/" + (progress.total || 0) + " 个节点"
+    : tested
+      ? "上次测速 " + new Date(tested).toLocaleTimeString("zh-CN", { hour12: false }) + (progress?.alive ? " · 可用 " + progress.alive : "")
+      : "尚未测速";
   $("#versionText").textContent = "v" + status.version;
   $("#coreText").textContent = status.core?.running ? ("mihomo " + (status.core.version ? "v" + status.core.version : "运行中")) : "未启动";
   $("#portText").textContent = String(status.settings?.mixedPort || 7890);
@@ -124,7 +127,7 @@ function renderUnsafe() {
 
   const list = $("#nodeList");
   const nodeKey = [
-    status.nodes.map((node) => node.name + ":" + (node.latency?.avg ?? "")).join(","),
+    status.nodes.map((node) => node.name + ":" + (node.latency?.avg ?? "") + ":" + (node.tested ? 1 : 0)).join(","),
     status.selected || "",
     isAutoMode(status) ? "auto" : "pinned",
   ].join("|");

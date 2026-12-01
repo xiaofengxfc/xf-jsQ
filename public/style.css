@@ -917,13 +917,15 @@ tr.dead .lat-bar { display: none; }
 .pick-radio { position: relative; width: 18px; height: 18px; flex: none; border: 2px solid #d8dee7; border-radius: 50%; }
 .pick-row.active .pick-radio { border-color: var(--accent); }
 .pick-row.active .pick-radio::after { content: ""; position: absolute; inset: 3px; border-radius: 50%; background: var(--accent); }
+
+/* 节点选择弹窗里的测速进度 */
+.pick-progress {
+
+/* 节点行文字/延迟（电脑端弹窗与手机端同一套标记，之前只给手机端写了样式） */
 .pick-info { display: flex; flex: 1; flex-direction: column; gap: 2px; min-width: 0; }
 .pick-info strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 600; }
 .pick-info small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: var(--muted); }
 .pick-lat { flex: none; font-style: normal; font-size: 12px; color: var(--muted); }
 .pick-lat.good { color: var(--green); }
-.pick-lat.mid { color: var(--amber); }
+.pick-lat.mid { color: var(--red); }
 .pick-lat.bad { color: var(--red); }
-
-/* 节点选择弹窗必须盖在加速页（z-index 90）之上 */
-#nodeModal { z-index: 120; }

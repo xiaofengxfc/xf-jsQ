@@ -230,7 +230,16 @@ function renderAccelScreen(status) {
 function renderNodePicker(status) {
   const list = $("#nodePickerList");
   if (!list) return;
-  list.innerHTML = pickListHtml(status);
+  const test = status?.test;
+  // 测速进度放在列表最上面：178 个节点一轮只要十几秒，用户能看到数字在涨，不会误以为没测。
+  const progress = test && (test.running || test.tested)
+    ? '<div class="pick-progress">'
+      + (test.running ? "正在测速 " : "最近一轮 ")
+      + (test.tested || 0) + "/" + (test.total || 0) + " 个节点"
+      + (test.alive ? " · 可用 " + test.alive : "")
+      + "</div>"
+    : "";
+  list.innerHTML = progress + pickListHtml(status);
 }
 
 function render() {

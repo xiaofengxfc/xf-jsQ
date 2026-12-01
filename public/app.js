@@ -165,7 +165,9 @@ function renderChrome() {
   $("#currentPort").textContent = status.settings.mixedPort;
 
   $("#autoToggle").checked = Boolean(status.settings.autoSelect);
+  $("#splitChinaToggle").checked = status.settings.splitChina !== false;
   if (document.activeElement !== $("#autoInterval")) $("#autoInterval").value = status.settings.autoInterval;
+  if (document.activeElement !== $("#fullTestInterval")) $("#fullTestInterval").value = status.settings.fullTestInterval || 300;
   if (document.activeElement !== $("#switchMargin")) $("#switchMargin").value = status.settings.switchMargin;
   if (document.activeElement !== $("#testUrl")) $("#testUrl").value = status.settings.testUrl;
   if (document.activeElement !== $("#subUrl")) $("#subUrl").value = status.settings.subscriptionUrl || "";
@@ -204,7 +206,10 @@ function renderNodes() {
   const hasAny = status.nodes.length > 0;
   empty.classList.toggle("show", !hasAny);
   body.innerHTML = "";
-  $("#nodeCount").textContent = status.nodes.length + " 个节点" + (nodes.length !== status.nodes.length ? " · 显示 " + nodes.length : "");
+  const test = status.test || null;
+  $("#nodeCount").textContent = status.nodes.length + " 个节点"
+    + (nodes.length !== status.nodes.length ? " · 显示 " + nodes.length : "")
+    + (test?.running ? " · 测速中 " + (test.tested || 0) + "/" + (test.total || 0) : test?.tested ? " · 可用 " + (test.alive || 0) : "");
 
   const maxAvg = Math.max(1, ...nodes.map((node) => node.latency?.avg || 0));
   body.innerHTML = nodes.map((node) => {
@@ -219,8 +224,7 @@ function renderNodes() {
       + '<td class="col-pick"><span class="pick"></span></td>'
       + '<td><div class="node-cell"><span class="flag">' + escapeHtml(flag) + '</span><div><span class="node-name">' + escapeHtml(displayName) + '</span><span class="node-addr">' + escapeHtml(node.server + ":" + node.port) + '</span></div></div></td>'
       + '<td><span class="proto ' + escapeHtml(node.type) + '">' + escapeHtml({ hysteria2: "HY2", shadowsocks: "SS" }[node.type] || node.type) + '</span></td>'
-      + '<td class="num metric ' + latencyClass(latency?.entryMs) + '">' + (latency?.entryMs ? formatMs(latency.entryMs) : "--") + '</td>'
-      + '<td class="num"><div class="lat-cell"><span class="metric ' + latencyClass(latency?.avg) + '">' + formatMs(latency?.avg) + '</span><span class="lat-bar"><i style="width:' + width + '%;background:' + barColor(latency?.avg) + '"></i></span></div></td>'
+      + '<td class="num"><div class="lat-cell"><span class="metric ' + latencyClass(latency?.avg) + '">' + (alive ? formatMs(latency?.avg) : node.tested ? "不可用" : "--") + '</span><span class="lat-bar"><i style="width:' + width + '%;background:' + barColor(latency?.avg) + '"></i></span></div></td>'
       + '<td class="num metric ' + latencyClass(latency?.jitter) + '">' + (latency?.jitter === null || latency?.jitter === undefined ? "--" : latency.jitter + " ms") + '</td>'
       + '<td class="num metric ' + (latency && latency.loss > 0 ? "bad" : "none") + '">' + (latency ? Math.round((latency.loss || 0) * 100) + "%" : "--") + '</td>'
       + '<td class="num metric none">' + (latency?.score && Number.isFinite(latency.score) ? latency.score : "--") + '</td>'
@@ -352,6 +356,14 @@ function bind() {
     });
   });
 
+  $("#splitChinaToggle").addEventListener("change", async (event) => {
+    try {
+      await api("/api/settings", { splitChina: event.target.checked });
+      toast(event.target.checked ? "国内网站将直连，下载更快" : "所有流量将走节点", true);
+      await refresh();
+    } catch (error) { toast(error.message); }
+  });
+
   $("#autoToggle").addEventListener("change", async (event) => {
     try {
       await api("/api/settings", { autoSelect: event.target.checked });
@@ -369,6 +381,7 @@ function bind() {
     });
   };
   saveNumber("#autoInterval", "autoInterval");
+  saveNumber("#fullTestInterval", "fullTestInterval");
   saveNumber("#switchMargin", "switchMargin");
   const savePort = async () => {
     const value = Number($("#mixedPortInput").value);

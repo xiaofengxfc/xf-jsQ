@@ -45,11 +45,17 @@ function status(scenario, state) {
       { name: "HK-01 VLESS 优选", type: "vless", server: "hk01.example.com", port: 443, latency: { avg: 68 + wave, min: 61, max: 92, jitter: 4, loss: 0, score: 74 } },
       { name: "JP-02 Hysteria2", type: "hysteria2", server: "jp02.example.com", port: 443, latency: { avg: 92, min: 84, max: 120, jitter: 7, loss: 0.01, score: 110 } },
       { name: "SG-03 Trojan", type: "trojan", server: "sg03.example.com", port: 443, latency: { avg: 135, min: 121, max: 180, jitter: 12, loss: 0.03, score: 160 } },
+      { name: "US-04 VMess 备用", type: "vmess", server: "us04.example.com", port: 80, latency: null, tested: true },
     ],
+    test: { running: state.warming, tested: state.warming ? 3 : 4, total: 4, alive: 2, startedAt: Date.now() },
     selected: state.pinned ? state.selectedNode : BEST_NODE,
     subscription: { count: 12, url: "https://example.com/sub", format: "clash" },
-    settings: { mode: "tun", gamePackages: ["cs2"], mixedPort: 7890, autoSelect: state.autoSelect, pinned: state.pinned, lastTestAt: Date.now() },
-    core: { running: true, version: "1.19.0", admin: true, uptime: 23 * 1000 },
+    settings: {
+      mode: "tun", gamePackages: ["cs2"], mixedPort: 7890, autoSelect: state.autoSelect, pinned: state.pinned,
+      lastTestAt: Date.now(), autoInterval: 60, fullTestInterval: 300, splitChina: true,
+      testUrl: "https://www.gstatic.com/generate_204", switchMargin: 20,
+    },
+    core: { running: true, version: "1.19.0", admin: true, pid: 4242, uptime: 23 * 1000 },
     stats: { download: 3145728, upload: 524288 },
     version: "0.4.2", activeGame: null, globalProxy: false, subscriptions: [], logs: [],
   };
@@ -172,7 +178,13 @@ export function startPreview({ mode = "desktop", port = 5181 } = {}) {
     if (pathname.startsWith("/game-icons/")) return serveFile(response, path.join(PUBLIC_DIR, pathname.slice(1)));
     if (pathname.startsWith("/shared/")) return serveFile(response, path.join(SHARED_DIR, pathname.slice("/shared/".length)));
     const baseDir = mode === "android" ? ANDROID_WWW : PUBLIC_DIR;
-    const relative = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
+    const relative = pathname === "/"
+      ? "index.html"
+      : pathname === "/settings" || pathname === "/settings/"
+        ? "settings.html"
+        : pathname === "/proxy" || pathname === "/proxy/"
+          ? "proxy.html"
+          : pathname.replace(/^\/+/, "");
     const filePath = path.resolve(baseDir, relative);
     if (!filePath.startsWith(baseDir + path.sep)) { response.writeHead(403); return response.end("Forbidden"); }
     return serveFile(response, filePath);
