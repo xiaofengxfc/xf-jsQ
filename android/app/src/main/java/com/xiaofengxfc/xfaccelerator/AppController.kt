@@ -35,6 +35,9 @@ object AppController {
 
     @Volatile var connected: Boolean = false
         private set
+    /** 连接成功那一刻；界面「已加速」按它算，网页重开/进程重建都不该把计时清零。 */
+    @Volatile var connectedAt: Long = 0L
+        private set
     @Volatile var connecting: Boolean = false
         private set
     @Volatile var selected: String? = null
@@ -194,6 +197,9 @@ object AppController {
         return JSONObject()
             .put("version", BuildConfig.VERSION_NAME)
             .put("connected", connected)
+            // 绝对时间戳，页面每秒自己重算；不是「已加速多少毫秒」，免得轮询间隔把计时卡住。
+            .put("connectedSince", if (connected) connectedAt else 0L)
+            .put("network", NetworkState.detect(appContext))
             .put("connecting", connecting)
             // scope 是本次连接的运行时状态（global/game），放在顶层给界面判断用。
             .put("scope", if (connected) activeScope else "global")
@@ -532,6 +538,7 @@ object AppController {
             MihomoManager.start(config, 0)
             coreVersion = MihomoManager.version()
             startTunnel(tunFd)
+            connectedAt = System.currentTimeMillis()
             connected = true
             connecting = false
             prefs.selectedNode = selected ?: ""
@@ -542,6 +549,7 @@ object AppController {
         } catch (error: Exception) {
             stopTunnel()
             connected = false
+            connectedAt = 0L
             connecting = false
             lastError = error.message ?: error.toString()
             log("连接失败: " + lastError, "error")
@@ -637,6 +645,7 @@ object AppController {
             MihomoManager.stop()
         } finally {
             connected = false
+            connectedAt = 0L
             connecting = false
             activeScope = "global"
             // 断开后不再需要后台测速；界面在前台时保留循环继续刷新延迟。

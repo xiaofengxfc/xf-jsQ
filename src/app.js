@@ -9,6 +9,7 @@ import { measureAll, AutoSelector } from "./latency.js";
 import { backupSystemProxy, clearSystemProxy, getSystemProxy, setSystemProxy } from "./systemproxy.js";
 import { browseForExecutable, findSteamApp, launchSteam, launchSteamGame, resolveSteamRoot, steamInfo } from "./steam.js";
 import { detectAllGames, detectGame, gameBrowseFilter, gameProfile, getGame, launchGame, validateGamePath } from "./games.js";
+import { NetworkMonitor } from "./network.js";
 
 const APP_VERSION = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, "package.json"), "utf8")).version;
 const DATA_DIR = process.env.XF_DATA_DIR ? path.resolve(process.env.XF_DATA_DIR) : path.join(PROJECT_ROOT, "data");
@@ -102,6 +103,10 @@ export class AcceleratorApp {
     this.steamCache = null;
     this.gamesCache = null;
     this.connected = false;
+    // 连接成功那一刻；「已加速」按它算，不能拿内核进程启动时间顶替（换线路/改设置都会重启内核）。
+    this.connectedAt = null;
+    this.network = new NetworkMonitor();
+    this.network.start();
     this.busy = null;
     this.lastError = null;
     this.lastTestAt = null;
@@ -192,6 +197,9 @@ export class AcceleratorApp {
         uptime,
       },
       connected: this.connected,
+      // 已加速时刻用绝对时间戳传给界面：页面每秒自己重算，重开窗口/页面也不会清零。
+      connectedSince: this.connected ? this.connectedAt : null,
+      network: this.network.current(),
       selected: this.selected || (this.connected ? this.fastestNodeName() : null),
       activeGame: this.activeGame,
       globalProxy: this.globalProxy,
@@ -502,6 +510,7 @@ export class AcceleratorApp {
         clearSystemProxy(DATA_DIR);
       }
       this.connected = true;
+      this.connectedAt = Date.now();
       this.selected = target;
       this.settings.mode = mode;
       this.settings.selectedNode = target;
@@ -522,6 +531,7 @@ export class AcceleratorApp {
       // 用户看到的就是"连上后所有网站都打不开"。
       try { clearSystemProxy(DATA_DIR); } catch {}
       this.connected = false;
+      this.connectedAt = null;
       this.proxyCache = { at: 0, value: { enabled: false, server: "" } };
       this.stopAutoLoop();
       throw error;
@@ -538,6 +548,7 @@ export class AcceleratorApp {
       await this.core.stop();
       clearSystemProxy(DATA_DIR);
       this.connected = false;
+      this.connectedAt = null;
       this.selected = null;
       this.activeGame = null;
       this.globalProxy = false;
@@ -840,8 +851,10 @@ export class AcceleratorApp {
 
   async shutdown() {
     this.stopAutoLoop();
+    this.network.stop();
     try { await this.core.stop(); } catch {}
     try { clearSystemProxy(DATA_DIR); } catch {}
     this.connected = false;
+    this.connectedAt = null;
   }
 }

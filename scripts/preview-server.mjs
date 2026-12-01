@@ -41,6 +41,9 @@ function status(scenario, state) {
   const wave = Math.round(7 * Math.sin(tick / 2));
   const base = {
     connected: false, connecting: false, busy: null, warming: Boolean(state.warming),
+    // 网络类型与连接时刻都照真实后端的形状给：界面只认这两个字段。
+    network: { type: state.networkType || "wifi" },
+    connectedSince: 0,
     nodes: [
       { name: "HK-01 VLESS 优选", type: "vless", server: "hk01.example.com", port: 443, latency: { avg: 68 + wave, min: 61, max: 92, jitter: 4, loss: 0, score: 74 } },
       { name: "JP-02 Hysteria2", type: "hysteria2", server: "jp02.example.com", port: 443, latency: { avg: 92, min: 84, max: 120, jitter: 7, loss: 0.01, score: 110 } },
@@ -61,10 +64,10 @@ function status(scenario, state) {
   };
   if (scenario === "game") {
     const active = GAMES.find((game) => game.id === state.activeGameId) || GAMES[0];
-    return { ...base, connected: true, scope: "game", activeGame: { id: active.id, name: active.name } };
+    return { ...base, connected: true, connectedSince: state.connectedAt || Date.now() - 227000, scope: "game", activeGame: { id: active.id, name: active.name } };
   }
   if (scenario === "global") {
-    return { ...base, connected: true, scope: "global", globalProxy: true };
+    return { ...base, connected: true, connectedSince: state.connectedAt || Date.now() - 227000, scope: "global", globalProxy: true };
   }
   return { ...base, scope: "idle" };
 }
@@ -99,11 +102,15 @@ export function startPreview({ mode = "desktop", port = 5181 } = {}) {
       const src = url.searchParams.get("src") || "/";
       const scenario = url.searchParams.get("scenario") || "idle";
       const click = url.searchParams.get("click") || "";
+      const network = url.searchParams.get("network") || "";
+      const since = url.searchParams.get("since") || "";
       // 先切好状态再挂 iframe，页面加载时拿到的就是目标场景；click 用来验证点选交互。
       const html = "<!doctype html><meta charset=utf-8><style>html,body{margin:0;background:#eef1f6}"
         + "iframe{border:0;display:block;width:" + width + "px;height:" + height + "px;background:#fff}</style>"
         + '<iframe id="f" src="about:blank"></iframe>'
-        + "<script>fetch('/api/__scenario?name=" + encodeURIComponent(scenario) + "')"
+        + "<script>fetch('/api/__scenario?name=" + encodeURIComponent(scenario)
+        + (network ? "&network=" + encodeURIComponent(network) : "")
+        + (since ? "&since=" + encodeURIComponent(since) : "") + "')"
         + ".then(function(){var f=document.getElementById('f');"
         + "f.onload=function(){setTimeout(function(){var parts=" + JSON.stringify(click) + ".split('||');var i=0;"
         + "function step(){if(i>=parts.length)return;var el=null;try{el=f.contentDocument.querySelector(parts[i])}catch(e){}if(el)el.click();i++;setTimeout(step,500)}step()},600)};"
@@ -113,6 +120,11 @@ export function startPreview({ mode = "desktop", port = 5181 } = {}) {
     }
     if (pathname === "/api/__scenario") {
       currentScenario = url.searchParams.get("name") || "idle";
+      // 截图/断言要知道确定的值：network 指定网络类型，since 指定已加速多少秒。
+      const network = url.searchParams.get("network");
+      if (network) state.networkType = network;
+      const since = url.searchParams.get("since");
+      state.connectedAt = Date.now() - (since === null ? 227 : Math.max(0, Number(since) || 0)) * 1000;
       requests.length = 0;
       response.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
       return response.end(JSON.stringify({ ok: true, data: currentScenario }));
@@ -136,9 +148,12 @@ export function startPreview({ mode = "desktop", port = 5181 } = {}) {
         // 建连后进入「按游戏加速」状态，后续轮询能拿到 connected。
         currentScenario = "game";
         state.activeGameId = String(body.gameId || "");
+        // 每次建连都是新的一次：已加速从 0 开始计时。
+        state.connectedAt = Date.now();
       } else if (pathname === "/api/disconnect") {
         currentScenario = "idle";
         state.activeGameId = "";
+        state.connectedAt = 0;
       } else if (pathname === "/api/select") {
         // 选了具体节点就锁定；选「自动选择」（空值）就解锁，和真实后端语义一致。
         state.selectedNode = String(body.node || "");

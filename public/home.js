@@ -3,8 +3,8 @@ import { createApi } from "/shared/api-client.js";
 import {
   formatLatency, latencyTone, categoriesOf, filterGames, selectGame, gameById,
   acceleratingGameId, accelerateScope, isAccelerating, chipHtml, railItemHtml, currentNode,
-  formatDuration, formatLoss, sparklinePoints, networkLabel, exitNodeName, isAutoMode, pickListHtml,
-  needsAccelerateBeforeLaunch,
+  formatDuration, formatLoss, sparklinePoints, networkText, accelUptime,
+  exitNodeName, isAutoMode, pickListHtml, needsAccelerateBeforeLaunch,
 } from "/shared/game-library.js";
 
 const $ = (selector) => document.querySelector(selector);
@@ -23,6 +23,8 @@ const state = {
   accelOpen: false,
   stopping: false,
   accelDismissed: false,
+  // 连接成功那一刻（后端 connectedSince）；「已加速」每秒按它重算。
+  connectedSince: 0,
   latencyHistory: [],
 };
 
@@ -160,6 +162,16 @@ function renderSelected() {
   if (statMode) statMode.textContent = state.mode === "tun" ? "TUN 模式" : "系统代理";
 }
 
+/** 已加速时长每秒自己走：状态轮询是 2.5 秒一次，靠轮询刷新会一跳一跳。 */
+function updateAccelClock() {
+  if (!state.connectedSince) return;
+  const text = formatDuration(accelUptime({ connected: true, connectedSince: state.connectedSince }));
+  for (const id of ["accelUptime", "accelUptimeRow"]) {
+    const el = document.getElementById(id);
+    if (el && el.textContent !== text) el.textContent = text;
+  }
+}
+
 function renderAccelScreen(status) {
   const screen = $("#accelScreen");
   if (!screen) return;
@@ -175,9 +187,19 @@ function renderAccelScreen(status) {
   if (!connectedNow) {
     screen.hidden = true;
     state.accelOpen = false;
+    state.connectedSince = 0;
+    // 断开就把计时归零：下次加速从新的连接时刻开始，不会先把上一轮的读数闪一下。
+    for (const id of ["accelUptime", "accelUptimeRow"]) {
+      const el = document.getElementById(id);
+      if (el) el.textContent = "00:00:00";
+    }
     if (pill) pill.hidden = true;
     return;
   }
+  // 已加速时刻以后端为准：改设置重启内核、重开窗口都不会把计时清零。
+  const since = Number(status.connectedSince) || 0;
+  if (since) state.connectedSince = since;
+  else if (!state.connectedSince) state.connectedSince = Date.now();
   // 这里必须用"正在加速的游戏"，不能用列表里当前选中的游戏。
   const game = gameById(state.games, activeId);
   $("#accelIcon").src = game?.icon || "/icon.svg";
@@ -203,16 +225,13 @@ function renderAccelScreen(status) {
       : "采样中…";
   }
   // 顶栏与左栏是两处显示，两个 id 都要更新（拆开前它们重复使用同一个 id，后者永远停在初始值）。
-  const networkText = networkLabel(navigator.connection) || "已连接";
-  const uptimeText = formatDuration(status.core?.uptime || 0);
+  // 网络类型读后端识别的真实网卡类型；浏览器 API 只兜底，不再把 effectiveType（4G）当类型。
+  const networkLabelText = networkText(status, navigator.connection);
   for (const id of ["accelNetwork", "accelNetworkRow"]) {
     const el = document.getElementById(id);
-    if (el) el.textContent = networkText;
+    if (el) el.textContent = networkLabelText;
   }
-  for (const id of ["accelUptime", "accelUptimeRow"]) {
-    const el = document.getElementById(id);
-    if (el) el.textContent = uptimeText;
-  }
+  updateAccelClock();
   if (state.stopping || state.accelDismissed) {
     state.accelOpen = false;
     screen.hidden = true;
@@ -552,6 +571,7 @@ async function boot() {
     window.setTimeout(poll, 2500);
   };
   window.setTimeout(poll, 2500);
+  window.setInterval(updateAccelClock, 1000);
 }
 
 boot();

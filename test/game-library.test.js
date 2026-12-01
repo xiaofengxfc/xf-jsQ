@@ -5,7 +5,7 @@ import {
   accelerateScope, acceleratingGameId, isAccelerating, nodeSignature, bestNode,
   railItemHtml, gridItemHtml, rowItemHtml, pickRowHtml, pickListHtml, isAutoMode, exitNodeName,
   needsAccelerateBeforeLaunch,
-  formatDuration, formatLoss, sparklinePoints, networkLabel,
+  formatDuration, formatLoss, sparklinePoints, networkLabel, networkText, accelUptime,
 } from "../shared/game-library.js";
 
 const NODES = [
@@ -140,11 +140,33 @@ test("走势采样点始终落在画布内", () => {
   assert.match(sparklinePoints([1, 2, 3], { ceiling: 100 }), /^0,31\.7 50,31\.4 100,31/);
 });
 
-test("网络类型文案", () => {
+test("网络类型文案：只认真实类型，不把 effectiveType 当类型", () => {
   assert.equal(networkLabel({ type: "wifi" }), "Wi-Fi");
   assert.equal(networkLabel({ type: "cellular" }), "移动网络");
-  assert.equal(networkLabel({ effectiveType: "4g" }), "4G");
+  assert.equal(networkLabel({ type: "cellular", subtype: "5g" }), "移动网络 · 5G");
+  assert.equal(networkLabel({ type: "ethernet" }), "有线网络");
+  assert.equal(networkLabel({ type: "none" }), "离线");
   assert.equal(networkLabel(null), "");
+  // 回归：桌面端 navigator.connection 只有 effectiveType，以前被标成「4G」。
+  assert.equal(networkLabel({ effectiveType: "4g" }), "");
+  assert.equal(networkLabel({ type: undefined, effectiveType: "3g" }), "");
+});
+
+test("networkText：后端类型优先，浏览器兜底，都没有是未知网络", () => {
+  assert.equal(networkText({ network: { type: "ethernet" } }, { type: "wifi" }), "有线网络");
+  assert.equal(networkText({}, { type: "wifi" }), "Wi-Fi");
+  assert.equal(networkText({ network: { type: "wifi" } }, undefined), "Wi-Fi");
+  assert.equal(networkText({}, { effectiveType: "4g" }), "未知网络");
+  assert.equal(networkText(null, null), "未知网络");
+});
+
+test("已加速时长按连接时刻算，断开归零、重连重新计时", () => {
+  const now = 1_700_000_000_000;
+  assert.equal(accelUptime({ connected: true, connectedSince: now - 23000 }, now), 23000);
+  assert.equal(accelUptime({ connected: true, connectedSince: now + 5000 }, now), 0, "时钟回拨不能出现负数");
+  assert.equal(accelUptime({ connected: false, connectedSince: now - 23000 }, now), 0, "断开后归零");
+  assert.equal(accelUptime({ connected: true }, now), 0);
+  assert.equal(accelUptime(null, now), 0);
 });
 
 test("手机端大卡片带底图、选中态与加速胶囊", () => {

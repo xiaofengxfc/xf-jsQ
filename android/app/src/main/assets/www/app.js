@@ -4,7 +4,7 @@ import {
   escapeHtml, formatLatency, latencyTone, categoriesOf, filterGames, gameById,
   acceleratingGameId, accelerateScope, isAccelerating, chipHtml, rowItemHtml, currentNode,
   exitNodeName, isAutoMode, pickListHtml,
-  formatDuration, sparklinePoints, networkLabel,
+  formatDuration, sparklinePoints, networkText, accelUptime,
 } from "./shared/game-library.js";
 
 const $ = (selector) => document.querySelector(selector);
@@ -217,6 +217,14 @@ function pickedGameEntry() {
   return game;
 }
 
+/** 已加速时长每秒自己走：状态轮询是 2 秒一次，靠轮询刷新会一跳一跳。 */
+function updateAccelClock() {
+  const node = $("#accelUptime");
+  if (!node || !state.connectedSince) return;
+  const text = formatDuration(accelUptime({ connected: true, connectedSince: state.connectedSince }));
+  if (node.textContent !== text) node.textContent = text;
+}
+
 function renderAccelScreen(status) {
   const screen = $("#accelScreen");
   if (!screen) return;
@@ -225,15 +233,20 @@ function renderAccelScreen(status) {
   // 新一次连接开始时重置"已收起"，让加速成功后能自动展示；同一次会话内收起后保持关闭。
   if (connected && !state.wasConnected) {
     state.accelDismissed = false;
-    state.connectedSince = Date.now();
     state.latencyHistory = [];
   }
   state.wasConnected = connected;
   if (!connected) {
     screen.hidden = true;
     state.connectedSince = 0;
+    // 断开就把计时归零：下次加速从新的连接时刻开始。
+    const clock = $("#accelUptime");
+    if (clock) clock.textContent = "00:00:00";
     return;
   }
+  // 已加速时刻以原生状态为准：网页重开、进程重建（磁贴发起的连接）都不会把计时清零。
+  const since = Number(status.connectedSince) || 0;
+  state.connectedSince = since || state.connectedSince || Date.now();
   if (state.games.length === 0 && !state.scanning) scanGames();
   const game = pickedGameEntry();
   if (game) {
@@ -259,9 +272,10 @@ function renderAccelScreen(status) {
       : "采样中…";
   }
   $("#accelNodeName").textContent = exitNodeName(status);
+  // 网络类型读原生 ConnectivityManager 的结果；浏览器 API 只兜底，不再把「4G」当类型。
   const connection = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
-  $("#accelNetwork").textContent = networkLabel(connection) || "已连接";
-  $("#accelUptime").textContent = formatDuration(state.connectedSince ? Date.now() - state.connectedSince : 0);
+  $("#accelNetwork").textContent = networkText(status, connection);
+  updateAccelClock();
   // 只有"还没展示过"时才自动打开；用户手动收起后保持关闭，避免反复横跳。
   if (!connected || state.stopping || state.accelDismissed) {
     state.accelScreenOpen = false;
@@ -565,6 +579,8 @@ async function boot() {
   if (initialTab && document.getElementById("page-" + initialTab)) switchTab(initialTab);
   await refresh();
   window["set" + "Interval"](refresh, 2000);
+  // 计时器独立于状态轮询，秒针一秒一跳。
+  window["set" + "Interval"](updateAccelClock, 1000);
   document.addEventListener("visibilitychange", () => {
     // 回到前台立即刷新一次，不用等下一个轮询周期。
     if (!document.hidden) refresh();

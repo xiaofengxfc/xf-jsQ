@@ -173,12 +173,43 @@ export function sparklinePoints(values, { width = 100, height = 32, ceiling = 0 
   }).join(" ");
 }
 
-/** 浏览器给出的网络类型；页面上显示成 Wi-Fi / 移动网络。 */
-export function networkLabel(connection) {
-  if (!connection) return "";
-  if (connection.type === "wifi") return "Wi-Fi";
-  if (connection.type === "cellular") return "移动网络";
-  return connection.effectiveType ? String(connection.effectiveType).toUpperCase() : "";
+/**
+ * 网络类型 → 界面文案。type 由后端给（电脑端读本机网卡，手机端读 ConnectivityManager）。
+ * 浏览器 API 只做兜底：电脑端 Chromium 的 navigator.connection 没有 type 字段，
+ * 只有 effectiveType（"4g" 这种是网络质量，不是网络类型），以前拿它当类型显示，
+ * 电脑端接有线/宽带也一直标成「4G」。
+ */
+const NETWORK_LABELS = {
+  wifi: "Wi-Fi", cellular: "移动网络", mobile: "移动网络",
+  ethernet: "有线网络", wired: "有线网络",
+  bluetooth: "蓝牙网络", wimax: "WiMAX", none: "离线", offline: "离线", vpn: "VPN",
+};
+
+export function networkLabel(info) {
+  if (!info) return "";
+  const type = String(info.type || "").toLowerCase();
+  const label = NETWORK_LABELS[type];
+  if (!label) return "";
+  // 蜂窝网络带上 5G/LTE：同为移动网络时用户也想分得清。
+  const subtype = String(info.subtype || "").trim().toUpperCase();
+  return (type === "cellular" || type === "mobile") && subtype ? label + " · " + subtype : label;
+}
+
+/** 界面实际显示的网络文案：后端识别的真实类型优先，浏览器 API 兜底。 */
+export function networkText(status, connection) {
+  return networkLabel(status && status.network) || networkLabel(connection) || "未知网络";
+}
+
+/**
+ * 已加速时长：以状态里的 connectedSince（连接成功那一刻）为准。
+ * 断开后归零，重连从新的时刻重新算；界面每秒按它重算一次，
+ * 不受 2s/2.5s 状态轮询间隔影响，重开页面或窗口也不会清零。
+ */
+export function accelUptime(status, now = Date.now()) {
+  if (!status || !status.connected) return 0;
+  const since = Number(status.connectedSince) || 0;
+  if (!since) return 0;
+  return Math.max(0, Number(now) - since);
 }
 
 /** 手机端「我的游戏」：横向大卡片（游戏图做底、左侧图标与名称、右侧加速胶囊）。 */
