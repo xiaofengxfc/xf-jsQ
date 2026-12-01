@@ -68,7 +68,7 @@ function status(scenario, state) {
     },
     core: { running: true, version: "1.19.0", admin: true, pid: 4242, uptime: 23 * 1000 },
     stats: { download: 3145728, upload: 524288 },
-    version: "0.4.2", activeGame: null, globalProxy: false, subscriptions: [], logs: [],
+    version: "0.5.0", activeGame: null, globalProxy: false, subscriptions: [], logs: [],
   };
   if (scenario === "game") {
     const active = GAMES.find((game) => game.id === state.activeGameId) || GAMES[0];

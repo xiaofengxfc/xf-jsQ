@@ -46,7 +46,7 @@
 npm run dist:win
 ```
 
-生成 `dist/XF-Accelerator-Setup-0.4.2.exe`。安装包内置 mihomo 内核，启动时自动检查 GitHub Releases；有新版本时弹窗展示 release notes，按钮从左到右是「稍后更新」「下载应用」。点「下载应用」后静默安装并自动重启，重启后展示一次新版本介绍。检测和下载更新时，如果全局代理已连接，会走本机代理端口；连接代理后如果之前检测失败，会立即重试。
+生成 `dist/XF-Accelerator-Setup-0.5.0.exe`。安装包内置 mihomo 内核，启动时自动检查 GitHub Releases；有新版本时弹窗展示 release notes，按钮从左到右是「稍后更新」「下载应用」。点「下载应用」后静默安装并自动重启，重启后展示一次新版本介绍。检测和下载更新时，如果全局代理已连接，会走本机代理端口；连接代理后如果之前检测失败，会立即重试。
 
 ## Android 客户端
 
@@ -69,9 +69,9 @@ npm run dist:android         # 生成 release APK
 
 ## 自动更新与发布
 
-推送 `v0.4.2` 这类 tag 会触发 `.github/workflows/release.yml`，同时构建 Windows NSIS 安装包和 Android APK，并把以下文件发布到同一个 GitHub Release：
+推送 `v0.5.0` 这类 tag 会触发 `.github/workflows/release.yml`，同时构建 Windows NSIS 安装包和 Android APK，并把以下文件发布到同一个 GitHub Release：
 
-- `XF-Accelerator-Setup-0.4.2.exe` + `latest.yml` + blockmap（electron-updater 使用）
+- `XF-Accelerator-Setup-0.5.0.exe` + `latest.yml` + blockmap（electron-updater 使用）
 - `app-release.apk`（Android 客户端使用）
 
 Windows 端使用 electron-updater 的 GitHub provider；Android 端直接请求 GitHub Releases API。两端都会在全局代理连接后重试检测，避免进入程序时没有 VPN、连不上 GitHub 的情况。
