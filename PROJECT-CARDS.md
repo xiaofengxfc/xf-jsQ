@@ -1,4 +1,4 @@
-<!-- deep-ptc:project-cards v1 next=R1,F23,Q1,T8 -->
+<!-- deep-ptc:project-cards v1 next=R1,F23,Q1,T9 -->
 # Project cards
 
 > Maintained by Deep PTC in DeepSeek Harness: edit in a Deep PTC conversation, view 特点卡片 / Project cards.
@@ -32,7 +32,7 @@
 
 
 ## Completed tasks / 已完成任务
-<!-- card id=tasks kind=tasks rev=12 updated=2026-12-01T05:54:39.898Z -->
+<!-- card id=tasks kind=tasks rev=13 updated=2026-12-01T06:21:22.112Z -->
 - **T1** [done] 修复电脑端打开程序不能直接加速的问题 — 修复电脑端打开程序不能直接加速、手机端后台不自动选路、通知栏不更新节点三项，预览与真机验证通过 (12/01)
 - **T2** [done] 修复电脑端不能选择节点的 bug — 修复电脑端测速未完成（预热）时无法选择节点：节点按钮不再被 warming 禁用，游戏页/加速页/代理页均可选，锁定与解锁规则不变 (12/01)
 - **T3** [done] 打包新的电脑端与手机端客户端，更新版本号并推送 release — 发布 v0.4.2：版本号升至 0.4.2，Windows 安装包与 Android APK 本地构建通过，tag 推送后 CI 构建并发布 GitHub Release（5 个产物全部上传） (12/01)
@@ -40,3 +40,4 @@
 - **T5** [done] 通过加速器从 Google 商店（Google Play）下载应用时速度缓慢，需要定位并修好 — 修复手机全局加速下 Google Play 商店页面与下载缓慢：Google 把 Play 下载 302 到国内缓存 gvt1-cn.com 却被境外节点拖死；手机端把 203.208.32.0/19 改为直连。真机实测 Play 下载 2.46MB/s，游戏/全局范围不变；已提交 c4ec954。 (12/01)
 - **T6** [done] 修复「网络类型识别错误」的 bug — 网络类型改为后端真实链路（电脑端网卡 / 手机端 ConnectivityManager），已加速时长按连接时刻每秒重算；83 项单测、浏览器 15 项断言、真机小米验证通过。 (12/01)
 - **T7** [done] 适配主流加速器的全部游戏 — 内置清单扩到 568 款电脑游戏 + 38 款手游（种子 + Steam 热销榜，513 张官方封面），列表只显示本机已安装游戏；电脑端按 appid 识别并自动补进程名、图标按「封面→官方图标→exe 图标」兜底，手机端清单进 APK 并按包名/应用名匹配已装游戏、清单外游戏以 pkg: 进列表；91 项单测、真实实例截图与真机小米验证通过，APK 构建成功。 (12/01)
+- **T8** [done] 打包新一版客户端：电脑端（Windows 安装包）与手机端（Android APK）都要重新构建。 — 发布 v0.5.0：版本号升至 0.5.0（两端一致），Windows 安装包与 APK 本地构建通过，tag v0.5.0 推送后 CI 发布 GitHub Release，5 个产物上传齐全 (12/01)
