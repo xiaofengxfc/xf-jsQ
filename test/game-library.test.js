@@ -75,9 +75,9 @@ test("filterGames 默认只出已安装，支持分类与关键词", () => {
   assert.deepEqual(filterGames(GAMES, { installedOnly: false }).map((g) => g.id), ["cs2", "lol", "zzz"]);
 });
 
-test("selectGame：记住的选择即使没装也保留，失效才回退", () => {
+test("selectGame：只记住已安装的游戏，未安装的会回退", () => {
   assert.equal(selectGame(GAMES, "lol"), "lol");
-  assert.equal(selectGame(GAMES, "zzz"), "zzz", "未安装的游戏也可能是用户点开看的那个");
+  assert.equal(selectGame(GAMES, "zzz"), "cs2", "列表只展示已安装的游戏，未安装的选择应回退");
   assert.equal(selectGame(GAMES, "gone"), "cs2", "失效的选择回退到第一个已安装游戏");
   assert.equal(selectGame(GAMES, ""), "cs2");
   assert.equal(selectGame([], "x"), "");

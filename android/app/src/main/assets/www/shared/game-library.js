@@ -66,8 +66,8 @@ export function libraryCounts(games) {
 /** 本地记住的选择如果失效（卸载/换机），回退到第一个可用游戏。 */
 export function selectGame(games, storedId) {
   const list = games || [];
-  // 记住的选择即使没装也保留：用户点开看过的游戏，下次进来还停在那一页。
-  const remembered = list.find((game) => game.id === storedId);
+  // 列表只展示已安装的游戏，记住的选择失效（卸载/换机）就回退。
+  const remembered = list.find((game) => game.id === storedId && game.installed !== false);
   if (remembered) return remembered.id;
   const firstInstalled = list.find((game) => game.installed);
   if (firstInstalled) return firstInstalled.id;

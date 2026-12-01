@@ -94,8 +94,8 @@ function renderHeader() {
 
 function renderCategories() {
   const bar = $("#categoryTabs");
-  // 分类里带一个「已安装」：几百款游戏时，默认视图和以前一样只关心装了的那些。
-  const categories = categoriesOf(state.games);
+  // 列表只显示已安装的游戏，分类也只按这些游戏统计。
+  const categories = categoriesOf(state.games, { installedOnly: true });
   if (!categories.includes(state.category)) state.category = "全部";
   const signature = categories.join("|") + "|" + state.category;
   if (bar.dataset.signature === signature) return;
@@ -104,7 +104,7 @@ function renderCategories() {
 }
 
 function visibleGames() {
-  return filterGames(state.games, { query: state.query, category: state.category, installedOnly: false });
+  return filterGames(state.games, { query: state.query, category: state.category, installedOnly: true });
 }
 
 function renderGames() {
@@ -112,15 +112,12 @@ function renderGames() {
   const grid = $("#gameGrid");
   const games = visibleGames();
   const counts = libraryCounts(state.games);
-  $("#gameCount").textContent = games.length === counts.total ? counts.total + " 款" : games.length + " / " + counts.total;
+  $("#gameCount").textContent = counts.installed + " 款";
   const railCount = $("#railCount");
-  if (railCount) {
-    railCount.textContent = counts.installed + "/" + counts.total;
-    railCount.title = "已安装 " + counts.installed + " 款，共 " + counts.total + " 款";
-  }
+  if (railCount) railCount.textContent = String(counts.installed);
   const empty = $("#libraryEmpty");
   empty.hidden = games.length > 0;
-  if (!games.length) empty.textContent = state.games.length ? "没有匹配的游戏" : "游戏库是空的";
+  if (!games.length) empty.textContent = state.games.length ? "没有匹配的游戏" : "还没有检测到已安装的游戏";
   // 只在内容真的变化时重建：2.5 秒一次的轮询不该打断悬停/点击和图标加载。
   const signature = [
     games.map((game) => game.id).join(","),

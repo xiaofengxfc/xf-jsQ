@@ -5,6 +5,7 @@ import { spawnSync } from "node:child_process";
 import { browseForExecutable, launchDetached, steamInfo, steamLibraries } from "./steam.js";
 import { localGames, pickGameExecutable } from "./local-games.js";
 import { STEAM_DOMAINS } from "./steam-domains.js";
+import { exeIconDataUri } from "./game-icon.js";
 
 const ROOT_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 // 内置清单是 build-catalog.mjs 生成的：种子（主流网游/手游）+ Steam 热销榜。
@@ -295,7 +296,8 @@ export function detectAllGames(savedPaths = {}) {
     try { detected = detectWith(game, savedPaths, indexes); } catch {}
     return {
       id: game.id, name: game.name, short: game.short, category: game.category, tone: game.tone,
-      icon: game.icon || "",
+      // 没有官方封面的已安装游戏，退回 exe 自带图标；都没装就是空（列表不会出现）。
+      icon: game.icon || (detected?.path ? exeIconDataUri(detected.path) : ""),
       platforms: game.platforms,
       installed: Boolean(detected), detectedPath: detected?.path || null, source: detected?.source || null,
       steamAppId: game.steamAppId, steamFolders: game.steamFolders, pathHints: game.pathHints,
@@ -303,7 +305,14 @@ export function detectAllGames(savedPaths = {}) {
       aliases: game.aliases, order: index,
     };
   });
-  const merged = [...catalog, ...mergeLocalGames(catalog, indexes.locals)];
+  const extras = mergeLocalGames(catalog, indexes.locals);
+  // 清单外的本机游戏（新发售/没进热销榜）同样用 exe 图标，别再显示默认图。
+  for (const extra of extras) {
+    if ((!extra.icon || extra.icon === "/icon.svg") && extra.detectedPath) {
+      extra.icon = exeIconDataUri(extra.detectedPath) || extra.icon;
+    }
+  }
+  const merged = [...catalog, ...extras];
   // 已安装的排前面；同组内保持清单原顺序（种子在前、Steam 热销榜在后）。
   merged.sort((left, right) => (Number(right.installed) - Number(left.installed)) || ((left.order ?? 9999) - (right.order ?? 9999)));
   return merged.map(({ order, ...game }) => game);

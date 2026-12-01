@@ -156,6 +156,9 @@ export const PC_GAMES = [
   },
   {
     id: "wuthering", name: "鸣潮", short: "鸣", category: "开放世界", tone: "#2f9e8f",
+    steamAppId: 3513350,
+    // 商店接口对这个 appid 返回 success:false，直接用搜索接口给的胶囊图。
+    coverUrl: "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/3513350/dce851eaddb27b6c1a08a2327214850cb5e99012/capsule_231x87_schinese.jpg?t=1794439536",
     exeNames: ["Wuthering Waves.exe", "Client-Win64-Shipping.exe"],
     processes: ["Wuthering Waves.exe", "Client-Win64-Shipping.exe"],
     pathHints: ["Wuthering Waves", "鸣潮"],

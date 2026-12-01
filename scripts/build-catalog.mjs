@@ -146,6 +146,7 @@ function buildPc(steamGames) {
       pathHints: unique(seed.pathHints || []),
       aliases: unique(seed.aliases || []),
       icon: iconFor(id, coversSet, iconsSet),
+      coverUrl: seed.coverUrl || "",
     });
   }
 
@@ -200,11 +201,31 @@ function buildAndroid() {
   return list;
 }
 
+function ensureCustomCovers(pcList) {
+  if (offline) return;
+  const jobs = [];
+  for (const game of pcList) {
+    if (!game.coverUrl) continue;
+    const dst = path.join(CACHE, "custom", game.id + ".jpg");
+    if (fs.existsSync(dst) && fs.statSync(dst).size > 1000) continue;
+    jobs.push({ url: game.coverUrl, dst });
+  }
+  if (!jobs.length) return;
+  fs.mkdirSync(path.join(CACHE, "custom"), { recursive: true });
+  const planPath = path.join(CACHE, "custom-plan.json");
+  fs.writeFileSync(planPath, JSON.stringify(jobs, null, 2), "utf8");
+  runPowerShell(path.join(ROOT, "scripts", "catalog", "fetch-custom-covers.ps1"), ["-PlanPath", planPath]);
+}
+
 function coverPlan(pcList) {
   const jobs = [];
   for (const game of pcList) {
-    if (!game.steamAppId) continue;
-    const src = path.join(CACHE, "steam-headers", game.steamAppId + ".jpg");
+    const custom = path.join(CACHE, "custom", game.id + ".jpg");
+    let src = fs.existsSync(custom) ? custom : "";
+    if (!src) {
+      if (!game.steamAppId) continue;
+      src = path.join(CACHE, "steam-headers", game.steamAppId + ".jpg");
+    }
     const dst = path.join(COVERS, game.id + ".jpg");
     if (!fs.existsSync(src)) continue;
     if (fs.existsSync(dst)) {
@@ -231,6 +252,7 @@ function writeCovers(pcList) {
 ensureCache();
 const steamGames = loadSteamGames();
 const pc = buildPc(steamGames);
+ensureCustomCovers(pc);
 const resized = writeCovers(pc);
 // 封面写完后再定一次 icon，避免首轮生成时图标字段为空。
 const coversSet = new Set(fs.existsSync(COVERS) ? fs.readdirSync(COVERS) : []);

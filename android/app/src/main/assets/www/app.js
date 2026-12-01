@@ -122,7 +122,7 @@ function renderUnsafe() {
     : activeScope === "game"
       ? "正在只加速选中的游戏，其它应用保持直连。"
       : "在这里加速只影响选中的那个游戏，其它应用保持直连；需要整机加速请去「代理」页。";
-  $("#gameEmpty").hidden = state.games.length > 0;
+  $("#gameEmpty").hidden = state.games.some((game) => game.installed !== false);
   renderGames(picked);
 
   const list = $("#nodeList");
@@ -176,7 +176,7 @@ function renderGames(picked) {
   if (!list) return;
   const pickedList = Array.isArray(picked) ? picked : [];
   renderCategories();
-  const visible = filterGames(state.games, { query: state.gameQuery, category: state.gameCategory, installedOnly: false });
+  const visible = filterGames(state.games, { query: state.gameQuery, category: state.gameCategory, installedOnly: true });
   // 只在内容真的变了才重建：两秒一次的轮询不该把点击态和滚动位置打散。
   const key = [
     visible.map((game) => game.id).join(","),
@@ -202,7 +202,7 @@ function renderGames(picked) {
 function renderCategories() {
   const bar = $("#catBar");
   if (!bar) return;
-  const categories = categoriesOf(state.games);
+  const categories = categoriesOf(state.games, { installedOnly: true });
   if (!categories.includes(state.gameCategory)) state.gameCategory = "全部";
   const key = categories.join("|") + "|" + state.gameCategory;
   if (bar.dataset.key === key) return;
@@ -363,7 +363,7 @@ async function scanGames() {
     $("#gameList").dataset.key = "";
     render();
     const installed = state.games.filter((game) => game.installed !== false).length;
-    toast(state.games.length ? "游戏库共 " + state.games.length + " 款，本机已安装 " + installed + " 款" : "还没有读取到游戏库", state.games.length > 0);
+    toast(installed ? "本机已安装 " + installed + " 款游戏" : "本机还没有安装游戏库内的游戏，可以先去应用商店装好游戏", installed > 0);
   } catch (error) {
     toast("读取游戏库失败：" + (error.message || String(error)));
   } finally {
