@@ -1,7 +1,7 @@
 // 电脑端游戏库：布局照搬 biubiu（左游戏栏 + 右大图舞台），游戏库逻辑与手机端共用 shared/。
 import { createApi } from "/shared/api-client.js";
 import {
-  formatLatency, latencyTone, categoriesOf, filterGames, selectGame, gameById,
+  formatLatency, latencyTone, categoriesOf, filterGames, selectGame, gameById, libraryCounts,
   acceleratingGameId, accelerateScope, isAccelerating, chipHtml, railItemHtml, currentNode,
   formatDuration, formatLoss, sparklinePoints, networkText, accelUptime,
   exitNodeName, isAutoMode, pickListHtml, needsAccelerateBeforeLaunch,
@@ -29,6 +29,19 @@ const state = {
 };
 
 const formatMs = (value) => formatLatency(value);
+
+/** 没有封面的游戏（国内网游/没抓到图的手游）用首字母色块，和列表里的占位一致。 */
+function gameIconSrc(game) {
+  if (!game) return "/icon.svg";
+  if (game.icon) return game.icon;
+  const tone = /^#[0-9a-fA-F]{3,8}$/.test(String(game.tone || "")) ? game.tone : "#5b7cfa";
+  const label = String(game.short || game.name || "?").slice(0, 3);
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">'
+    + '<rect width="100" height="100" rx="22" fill="' + tone + '"/>'
+    + '<text x="50" y="59" font-size="32" font-family="system-ui,-apple-system,sans-serif" font-weight="700" fill="#ffffff" text-anchor="middle">'
+    + label.replace(/[<>&"']/g, "") + "</text></svg>";
+  return "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
+}
 const latencyClass = (value) => (latencyTone(value) === "none" ? "none" : latencyTone(value));
 
 let toastTimer = null;
@@ -81,7 +94,8 @@ function renderHeader() {
 
 function renderCategories() {
   const bar = $("#categoryTabs");
-  const categories = categoriesOf(state.games, { installedOnly: true });
+  // 分类里带一个「已安装」：几百款游戏时，默认视图和以前一样只关心装了的那些。
+  const categories = categoriesOf(state.games);
   if (!categories.includes(state.category)) state.category = "全部";
   const signature = categories.join("|") + "|" + state.category;
   if (bar.dataset.signature === signature) return;
@@ -90,20 +104,23 @@ function renderCategories() {
 }
 
 function visibleGames() {
-  return filterGames(state.games, { query: state.query, category: state.category, installedOnly: true });
+  return filterGames(state.games, { query: state.query, category: state.category, installedOnly: false });
 }
 
 function renderGames() {
   renderCategories();
   const grid = $("#gameGrid");
   const games = visibleGames();
-  const installedCount = state.games.filter((game) => game.installed).length;
-  $("#gameCount").textContent = games.length + " / " + installedCount;
+  const counts = libraryCounts(state.games);
+  $("#gameCount").textContent = games.length === counts.total ? counts.total + " 款" : games.length + " / " + counts.total;
   const railCount = $("#railCount");
-  if (railCount) railCount.textContent = String(installedCount);
+  if (railCount) {
+    railCount.textContent = counts.installed + "/" + counts.total;
+    railCount.title = "已安装 " + counts.installed + " 款，共 " + counts.total + " 款";
+  }
   const empty = $("#libraryEmpty");
   empty.hidden = games.length > 0;
-  if (!games.length) empty.textContent = state.games.length ? "没有匹配的游戏" : "还没有检测到已安装的游戏";
+  if (!games.length) empty.textContent = state.games.length ? "没有匹配的游戏" : "游戏库是空的";
   // 只在内容真的变化时重建：2.5 秒一次的轮询不该打断悬停/点击和图标加载。
   const signature = [
     games.map((game) => game.id).join(","),
@@ -141,12 +158,12 @@ function renderSelected() {
   }
   const scope = accelerateScope(status);
   const accelerating = isAccelerating(status, game.id);
-  $("#selectedIcon").src = game.icon || "/icon.svg";
+  $("#selectedIcon").src = gameIconSrc(game);
   $("#selectedIcon").alt = game.name;
   // 照 biubiu 的做法，用当前游戏大图给舞台垫一层模糊底纹。
-  $("#selectedPanel").style.setProperty("--art", "url('" + (game.icon || "/icon.svg") + "')");
+  $("#selectedPanel").style.setProperty("--art", "url('" + gameIconSrc(game) + "')");
   $("#selectedName").textContent = game.name;
-  $("#selectedMeta").textContent = game.category + " · " + (game.installed ? "已找到安装路径" : "未找到安装路径");
+  $("#selectedMeta").textContent = game.category + " · " + (game.installed ? "已找到安装路径" : "本机未安装 · 可手动指定路径");
   const pathNode = $("#selectedPath");
   pathNode.textContent = game.detectedPath || "未找到，点击开始加速后选择";
   pathNode.classList.toggle("missing", !game.detectedPath);
@@ -202,7 +219,7 @@ function renderAccelScreen(status) {
   else if (!state.connectedSince) state.connectedSince = Date.now();
   // 这里必须用"正在加速的游戏"，不能用列表里当前选中的游戏。
   const game = gameById(state.games, activeId);
-  $("#accelIcon").src = game?.icon || "/icon.svg";
+  $("#accelIcon").src = gameIconSrc(game);
   $("#accelGameName").textContent = game?.name || "加速中";
   $("#accelNodeName").textContent = exitNodeName(status);
   const modeTag = $("#accelNodeMode");

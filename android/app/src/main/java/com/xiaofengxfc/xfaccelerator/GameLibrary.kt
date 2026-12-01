@@ -1,15 +1,15 @@
 package com.xiaofengxfc.xfaccelerator
 
 import android.content.Context
-import android.content.Intent
 import android.content.pm.PackageManager
 import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * 内置手游库。
- * 和电脑端一样，用户从固定清单里挑游戏，不再依赖扫描。
- * 每个条目列出该游戏在国内常见的包名，用于判断是否已安装、以及把选中项交给 VpnService。
+ * 内置手游库 + 本机已安装游戏。
+ * 清单来自 shared/games-catalog.json（scripts/build-catalog.mjs 生成，npm run sync-shared 同步到 assets/www/catalog.json），
+ * 不再手写在 Kotlin 里：电脑端和手机端看的是同一份清单。
+ * 清单里没有包名的条目用应用名兜底匹配；清单外的已安装游戏也作为"本机游戏"进列表。
  */
 object GameLibrary {
     data class Entry(
@@ -18,43 +18,78 @@ object GameLibrary {
         val category: String,
         val packages: List<String>,
         val short: String = "",
-        val tone: String = "#2563eb"
+        val tone: String = "#2563eb",
+        val aliases: List<String> = emptyList(),
+        val local: Boolean = false
     )
 
-    val GAMES: List<Entry> = listOf(
-        Entry("genshin", "原神", "开放世界", listOf("com.miHoYo.Yuanshen", "com.miHoYo.GenshinImpact", "com.miHoYo.yuanshen"), "原", "#4aa8ff"),
-        Entry("starrail", "崩坏：星穹铁道", "回合制", listOf("com.miHoYo.hkrpg", "com.miHoYo.starrail"), "星", "#7b61ff"),
-        Entry("zzz", "绝区零", "动作", listOf("com.miHoYo.Nap", "com.miHoYo.zzz"), "绝", "#f5a623"),
-        Entry("honkai3", "崩坏3", "动作", listOf("com.miHoYo.bh3", "com.miHoYo.enterprise.NGHSoD"), "崩", "#5b8def"),
-        Entry("honorofkings", "王者荣耀", "MOBA", listOf("com.tencent.tmgp.sgame"), "王", "#c9a227"),
-        Entry("pubgm", "和平精英", "战术竞技", listOf("com.tencent.tmgp.pubgmhd"), "和", "#e8a020"),
-        Entry("lolm", "英雄联盟手游", "MOBA", listOf("com.tencent.lolm", "com.tencent.tmgp.lolm"), "L", "#2f6bff"),
-        Entry("codm", "使命召唤手游", "FPS", listOf("com.tencent.tmgp.cod"), "C", "#4b5563"),
-        Entry("cfm", "穿越火线：枪战王者", "FPS", listOf("com.tencent.tmgp.cf"), "火", "#e23a3a"),
-        Entry("dnfm", "地下城与勇士手游", "动作", listOf("com.tencent.tmgp.dnf"), "D", "#a0522d"),
-        Entry("qqspeed", "QQ飞车手游", "竞速", listOf("com.tencent.tmgp.speedmobile"), "Q", "#1fb6ff"),
-        Entry("naraka_m", "永劫无间手游", "动作竞技", listOf("com.netease.yjwj", "com.netease.yjwjm"), "永", "#d84b3a"),
-        Entry("identityv", "第五人格", "非对称竞技", listOf("com.netease.dwrg"), "第", "#6b7280"),
-        Entry("onmyoji", "阴阳师", "卡牌", listOf("com.netease.onmyoji"), "阴", "#c0392b"),
-        Entry("knivesout", "荒野行动", "战术竞技", listOf("com.netease.hyxd"), "荒", "#3b7f64"),
-        Entry("eggy", "蛋仔派对", "休闲竞技", listOf("com.netease.party"), "蛋", "#ff8a3d"),
-        Entry("wuthering", "鸣潮", "开放世界", listOf("com.kurogame.wutheringwaves", "com.kuro.cloudgame"), "鸣", "#2f9e8f"),
-        Entry("punishing", "战双帕弥什", "动作", listOf("com.kurogame.punishing.grayraven"), "战", "#8c5bd8"),
-        Entry("arknights", "明日方舟", "策略", listOf("com.hypergryph.arknights", "com.hypergryph.arknights.bilibili"), "明", "#1f6feb"),
-        Entry("azurlane", "碧蓝航线", "策略", listOf("com.bilibili.azurlane"), "碧", "#4aa8ff"),
-        Entry("alchemy", "少女前线2：追放", "策略", listOf("com.sunborn.girlsfrontline.neuralcloud"), "少", "#d97706"),
-        Entry("nikke", "胜利女神：新的希望", "射击", listOf("com.tencent.tmgp.nikke"), "胜", "#d946a0"),
-        Entry("mahjong", "雀魂麻将", "麻将", listOf("com.mahjongsoul.cn", "com.mahjongsoul.azure"), "雀", "#0e9f6e"),
-        Entry("brawlstars", "荒野乱斗", "休闲竞技", listOf("com.tencent.tmgp.supercell.brawlstars"), "乱", "#f0a500"),
-        Entry("clashroyale", "皇室战争", "策略", listOf("com.tencent.tmgp.supercell.clashroyale"), "皇", "#2f6fb0"),
-        Entry("mrfz", "我的勇者", "动作", listOf("com.zhangqiang.game"), "勇", "#b45309"),
-        Entry("periphery", "尘白禁区", "射击", listOf("com.seasun.snowbreak"), "尘", "#0ea5e9"),
-        Entry("towerfantasy", "幻塔", "开放世界", listOf("com.pwrd.hotta.laohu", "com.hotta.gg"), "幻", "#55a868"),
-        Entry("mlbb", "无尽对决", "MOBA", listOf("com.mobile.legends"), "无", "#7c3aed"),
-    )
+    private data class Row(val entry: Entry, val packageName: String?, val icon: String?, val order: Int)
 
-    /** 该游戏在当前设备上能匹配到的包名（可能为空）。 */
+    @Volatile
+    private var cache: List<Entry>? = null
+
+    fun entries(context: Context): List<Entry> {
+        cache?.let { return it }
+        val loaded = load(context)
+        cache = loaded
+        return loaded
+    }
+
+    fun invalidate() {
+        cache = null
+    }
+
+    private fun load(context: Context): List<Entry> {
+        return try {
+            val text = context.assets.open("www/catalog.json").bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val root = JSONObject(text)
+            val array = root.optJSONArray("android") ?: return emptyList()
+            val list = ArrayList<Entry>(array.length())
+            for (index in 0 until array.length()) {
+                val item = array.optJSONObject(index) ?: continue
+                val id = item.optString("id").trim()
+                val name = item.optString("name").trim()
+                if (id.isEmpty() || name.isEmpty()) continue
+                list.add(
+                    Entry(
+                        id = id,
+                        name = name,
+                        category = item.optString("category").ifBlank { "其他" },
+                        packages = stringList(item.optJSONArray("packages")),
+                        short = item.optString("short").ifBlank { name.take(2) },
+                        tone = item.optString("tone").ifBlank { "#2563eb" },
+                        aliases = stringList(item.optJSONArray("aliases"))
+                    )
+                )
+            }
+            list
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun stringList(array: JSONArray?): List<String> {
+        if (array == null) return emptyList()
+        val list = ArrayList<String>(array.length())
+        for (index in 0 until array.length()) {
+            val value = array.optString(index).trim()
+            if (value.isNotEmpty()) list.add(value)
+        }
+        return list
+    }
+
+    /** 应用名归一：去掉空格与标点，中文也能对上（"崩坏：星穹铁道" 对 "崩坏星穹铁道"）。 */
+    private fun normalize(value: String): String {
+        val builder = StringBuilder(value.length)
+        for (char in value.lowercase()) {
+            if (char.isLetterOrDigit()) builder.append(char)
+        }
+        return builder.toString()
+    }
+
+    /** 内置条目在本机装好的包名（可能多个服）。 */
     fun installedPackages(context: Context, entry: Entry): List<String> {
+        if (entry.packages.isEmpty()) return emptyList()
         val pm = context.packageManager
         val found = ArrayList<String>()
         for (pkg in entry.packages) {
@@ -66,19 +101,91 @@ object GameLibrary {
 
     fun isInstalled(context: Context, entry: Entry): Boolean = installedPackages(context, entry).isNotEmpty()
 
-    fun packageFor(context: Context, id: String): String? {
-        val entry = GAMES.firstOrNull { it.id == id } ?: return null
-        return installedPackages(context, entry).firstOrNull()
+    /** 清单里没写包名的条目：按应用名在已装游戏里反查。 */
+    private fun packageByLabel(context: Context, entry: Entry): String? {
+        val apps = GameScanner.installedApps(context)
+        val wanted = (listOf(entry.name) + entry.aliases).map { normalize(it) }.toSet()
+        return apps.firstOrNull { it.game && wanted.contains(normalize(it.label)) }?.packageName
     }
 
-    /** 只返回本机已安装的游戏；图标直接用应用自身的官方图标。 */
+    /** 按游戏库 id 找本机实际的包名。pkg: 前缀表示"清单外的本机游戏"。 */
+    fun packageFor(context: Context, id: String): String? {
+        val clean = id.trim()
+        if (clean.isEmpty()) return null
+        if (clean.startsWith("pkg:")) return clean.removePrefix("pkg:").ifBlank { null }
+        val entry = entries(context).firstOrNull { it.id == clean } ?: return null
+        installedPackages(context, entry).firstOrNull()?.let { return it }
+        return packageByLabel(context, entry)
+    }
+
+    /** 界面传上来的可能已经是包名：统一成游戏库 id，重启后勾选状态才不会丢。 */
+    fun canonicalId(context: Context, value: String): String {
+        val clean = value.trim()
+        if (clean.isEmpty()) return clean
+        val list = entries(context)
+        list.firstOrNull { it.id == clean }?.let { return it.id }
+        list.firstOrNull { it.packages.contains(clean) }?.let { return it.id }
+        if (clean.startsWith("pkg:")) return clean
+        return if (clean.contains(".")) "pkg:" + clean else clean
+    }
+
+    /**
+     * 游戏库列表：
+     * 1. 内置清单（已安装的排前面，未安装的也能浏览，和电脑端一致）；
+     * 2. 本机扫描到、但清单里没有的游戏（任意已装游戏都能加速）。
+     * 图标：装了的直接用应用自身图标；没装的没有图标，界面用首字母色块。
+     */
     fun toJson(context: Context): JSONArray {
-        val array = JSONArray()
         val pm = context.packageManager
-        for (entry in GAMES) {
-            val pkgs = installedPackages(context, entry)
-            if (pkgs.isEmpty()) continue
-            val icon = drawableToBase64(pm.getApplicationIcon(pkgs[0]))
+        val apps = GameScanner.installedApps(context)
+        val byLabel = HashMap<String, GameScanner.InstalledApp>()
+        for (app in apps) {
+            if (app.game) byLabel.putIfAbsent(normalize(app.label), app)
+        }
+
+        val rows = ArrayList<Row>()
+        val used = HashSet<String>()
+        val list = entries(context)
+        for (index in list.indices) {
+            val entry = list[index]
+            val installed = installedPackages(context, entry)
+            var packageName = installed.firstOrNull()
+            if (packageName == null && entry.packages.isEmpty()) {
+                // 清单里没有包名的条目（大量国内手游）：用应用名/别名兜底。
+                val candidates = listOf(entry.name) + entry.aliases
+                for (candidate in candidates) {
+                    val hit = byLabel[normalize(candidate)]
+                    if (hit != null) {
+                        packageName = hit.packageName
+                        break
+                    }
+                }
+            }
+            if (!installed.isEmpty()) used.addAll(installed)
+            if (packageName != null) used.add(packageName)
+            rows.add(Row(entry, packageName, iconOf(pm, packageName), index))
+        }
+
+        for (app in apps) {
+            if (!GameScanner.isExtraGame(app) || used.contains(app.packageName)) continue
+            val entry = Entry(
+                id = "pkg:" + app.packageName,
+                name = app.label,
+                category = "本机游戏",
+                packages = listOf(app.packageName),
+                short = app.label.take(2),
+                local = true
+            )
+            used.add(app.packageName)
+            rows.add(Row(entry, app.packageName, iconOf(pm, app.packageName), Int.MAX_VALUE))
+        }
+
+        rows.sortWith(compareByDescending<Row> { it.packageName != null }.thenBy { it.order }.thenBy { it.entry.name.lowercase() })
+
+        val array = JSONArray()
+        for (row in rows) {
+            val entry = row.entry
+            val packages = if (row.packageName != null) listOf(row.packageName) else installedPackages(context, entry)
             array.put(
                 JSONObject()
                     .put("id", entry.id)
@@ -86,12 +193,21 @@ object GameLibrary {
                     .put("category", entry.category)
                     .put("short", entry.short.ifBlank { entry.name.take(1) })
                     .put("tone", entry.tone)
-                    .put("packages", JSONArray(pkgs))
-                    .put("installed", true)
-                    .put("icon", icon ?: JSONObject.NULL)
+                    .put("packages", JSONArray(packages))
+                    .put("installed", row.packageName != null)
+                    .put("icon", row.icon ?: JSONObject.NULL)
             )
         }
         return array
+    }
+
+    private fun iconOf(pm: PackageManager, packageName: String?): String? {
+        if (packageName == null) return null
+        return try {
+            drawableToBase64(pm.getApplicationIcon(packageName))
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun drawableToBase64(drawable: android.graphics.drawable.Drawable?): String? {

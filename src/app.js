@@ -480,7 +480,9 @@ export class AcceleratorApp {
     this.busy = "connect";
     const mode = options.mode === "tun" ? "tun" : "system";
     const game = options.gameId ? getGame(options.gameId, this.settings.steamPath) : options.profile === "steam" ? getGame("steam", this.settings.steamPath) : null;
-    const profile = game ? gameProfile(game.id, this.settings.steamPath) : null;
+    const savedPaths = { ...(this.settings.gamePaths || {}) };
+    if (this.settings.steamPath) savedPaths.steam = this.settings.gamePaths?.steam || this.settings.steamPath;
+    const profile = game ? gameProfile(game.id, this.settings.steamPath, savedPaths) : null;
     const globalProxy = options.global === true;
     const previousGame = this.activeGame;
     const previousGlobal = this.globalProxy;
@@ -621,7 +623,9 @@ export class AcceleratorApp {
     // Steam 游戏交给 Steam 客户端启动（不走子进程，避免继承本程序的管理员权限）。
     // 以管理员跑 TUN 时直接 spawn 游戏会让 Steamworks 连不上普通权限的 Steam 客户端，
     // 游戏就报 "This game requires you to be logged into Steam while playing"。
-    const app = game.steam ? null : findSteamApp({ ...game, detectedPath: filePath }, this.settings.steamPath);
+    let app = game.steam ? null : findSteamApp({ ...game, detectedPath: filePath }, this.settings.steamPath);
+    // 自动抓来的 Steam 游戏没有 steamFolders，目录名也未必对得上：识别源是 Steam 就按 appid 启动。
+    if (!app && game.steamAppId && detected?.source === "steam") app = { appid: game.steamAppId };
     if (app?.appid) {
       const result = launchSteamGame(app.appid);
       this.log("通过 Steam 启动 " + game.name + "（appid " + app.appid + "）");

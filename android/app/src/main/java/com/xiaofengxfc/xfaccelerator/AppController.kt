@@ -706,9 +706,8 @@ object AppController {
                 val value = array.optString(i).trim()
                 if (value.isBlank()) continue
                 // 统一存游戏库 id：界面按 id 比对勾选状态，勾选后重启也不会丢。
-                val id = if (GameLibrary.GAMES.any { it.id == value }) value
-                    else GameLibrary.GAMES.firstOrNull { entry -> entry.packages.contains(value) }?.id ?: value
-                list.add(id)
+                // 清单外的本机游戏用 pkg:<包名> 当 id。
+                list.add(GameLibrary.canonicalId(appContext, value))
             }
             incomingGames = list
         }

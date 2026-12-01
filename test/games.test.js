@@ -3,13 +3,33 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { detectGame, gameProfile, getGame, GAMES, registryKeywords, validateGamePath } from "../src/games.js";
+import { detectGame, gameProfile, getGame, GAMES, registryKeywords, resolveProcesses, validateGamePath } from "../src/games.js";
 
 test("游戏库包含 Steam 与主流游戏", () => {
-  assert.ok(GAMES.length >= 12);
+  assert.ok(GAMES.length >= 300, "内置清单应覆盖几百款主流游戏，实际 " + GAMES.length);
   assert.equal(getGame("steam").name, "Steam 平台");
   assert.equal(getGame("cs2").name, "CS2");
   assert.ok(getGame("steam").processes.includes("steam.exe"));
+});
+
+test("清单里同时有国内网游与 Steam 自动抓取的游戏", () => {
+  assert.ok(getGame("lol"), "英雄联盟");
+  assert.ok(getGame("dnf"), "地下城与勇士");
+  assert.ok(getGame("yuanmeng") === null, "手游条目不应该出现在电脑端清单里");
+  const steamIds = GAMES.filter((game) => /^steam-\d+$/.test(game.id));
+  assert.ok(steamIds.length >= 100, "Steam 热销榜抓取结果太少: " + steamIds.length);
+  const sample = steamIds[0];
+  assert.ok(sample.steamAppId > 0, sample.id + " 应该有 appid");
+  assert.equal(getGame(sample.id).id, sample.id);
+});
+
+test("手游清单与电脑端分开放", () => {
+  const raw = JSON.parse(fs.readFileSync(new URL("../shared/games-catalog.json", import.meta.url), "utf8"));
+  assert.ok(Array.isArray(raw.android) && raw.android.length >= 20, "手游清单太少");
+  for (const game of raw.android) {
+    assert.ok(game.id && game.name && game.category, "手游条目缺字段: " + JSON.stringify(game).slice(0, 60));
+    assert.ok(Array.isArray(game.packages));
+  }
 });
 
 test("包含超级大动物逃杀与街霸 6", () => {
@@ -19,6 +39,7 @@ test("包含超级大动物逃杀与街霸 6", () => {
   const sf6 = getGame("sf6");
   assert.equal(sf6.name, "街霸6");
   assert.ok(sf6.processes.includes("StreetFighter6.exe"));
+  assert.equal(sf6.steamAppId, 1364780, "Steam 游戏按 appid 识别，不靠目录名");
 });
 
 test("Steam 与游戏 profile 包含进程和域名", () => {
@@ -28,6 +49,22 @@ test("Steam 与游戏 profile 包含进程和域名", () => {
   const cs2 = gameProfile("cs2");
   assert.deepEqual(cs2.processes, ["cs2.exe"]);
   assert.deepEqual(cs2.domains, []);
+});
+
+test("识别到的 exe 自动补成进程名：清单没写 exe 也能按进程分流", () => {
+  assert.deepEqual(resolveProcesses({ id: "x", processes: [] }, {}, { path: "D:\\Games\\Foo\\FooGame.exe" }), ["FooGame.exe"]);
+  assert.deepEqual(
+    resolveProcesses({ id: "x", processes: ["launcher.exe"] }, { x: "D:\\Games\\Foo\\FooGame.exe" }, { path: "D:\\Games\\Foo\\FooGame.exe" }),
+    ["launcher.exe", "FooGame.exe"],
+    "手动指定的路径也要参与"
+  );
+});
+
+test("没装的 Steam 游戏不去翻注册表和全盘目录", () => {
+  // steam-730 是 CS2：本机没装时应快速返回 null，而不是走注册表 + 全盘探测。
+  const started = Date.now();
+  assert.equal(detectGame("steam-730", {}), null);
+  assert.ok(Date.now() - started < 3000, "未安装判定的耗时应该很短");
 });
 
 test("注册表关键词：清单没写 keywords 时用游戏名和路径线索兜底", () => {

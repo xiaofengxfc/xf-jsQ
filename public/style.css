@@ -921,11 +921,13 @@ tr.dead .lat-bar { display: none; }
 /* 节点选择弹窗里的测速进度 */
 .pick-progress {
 
-/* 节点行文字/延迟（电脑端弹窗与手机端同一套标记，之前只给手机端写了样式） */
-.pick-info { display: flex; flex: 1; flex-direction: column; gap: 2px; min-width: 0; }
-.pick-info strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 600; }
-.pick-info small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: var(--muted); }
-.pick-lat { flex: none; font-style: normal; font-size: 12px; color: var(--muted); }
-.pick-lat.good { color: var(--green); }
-.pick-lat.mid { color: var(--red); }
-.pick-lat.bad { color: var(--red); }
+
+/* ── 全部游戏库：未安装的游戏仍然列出来，但置灰；没有封面的用首字母色块 ── */
+.rail-icon.letter {
+  display: grid; place-items: center; color: #fff; font-size: 15px; font-weight: 750;
+  letter-spacing: -0.02em; background: var(--tone, #5b7cfa);
+  text-shadow: 0 1px 2px rgba(16, 24, 40, 0.22);
+}
+.rail-item.uninstalled .rail-icon { filter: grayscale(0.55); opacity: 0.66; }
+.rail-item.uninstalled .rail-name { color: var(--dim); }
+.rail-item.uninstalled.selected .rail-icon { filter: grayscale(0.25); opacity: 0.86; }

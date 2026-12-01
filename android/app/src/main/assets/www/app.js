@@ -189,7 +189,7 @@ function renderGames(picked) {
   if (!visible.length) {
     list.innerHTML = "";
     $("#gameEmpty").hidden = false;
-    $("#gameEmpty").textContent = state.games.length ? "没有匹配的游戏" : "本机还没有安装游戏库内的游戏";
+    $("#gameEmpty").textContent = state.games.length ? "没有匹配的游戏" : "还没有读取到游戏库，点右上角刷新";
     return;
   }
   $("#gameEmpty").hidden = true;
@@ -305,6 +305,12 @@ async function switchNode(name) {
 }
 
 function pickGame(id) {
+  const game = gameById(state.games, id);
+  // 清单里的游戏即使没装也列出来（和电脑端一致），但不能拿一个不存在的包去建连。
+  if (game && game.installed === false) {
+    toast("本机没有安装「" + game.name + "」，装好后才能加速");
+    return;
+  }
   state.pickedGame = id;
   render();
 }
@@ -313,6 +319,11 @@ function pickGame(id) {
 async function acceleratePicked() {
   const id = state.pickedGame;
   if (!id) return;
+  const picked = gameById(state.games, id);
+  if (!picked || picked.installed === false) {
+    toast("请先安装这个游戏，再点加速");
+    return;
+  }
   try {
     // gamePackages 必须是数组，服务端按数组解析。
     // gamePackages 只存"要加速哪些游戏"，范围由入口决定，不再写 accelScope。
@@ -351,7 +362,8 @@ async function scanGames() {
     state.status = await api("/api/status");
     $("#gameList").dataset.key = "";
     render();
-    toast(state.games.length ? "本机已安装 " + state.games.length + " 款游戏" : "本机还没有安装游戏库内的游戏", state.games.length > 0);
+    const installed = state.games.filter((game) => game.installed !== false).length;
+    toast(state.games.length ? "游戏库共 " + state.games.length + " 款，本机已安装 " + installed + " 款" : "还没有读取到游戏库", state.games.length > 0);
   } catch (error) {
     toast("读取游戏库失败：" + (error.message || String(error)));
   } finally {
@@ -528,6 +540,12 @@ function bind() {
     const row = event.target.closest("[data-game]");
     if (!row) return;
     const id = row.dataset.game;
+    // 清单里的游戏即使没装也会列出来，但没装的不能选中、更不能拿空包名去建连。
+    const game = gameById(state.games, id);
+    if (game && game.installed === false) {
+      toast("本机没有安装「" + game.name + "」，装好后才能加速");
+      return;
+    }
     state.pickedGame = id;
     // 照 biubiu：右侧胶囊就是加速入口；已在加速时变成「打开游戏」。
     if (event.target.closest(".row-action")) {

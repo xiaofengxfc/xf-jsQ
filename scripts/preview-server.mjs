@@ -13,23 +13,31 @@ const ANDROID_WWW = path.join(ROOT, "android", "app", "src", "main", "assets", "
 const MIME = {
   ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
   ".css": "text/css; charset=utf-8", ".json": "application/json; charset=utf-8",
-  ".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon", ".webp": "image/webp",
+  ".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon", ".webp": "image/webp", ".jpg": "image/jpeg",
 };
 
-const GAMES = [
-  { id: "cs2", name: "CS2", short: "CS2", category: "FPS", installed: true, detectedPath: "C:\\Games\\cs2\\cs2.exe", icon: "/game-icons/cs2.png" },
-  { id: "lol", name: "英雄联盟", short: "LOL", category: "MOBA", installed: true, detectedPath: "C:\\Games\\lol\\lol.exe", icon: "/game-icons/lol.png" },
-  { id: "genshin", name: "原神", short: "原", category: "开放世界", installed: true, detectedPath: "C:\\Games\\genshin\\genshin.exe", icon: "/game-icons/genshin.png" },
-  { id: "valorant", name: "无畏契约", short: "VAL", category: "FPS", installed: true, detectedPath: "C:\\Games\\valorant\\valorant.exe", icon: "/game-icons/valorant.png" },
-  { id: "pubg", name: "PUBG", short: "PUBG", category: "战术竞技", installed: true, detectedPath: "C:\\Games\\pubg\\pubg.exe", icon: "/game-icons/pubg.png" },
-  { id: "apex", name: "APEX 英雄", short: "APEX", category: "FPS", installed: true, detectedPath: "C:\\Games\\apex\\apex.exe", icon: "/game-icons/apex.png" },
-  { id: "zzz", name: "绝区零", short: "绝", category: "动作", installed: true, detectedPath: "C:\\Games\\zzz\\zzz.exe", icon: "/game-icons/zzz.png" },
-  { id: "starrail", name: "崩坏：星穹铁道", short: "星", category: "回合制", installed: true, detectedPath: "C:\\Games\\starrail\\starrail.exe", icon: "/game-icons/starrail.png" },
-  { id: "dota2", name: "DOTA2", short: "D2", category: "MOBA", installed: true, detectedPath: "C:\\Games\\dota2\\dota2.exe", icon: "/game-icons/dota2.png" },
-  { id: "naraka", name: "永劫无间", short: "永", category: "动作竞技", installed: true, detectedPath: "C:\\Games\\naraka\\naraka.exe", icon: "/game-icons/naraka.png" },
-  { id: "overwatch", name: "守望先锋", short: "OW", category: "FPS", installed: true, detectedPath: "C:\\Games\\overwatch\\overwatch.exe", icon: "/game-icons/overwatch.png" },
-  { id: "palworld", name: "幻兽帕鲁", short: "帕", category: "开放世界", installed: true, detectedPath: "C:\\Games\\palworld\\palworld.exe", icon: "/game-icons/palworld.png" },
-];
+const CATALOG_PATH = path.join(SHARED_DIR, "games-catalog.json");
+
+/**
+ * 预览用游戏列表 = 真实生成的清单。前几款假装已安装（有路径），
+ * 其余保持未安装——截图里要能同时看到"已安装"和"未安装"两种状态。
+ */
+function previewGames(mode) {
+  try {
+    const catalog = JSON.parse(fs.readFileSync(CATALOG_PATH, "utf8"));
+    const list = mode === "android" ? catalog.android : catalog.pc;
+    const installedCount = mode === "android" ? 5 : 12;
+    return (Array.isArray(list) ? list : []).map((game, index) => ({
+      ...game,
+      installed: index < installedCount,
+      detectedPath: index < installedCount ? "C:\\Games\\" + game.id + "\\" + game.id + ".exe" : null,
+    }));
+  } catch {
+    return [];
+  }
+}
+
+let GAMES = previewGames("desktop");
 
 let tick = 0;
 // 假数据里的节点选择状态：state.pinned=false 表示自动模式（后端已经把自动选中的线路写进 selected），
@@ -89,6 +97,7 @@ function serveFile(response, filePath) {
 }
 
 export function startPreview({ mode = "desktop", port = 5181 } = {}) {
+  GAMES = previewGames(mode);
   let currentScenario = "idle";
   const state = { selectedNode: "", pinned: false, autoSelect: true, activeGameId: "", warming: false };
   // 验收用：按顺序记录页面真正发出的写操作，用来确认「先建连、再启动游戏」。
@@ -190,7 +199,7 @@ export function startPreview({ mode = "desktop", port = 5181 } = {}) {
       response.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
       return response.end(JSON.stringify({ ok: true, data: {} }));
     }
-    if (pathname.startsWith("/game-icons/")) return serveFile(response, path.join(PUBLIC_DIR, pathname.slice(1)));
+    if (pathname.startsWith("/game-icons/") || pathname.startsWith("/game-covers/")) return serveFile(response, path.join(PUBLIC_DIR, pathname.slice(1)));
     if (pathname.startsWith("/shared/")) return serveFile(response, path.join(SHARED_DIR, pathname.slice("/shared/".length)));
     const baseDir = mode === "android" ? ANDROID_WWW : PUBLIC_DIR;
     const relative = pathname === "/"

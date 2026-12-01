@@ -6,6 +6,8 @@ const ESCAPE_MAP = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'":
 const FALLBACK_ICON = "/icon.svg";
 
 export const ALL_CATEGORIES = "全部";
+// 伪分类：只在「已安装」里挑游戏。几百款清单的默认视图靠它保持「我的游戏」的熟悉感。
+export const INSTALLED_CATEGORY = "已安装";
 
 export function escapeHtml(value) {
   return String(value ?? "").replace(/[&<>"']/g, (char) => ESCAPE_MAP[char]);
@@ -26,23 +28,46 @@ export function latencyTone(value) {
 
 export function categoriesOf(games, { installedOnly = false } = {}) {
   const list = (games || []).filter((game) => !installedOnly || game.installed);
-  return [ALL_CATEGORIES, ...new Set(list.map((game) => game.category).filter(Boolean))];
+  const counts = new Map();
+  for (const game of list) {
+    const category = game.category || "其他";
+    counts.set(category, (counts.get(category) || 0) + 1);
+  }
+  // 数量多的分类排前面：几百款游戏时，用户找的是 FPS/射击这些大类。
+  const categories = [...counts.entries()]
+    .sort((left, right) => right[1] - left[1] || String(left[0]).localeCompare(String(right[0]), "zh-CN"))
+    .map(([category]) => category);
+  const installed = list.filter((game) => game.installed).length;
+  return installedOnly ? [ALL_CATEGORIES, ...categories] : [ALL_CATEGORIES, INSTALLED_CATEGORY, ...categories];
 }
 
 export function filterGames(games, { query = "", category = ALL_CATEGORIES, installedOnly = true } = {}) {
   const keyword = String(query).trim().toLowerCase();
   return (games || []).filter((game) => {
     if (installedOnly && !game.installed) return false;
-    if (category && category !== ALL_CATEGORIES && game.category !== category) return false;
+    if (category === INSTALLED_CATEGORY) {
+      if (!game.installed) return false;
+    } else if (category && category !== ALL_CATEGORIES && game.category !== category) {
+      return false;
+    }
     if (!keyword) return true;
-    return [game.name, game.category, game.short].filter(Boolean).join(" ").toLowerCase().includes(keyword);
+    // 别名也参与搜索：Steam 英文名、缩写（LOL/CF）都能搜到。
+    return [game.name, game.category, game.short, ...(game.aliases || [])]
+      .filter(Boolean).join(" ").toLowerCase().includes(keyword);
   });
+}
+
+/** 左栏/标题上的「已安装 X · 共 Y」。 */
+export function libraryCounts(games) {
+  const list = games || [];
+  return { installed: list.filter((game) => game.installed).length, total: list.length };
 }
 
 /** 本地记住的选择如果失效（卸载/换机），回退到第一个可用游戏。 */
 export function selectGame(games, storedId) {
   const list = games || [];
-  const remembered = list.find((game) => game.id === storedId && game.installed !== false);
+  // 记住的选择即使没装也保留：用户点开看过的游戏，下次进来还停在那一页。
+  const remembered = list.find((game) => game.id === storedId);
   if (remembered) return remembered.id;
   const firstInstalled = list.find((game) => game.installed);
   if (firstInstalled) return firstInstalled.id;
@@ -127,17 +152,28 @@ export function exitNodeName(status) {
   return "自动选择";
 }
 
+function letterTile(game, className) {
+  const tone = /^#[0-9a-fA-F]{3,8}$/.test(String(game.tone || "")) ? game.tone : "#5b7cfa";
+  const text = String(game.short || game.name || "?").trim().slice(0, 3) || "?";
+  return '<span class="' + className + ' letter" style="--tone:' + escapeHtml(tone) + '">' + escapeHtml(text) + "</span>";
+}
+
+/**
+ * 图标：有封面用封面；没有封面（国内网游、没抓到图的手游）用首字母色块。
+ * 不能退回统一的默认图标——几百款游戏长得一模一样就分不出来了。
+ */
 function iconTag(game, className) {
-  const icon = game.icon || FALLBACK_ICON;
-  return '<span class="' + className + '"><img src="' + escapeHtml(icon) + '" alt="" loading="lazy"'
+  if (!game.icon) return letterTile(game, className);
+  return '<span class="' + className + '"><img src="' + escapeHtml(game.icon) + '" alt="" loading="lazy"'
     + " onerror=\"this.onerror=null;this.src='" + FALLBACK_ICON + "'\" /></span>";
 }
 
-/** 电脑端左栏：竖排图标。 */
+/** 电脑端左栏：竖排图标。未安装的置灰但仍可选（点开提示选路径）。 */
 export function railItemHtml(game, { selected = false, accelerating = false } = {}) {
+  const installed = game.installed !== false;
   return '<button type="button" class="rail-item'
-    + (selected ? " selected" : "") + (accelerating ? " accelerating" : "")
-    + '" data-game="' + escapeHtml(game.id) + '" title="' + escapeHtml(game.name) + '">'
+    + (selected ? " selected" : "") + (accelerating ? " accelerating" : "") + (installed ? "" : " uninstalled")
+    + '" data-game="' + escapeHtml(game.id) + '" title="' + escapeHtml(installed ? game.name : game.name + " · 未安装") + '">'
     + iconTag(game, "rail-icon")
     + '<span class="rail-name">' + escapeHtml(game.name) + "</span>"
     + (accelerating ? '<i class="rail-live" aria-hidden="true"></i>' : "")
@@ -214,27 +250,27 @@ export function accelUptime(status, now = Date.now()) {
 
 /** 手机端「我的游戏」：横向大卡片（游戏图做底、左侧图标与名称、右侧加速胶囊）。 */
 export function rowItemHtml(game, { selected = false, accelerating = false } = {}) {
-  const icon = escapeHtml(game.icon || FALLBACK_ICON);
+  const installed = game.installed !== false;
+  const art = game.icon ? " style=\"--art:url('" + escapeHtml(game.icon) + "')\"" : "";
   return '<button type="button" class="game-row'
-    + (selected ? " selected" : "") + (accelerating ? " accelerating" : "") + '"'
-    + ' data-game="' + escapeHtml(game.id) + '"'
-    + " style=\"--art:url('" + icon + "')\">"
-    + '<span class="row-icon"><img src="' + icon + '" alt="" loading="lazy"'
-    + " onerror=\"this.onerror=null;this.src='" + FALLBACK_ICON + "'\" /></span>"
+    + (selected ? " selected" : "") + (accelerating ? " accelerating" : "") + (installed ? "" : " uninstalled") + '"'
+    + ' data-game="' + escapeHtml(game.id) + '"' + art + ">"
+    + iconTag(game, "row-icon")
     + '<span class="row-info"><strong>' + escapeHtml(game.name) + "</strong>"
-    + "<small>" + escapeHtml(game.category || "") + "</small></span>"
-    + '<span class="row-action">' + (accelerating ? "打开游戏" : "加速") + "</span>"
+    + "<small>" + escapeHtml(installed ? (game.category || "") : (game.category || "游戏") + " · 未安装") + "</small></span>"
+    + '<span class="row-action">' + (accelerating ? "打开游戏" : installed ? "加速" : "未安装") + "</span>"
     + "</button>";
 }
 
 /** 手机端栅格：图标 + 名称，加速中带角标。 */
 export function gridItemHtml(game, { selected = false, accelerating = false } = {}) {
+  const installed = game.installed !== false;
   return '<button type="button" class="game-tile'
-    + (selected ? " selected" : "") + (accelerating ? " accelerating" : "")
+    + (selected ? " selected" : "") + (accelerating ? " accelerating" : "") + (installed ? "" : " uninstalled")
     + '" data-game="' + escapeHtml(game.id) + '">'
     + iconTag(game, "tile-icon")
     + '<strong class="tile-name">' + escapeHtml(game.name) + "</strong>"
-    + (accelerating ? '<em class="tile-badge">加速中</em>' : "")
+    + (accelerating ? '<em class="tile-badge">加速中</em>' : installed ? "" : '<em class="tile-badge off">未安装</em>')
     + "</button>";
 }
 

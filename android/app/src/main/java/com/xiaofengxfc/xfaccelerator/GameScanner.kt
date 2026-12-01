@@ -8,11 +8,13 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * 手机端要加速的应用清单。
+ * 手机端的应用清单。
  * 不假设"游戏一定叫什么名字"：把已安装的第三方应用都列出来，
- * 识别成游戏的排在前面，最终由用户自己勾选。
+ * 识别成游戏的排在前面。内置游戏库靠它判断"装没装"，游戏库外的游戏也靠它进列表。
  */
 object GameScanner {
+    data class InstalledApp(val packageName: String, val label: String, val game: Boolean)
+
     // 只用来排序和标注，不作为过滤条件——过滤掉会让用户根本选不到自己的游戏。
     // 用足够具体的片段，避免 "tencent" 这类发行商前缀把 QQ、企业微信也标成游戏。
     private val KEYWORDS = listOf(
@@ -21,20 +23,29 @@ object GameScanner {
         "garena", "funplus", "centurygame", "perfectworld", "shadowverse",
         "pokemon", "arcade", ".m4399", "gamecenter", "cloudgame",
     )
+    // 商店、社区、助手类应用名字里也常带 game/发行商名，不能当游戏进"本机游戏"。
+    private val NOT_GAME_LABEL = Regex("游戏盒|游戏中心|助手|社区|论坛|盒子|商店|市场|大厅|平台|攻略|资讯|加速器|俱乐部")
+    private val NOT_GAME_PACKAGE = Regex("\\.(bbs|forum|community|store|market|assistant|helper|toolbox)(\\.|$)")
+
     fun isGame(packageName: String): Boolean {
         val lower = packageName.lowercase()
+        if (NOT_GAME_PACKAGE.containsMatchIn(lower)) return false
         return KEYWORDS.any { lower.contains(it) }
     }
+
+    /** 清单外的应用要不要当作"本机游戏"：名字像商店/社区的排除掉。 */
+    fun isExtraGame(app: InstalledApp): Boolean =
+        app.game && !NOT_GAME_LABEL.containsMatchIn(app.label)
 
     @Volatile var lastApiCount: Int = -1
         private set
     @Volatile var lastShellCount: Int = -1
         private set
 
-    fun scan(context: Context): JSONArray {
+    /** 已安装应用（包名、名称、是否像游戏）。内置游戏库与"任意已装游戏"都用这一份数据。 */
+    fun installedApps(context: Context): List<InstalledApp> {
         val pm = context.packageManager
         val names = installedPackages(pm)
-        val result = JSONArray()
         val found = ArrayList<Triple<String, String, Boolean>>()
         for (packageName in names) {
             if (packageName == context.packageName) continue
@@ -47,8 +58,13 @@ object GameScanner {
             found.add(Triple(packageName, label, looksLikeGame))
         }
         found.sortWith(compareByDescending<Triple<String, String, Boolean>> { it.third }.thenBy { it.second.lowercase() })
-        for ((pkg, label, game) in found) {
-            result.put(JSONObject().put("package", pkg).put("label", label).put("game", game))
+        return found.map { InstalledApp(it.first, it.second, it.third) }
+    }
+
+    fun scan(context: Context): JSONArray {
+        val result = JSONArray()
+        for (app in installedApps(context)) {
+            result.put(JSONObject().put("package", app.packageName).put("label", app.label).put("game", app.game))
         }
         return result
     }
@@ -56,7 +72,7 @@ object GameScanner {
     /**
      * 取已安装应用列表。
      * 某些机型上 QUERY_ALL_PACKAGES 不生效，getInstalledPackages 只返回一两个包，
-     * 这时退回 `pm list packages` 命令，保证总能看到用户装的应用。
+     * 这时退回系统命令，保证总能看到用户装的应用。
      */
     private fun installedPackages(pm: PackageManager): List<String> {
         val viaApi = try {
@@ -85,7 +101,7 @@ object GameScanner {
         return (viaApi + viaLauncher).distinct()
     }
 
-    /** 用户勾选的应用包名，保存在 prefs 里，格式是逗号分隔。 */
+    /** 用户勾选的应用 id，保存在 prefs 里，格式是逗号分隔。 */
     fun selected(context: Context, prefs: AppPrefs): List<String> =
         prefs.gamePackages.split(",").map { it.trim() }.filter { it.isNotEmpty() }
 

@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  escapeHtml, formatLatency, latencyTone, categoriesOf, filterGames, selectGame,
+  escapeHtml, formatLatency, latencyTone, categoriesOf, filterGames, selectGame, libraryCounts,
+  ALL_CATEGORIES, INSTALLED_CATEGORY,
   accelerateScope, acceleratingGameId, isAccelerating, nodeSignature, bestNode,
   railItemHtml, gridItemHtml, rowItemHtml, pickRowHtml, pickListHtml, isAutoMode, exitNodeName,
   needsAccelerateBeforeLaunch,
@@ -36,9 +37,33 @@ test("formatLatency / latencyTone", () => {
   assert.equal(latencyTone(null), "none");
 });
 
-test("categoriesOf 去重且首项是全部", () => {
-  assert.deepEqual(categoriesOf(GAMES), ["全部", "FPS", "MOBA", "动作"]);
-  assert.deepEqual(categoriesOf(GAMES, { installedOnly: true }), ["全部", "FPS", "MOBA"]);
+test("categoriesOf：全部/已安装在前，分类按数量排序", () => {
+  const list = [
+    { id: "a", category: "FPS", installed: true },
+    { id: "b", category: "FPS", installed: true },
+    { id: "c", category: "MOBA", installed: false },
+    { id: "d", category: "动作", installed: false },
+  ];
+  const all = categoriesOf(list);
+  assert.equal(all[0], ALL_CATEGORIES);
+  assert.equal(all[1], INSTALLED_CATEGORY, "全部之后是「已安装」伪分类");
+  assert.equal(all[2], "FPS", "数量最多的分类排前面");
+  assert.ok(all.includes("MOBA") && all.includes("动作"));
+  assert.deepEqual(categoriesOf(list, { installedOnly: true }), [ALL_CATEGORIES, "FPS"]);
+});
+
+test("filterGames 支持「已安装」伪分类与别名搜索", () => {
+  const list = [
+    { id: "cs2", name: "CS2", category: "FPS", installed: true, aliases: ["反恐精英"] },
+    { id: "zzz", name: "绝区零", category: "动作", installed: false },
+  ];
+  assert.deepEqual(filterGames(list, { category: INSTALLED_CATEGORY, installedOnly: false }).map((g) => g.id), ["cs2"]);
+  assert.deepEqual(filterGames(list, { query: "反恐", installedOnly: false }).map((g) => g.id), ["cs2"], "别名也能搜到");
+});
+
+test("libraryCounts 统计已安装与总数", () => {
+  assert.deepEqual(libraryCounts(GAMES), { installed: 2, total: 3 });
+  assert.deepEqual(libraryCounts([]), { installed: 0, total: 0 });
 });
 
 test("filterGames 默认只出已安装，支持分类与关键词", () => {
@@ -50,9 +75,10 @@ test("filterGames 默认只出已安装，支持分类与关键词", () => {
   assert.deepEqual(filterGames(GAMES, { installedOnly: false }).map((g) => g.id), ["cs2", "lol", "zzz"]);
 });
 
-test("selectGame 记住的选择失效时回退", () => {
+test("selectGame：记住的选择即使没装也保留，失效才回退", () => {
   assert.equal(selectGame(GAMES, "lol"), "lol");
-  assert.equal(selectGame(GAMES, "zzz"), "cs2", "未安装的选择应回退到第一个已安装游戏");
+  assert.equal(selectGame(GAMES, "zzz"), "zzz", "未安装的游戏也可能是用户点开看的那个");
+  assert.equal(selectGame(GAMES, "gone"), "cs2", "失效的选择回退到第一个已安装游戏");
   assert.equal(selectGame(GAMES, ""), "cs2");
   assert.equal(selectGame([], "x"), "");
 });
@@ -167,6 +193,20 @@ test("已加速时长按连接时刻算，断开归零、重连重新计时", ()
   assert.equal(accelUptime({ connected: false, connectedSince: now - 23000 }, now), 0, "断开后归零");
   assert.equal(accelUptime({ connected: true }, now), 0);
   assert.equal(accelUptime(null, now), 0);
+});
+
+test("未安装与无封面：置灰、标注未安装、用首字母色块", () => {
+  const rail = railItemHtml({ id: "x", name: "某游戏", short: "某", tone: "#123456", installed: false });
+  assert.match(rail, /rail-item uninstalled/);
+  assert.match(rail, /rail-icon letter/);
+  assert.match(rail, /--tone:#123456/);
+  assert.match(rail, /未安装/);
+  const row = rowItemHtml({ id: "x", name: "某游戏", category: "动作", installed: false });
+  assert.match(row, /game-row uninstalled/);
+  assert.match(row, /未安装/);
+  assert.ok(!row.includes("--art"), "没有封面就不铺底图");
+  const tile = gridItemHtml({ id: "x", name: "某游戏", short: "某", installed: false });
+  assert.match(tile, /tile-badge off/);
 });
 
 test("手机端大卡片带底图、选中态与加速胶囊", () => {

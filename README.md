@@ -11,13 +11,14 @@
 ## 功能
 
 - **启动即可用**：打开控制台后逐条回填节点延迟（178 个节点约 15–25 秒），失败节点自动补测一次；默认每 5 分钟才全量扫一遍，其余时间只探当前线路，游戏进行中暂停全量扫描
-- **19 款首批游戏**：Steam 平台、超级大动物逃杀、街霸6、英雄联盟、无畏契约、原神、崩坏：星穹铁道、绝区零、CS2、DOTA2、PUBG、APEX、永劫无间、三角洲行动、守望先锋、彩虹六号、幻兽帕鲁、命运 2、星际战甲
-- **本机游戏库**：扫描所有 Steam 库的 `appmanifest_*.acf` 与 `steamapps/common`，本机下载了但不在首批清单里的游戏也会出现在左栏（可手动指定路径）
+- **568 款内置游戏库**：国内网游（英雄联盟、穿越火线、DNF、魔兽世界、剑网3、原神、星铁、绝区零、鸣潮……）+ Steam 热销榜自动抓取的 447 款，带中文分类与封面；手机上另有 38 款手游清单
+- **全部游戏可浏览**：游戏库默认列出全部游戏（已安装的排最前），顶部有「已安装」筛选；没装的也能搜到、能看到分类，点开会提示先安装或手动指定路径
+- **本机游戏扫描**：扫描所有 Steam 库的 `appmanifest_*.acf` 与 `steamapps/common`，本机下载了但不在清单里的游戏也会出现在列表（可手动指定路径）；手机端扫描已安装应用，清单外的游戏同样能加速
 - **Steam 游戏经 Steam 启动**：解析 appmanifest 拿到 appid，用 `steam://rungameid/<appid>` 让 Steam 自己拉起游戏；客户端以管理员跑 TUN 时也不会把游戏变成管理员进程，避免 "This game requires you to be logged into Steam while playing"
 - **官方图标**：Steam 库官方封面、Steam 官方标志，以及 Riot / 米哈游官方图标；游戏卡片不再使用文字占位
 - **自动找路径**：Steam 库、注册表、常见安装目录自动探测；找不到时弹窗选择 exe，路径保存到本机
 - **范围由入口决定**：游戏页点加速只加速选中的那个游戏（按进程/域名分流，其他流量直连）；代理页点加速是全局代理。没有"加速范围"开关，也不用在设置里选来选去
-- **只加速选中的游戏**：按游戏进程（如 `cs2.exe`）分流，Steam 平台额外按域名分流，其他流量直连
+- **只加速选中的游戏**：按游戏进程（如 `cs2.exe`）分流，Steam 平台额外按域名分流，其他流量直连；Steam 游戏按 appid 认安装目录，没写进程名的游戏在识别到 exe 后自动补进白名单
 - **TUN / 系统代理双模**：TUN 需要管理员权限；系统代理适合商店、社区和下载
 - **本地端口可编辑**：设置页可修改 1024–65535 的本地代理端口，保存后自动重启内核
 - **全协议节点**：Hysteria2、VLESS（WS / gRPC / Reality）、VMess、Trojan、Shadowsocks、SSR、TUIC、SOCKS5
@@ -81,7 +82,11 @@ Windows 端使用 electron-updater 的 GitHub provider；Android 端直接请求
 
 游戏库界面按 biubiu 加速器的布局做：电脑端是「左侧竖排游戏栏 + 右侧游戏大图舞台」；手机端是「搜索 + 分类胶囊 + 竖排大卡片」（游戏封面做底图，左侧图标与名称，右侧加速胶囊）。配色从 biubiu 的暗色换成本项目的白色主题。加速后两端都进入白色全屏加速页：顶部游戏名、中间光球、卡片里是引擎、网络与时长、实时延迟与丢包率、网络走势，底部「停止加速 / 打开游戏」。
 
-游戏清单在 `src/games.js` 的 `GAMES` 数组里，新增游戏只需要加一个条目（名称、进程名、exe 名、Steam 文件夹或常见路径）。Steam 平台本身作为"Steam 平台"条目，加速的是 Steam 客户端，不是单个游戏。
+游戏清单不再是手写数组：`shared/games-catalog.json` 是两端共用的唯一源，由 `npm run build:catalog` 生成——种子清单（`scripts/catalog/seed-games.mjs`，国内网游/手游/已知进程名）+ Steam 热销榜（`scripts/catalog/fetch-steam.ps1` 抓商店公开数据与封面，缩到 230px 存在 `public/game-covers/`）。重跑用缓存，离线可用 `npm run build:catalog -- --offline`。
+
+「适配一款游戏」在代码里是两件事：**能被认出来**（Steam appid / steamFolders / pathHints / 注册表 / 手动选 exe）和**进程名进分流规则**。清单里没写 exe 的游戏（Steam 抓来的 400 多款）装上后，识别到的 exe 会自动补成进程名，所以不需要给每款游戏人工维护进程名。手机端清单只同步 android 那一半到 `assets/www/catalog.json`，清单里的条目按包名或应用名匹配已装应用，清单外的已装游戏按 `pkg:<包名>` 进列表。
+
+Steam 平台本身作为"Steam 平台"条目，加速的是 Steam 客户端，不是单个游戏。
 
 两端的列表渲染、筛选和「加速中」判定共用 `shared/` 下的模块（手机端用 `npm run sync-shared` 同步副本，`npm test` 会检查副本有没有漂移）。
 
@@ -117,7 +122,10 @@ shared/              两端共用的游戏库与 API 模块（唯一源）
 scripts/sync-shared.mjs      把 shared/ 同步到手机端 assets
 scripts/preview-server.mjs   假数据预览服务（只用来调界面/截图）
 scripts/capture.ps1          Edge 无头截图
-src/games.js         游戏清单、路径探测、启动
+shared/games-catalog.json  两端共用的游戏清单（生成物）
+scripts/build-catalog.mjs  清单生成（种子 + Steam 热销榜 + 封面缩略图）
+scripts/catalog/           清单种子与抓取/缩图脚本
+src/games.js         清单加载、路径探测、进程名回退、启动
 src/local-games.js   本机 Steam 库扫描（appmanifest + common 目录）
 src/steam.js         Steam 路径识别、appid 解析、Steam 启动
 src/protocols.js     节点 URI 解析
@@ -162,7 +170,7 @@ test/                单元测试
 npm test
 ```
 
-目前 75 项：协议解析、订阅格式、游戏目录与本机扫描、配置分流、全局代理与国内直连、Steam appid、测速回填与补测、自动选路迟滞、测速降频调度。
+目前 91 项：协议解析、订阅格式、游戏目录与本机扫描、清单生成结果、按 appid 识别与进程名回退、配置分流、全局代理与国内直连、Steam appid、测速回填与补测、自动选路迟滞、测速降频调度、两端共用的筛选与未安装态。
 
 ## 安全说明
 
@@ -173,7 +181,7 @@ npm test
 
 ## 已知限制
 
-- 首批游戏清单是 19 款；更多游戏在 `src/games.js` 里按同样结构扩展。
+- 内置清单 568 款里，没有封面（官方商店图抓不到）的会用首字母色块代替；游戏库覆盖不到的新游戏，靠本机扫描或手动指定 exe 仍可加速。
 - 启动后会自动测速全部节点（约 10–15 秒），期间主页按钮暂时禁用。
 - TUN 模式需要管理员权限；普通权限下会提示使用 `start-admin.bat`。
 - 节点是否可用取决于机场本身；连续超时的节点会被标记为不可用并跳过。

@@ -336,3 +336,18 @@ button { border: 0; }
 }
 .accel-bottom .ghost-btn { background: #fff; border: 1px solid #fecdca; color: var(--red); }
 .accel-bottom .ghost-btn:active { background: #fff5f4; }
+
+/* ── 全部游戏库：未安装的卡片置灰，没有封面的用首字母色块 ── */
+.row-icon.letter {
+  display: grid; place-items: center; color: #fff; font-size: 18px; font-weight: 750;
+  letter-spacing: -0.02em; background: var(--tone, #2563eb);
+  text-shadow: 0 1px 2px rgba(16, 24, 40, 0.22);
+}
+.game-row.uninstalled .row-icon { filter: grayscale(0.5); opacity: 0.72; }
+.game-row.uninstalled .row-action { background: #eef1f6; color: var(--muted); box-shadow: none; }
+.game-tile.uninstalled { opacity: 0.66; }
+.tile-icon.letter {
+  display: grid; place-items: center; color: #fff; font-size: 20px; font-weight: 750;
+  background: var(--tone, #2563eb);
+}
+.tile-badge.off { background: #eef1f6; color: var(--muted); }

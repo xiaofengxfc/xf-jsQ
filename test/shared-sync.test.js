@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { SHARED_DIR, ANDROID_SHARED_DIR } from "../scripts/sync-shared.mjs";
+import { SHARED_DIR, ANDROID_SHARED_DIR, CATALOG_FILE, ANDROID_CATALOG_FILE } from "../scripts/sync-shared.mjs";
 
 test("手机端 shared/ 副本与唯一源一致（防止漂移）", () => {
   const files = fs.readdirSync(SHARED_DIR).filter((name) => name.endsWith(".js"));
@@ -13,4 +13,12 @@ test("手机端 shared/ 副本与唯一源一致（防止漂移）", () => {
     assert.ok(fs.existsSync(copyPath), name + " 缺少手机端副本，请运行 npm run sync-shared");
     assert.equal(fs.readFileSync(copyPath, "utf8"), source, name + " 与唯一源不一致，请运行 npm run sync-shared");
   }
+});
+test("手机端游戏清单副本与唯一源一致（只带 android 那一半）", () => {
+  assert.ok(fs.existsSync(ANDROID_CATALOG_FILE), "缺少 assets/www/catalog.json，请运行 npm run sync-shared");
+  const source = JSON.parse(fs.readFileSync(CATALOG_FILE, "utf8"));
+  const copy = JSON.parse(fs.readFileSync(ANDROID_CATALOG_FILE, "utf8"));
+  assert.deepEqual(copy.android, source.android, "手游清单与唯一源不一致，请运行 npm run sync-shared");
+  assert.ok(copy.android.length >= 20, "手游清单太少");
+  assert.equal(copy.pc, undefined, "APK 里不该带几百款 PC 游戏");
 });
