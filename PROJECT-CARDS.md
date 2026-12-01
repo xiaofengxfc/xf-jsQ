@@ -1,4 +1,4 @@
-<!-- deep-ptc:project-cards v1 next=R1,F20,Q1,T5 -->
+<!-- deep-ptc:project-cards v1 next=R1,F20,Q1,T6 -->
 # Project cards
 
 > Maintained by Deep PTC in DeepSeek Harness: edit in a Deep PTC conversation, view 特点卡片 / Project cards.
@@ -29,9 +29,10 @@
 
 
 ## Completed tasks / 已完成任务
-<!-- card id=tasks kind=tasks rev=4 updated=2026-12-01T04:41:06.019Z -->
+<!-- card id=tasks kind=tasks rev=5 updated=2026-12-01T05:02:48.829Z -->
 
 - **T1** [done] 修复电脑端打开程序不能直接加速的问题 — 修复电脑端打开程序不能直接加速、手机端后台不自动选路、通知栏不更新节点三项，预览与真机验证通过 (12/01)
 - **T2** [done] 修复电脑端不能选择节点的 bug — 修复电脑端测速未完成（预热）时无法选择节点：节点按钮不再被 warming 禁用，游戏页/加速页/代理页均可选，锁定与解锁规则不变 (12/01)
 - **T3** [done] 打包新的电脑端与手机端客户端，更新版本号并推送 release — 发布 v0.4.2：版本号升至 0.4.2，Windows 安装包与 Android APK 本地构建通过，tag 推送后 CI 构建并发布 GitHub Release（5 个产物全部上传） (12/01)
 - **T4** [done] 电脑端左侧「我的游戏」正常但「游戏库」（本机已下载游戏扫描结果）不显示，需要修好本机游戏扫描/展示 — 修复本机游戏扫描、Steam 游戏启动报错、测速只测一小部分、开加速下载慢/卡顿四项；75 项单测、真实 178 节点 25s 测速、Steam 父进程验证、国内下载吞吐对照通过。 (12/01)
+- **T5** [done] 通过加速器从 Google 商店（Google Play）下载应用时速度缓慢，需要定位并修好 — 修复手机全局加速下 Google Play 商店页面与下载缓慢：Google 把 Play 下载 302 到国内缓存 gvt1-cn.com 却被境外节点拖死；手机端把 203.208.32.0/19 改为直连。真机实测 Play 下载 2.46MB/s，游戏/全局范围不变；已提交 c4ec954。 (12/01)
