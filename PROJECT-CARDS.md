@@ -1,11 +1,11 @@
-<!-- deep-ptc:project-cards v1 next=R1,F20,Q1,T6 -->
+<!-- deep-ptc:project-cards v1 next=R1,F22,Q1,T7 -->
 # Project cards
 
 > Maintained by Deep PTC in DeepSeek Harness: edit in a Deep PTC conversation, view 特点卡片 / Project cards.
 > User-approved settings guide this project. Features and requirements are records that can be checked and corrected.
 
 ## 功能记录
-<!-- card id=features kind=features rev=15 updated=2026-12-01T05:02:30.979Z -->
+<!-- card id=features kind=features rev=16 updated=2026-12-01T05:20:18.387Z -->
 
 - **F1** 手机控制中心磁贴（MihomoTileService）：点一下开/关加速，不打开 App；状态 ACTIVE/INACTIVE + 副标题；首次未授权时拉起 App 自动连接；长按经 QS_TILE_PREFERENCES 直接进 App。真机（Android 17）已验证点击开关与长按。
 - **F2** 加速范围由入口决定（手机端+电脑端）：代理页/控制中心磁贴=全局代理，游戏页=只加速选中游戏；电脑端游戏分流以 MATCH,DIRECT 收尾，手机端按 addAllowedApplication 收包名。已删除「加速范围」开关与 accelScope 字段。真机验证：全局连接放行全部 uid，游戏连接只放行目标游戏 uid。
@@ -26,13 +26,16 @@
 - **F17** F17 网络卡顿与下载：全量测速从每 60 秒一轮改为每 5 分钟一轮（游戏进行中只探当前线路），去掉每轮 178 个 TCP 入口握手，find-process-mode 改 strict；全局代理默认国内直连（GEOIP,CN + Steam 下载 CDN 直连），设置页可关闭。验证：调度单测、配置单测、真实测速 25s/178；未做长时间吞吐浸泡。
 - **F18** F18 手机端同步：AUTO 组改 select、并发 16、失败补测、测速进度与不可用标记、全量测速降频；APK 编译通过（assembleRelease BUILD SUCCESSFUL）。真机验证待用户安装后确认。
 - **F19** Google Play 下载慢：全局 VPN 下 Google 会把 Play 下载 302 到国内缓存 gvt1-cn.com（203.208.32.0/19），旧配置把这段流量塞进境外节点，节点侧连不上国内缓存（实测 19 秒超时），商店页面资源也会被同样拖慢。手机端 MihomoConfig 增加 IP-CIDR,203.208.32.0/19,DIRECT，让 Google 国内缓存直连手机网络；其余流量与加速范围不变。验证：真机小米 23049RAD8C + 香港节点 + 全局加速，Play 商店页面正常加载，Google Keep 12.6MB 下载 2.46MB/s 并安装成功（测完已卸载）；游戏页仍是「仅加速 1 个游戏（绝区零）」，全局页仍是全局。
+- **F20** 网络类型由后端给真实链路类型：电脑端 src/network.js 后台每 20 秒用 Get-NetRoute/Get-NetAdapter 取默认路由所在物理网卡（802.11→Wi-Fi、802.3→有线网络、Wireless WAN→移动网络；排除 TUN/TAP/虚拟机；PowerShell 不可用时按网卡名兜底），手机端 NetworkState.kt 用 ConnectivityManager 遍历网络、跳过 VPN 网络并按 validated 优先取真实链路；shared 的 networkLabel 只认 type，不再把 effectiveType（4G）当网络类型，状态字段 network。验证：本机识别为 ethernet（Realtek GbE），.probe/verify-desktop-status.mjs 6 项、.probe/verify-network-uptime.mjs 15 项（有线/Wi-Fi/移动网络三种文案），真机 23049RAD8C 蜂窝下显示「移动网络」。
+- **F21** 已加速时长按连接时刻计时：电脑端 src/app.js 在 connect 成功写 connectedAt、断开清空并由 status 返回 connectedSince；手机端 AppController 原生记录 connectedAt 并在 status 返回；界面用 shared 的 accelUptime 每秒重算（两端各 1 秒定时器），不再跟随 2/2.5 秒轮询跳格，断开归零、重连重新计时、重开页面/窗口不清零。验证：.probe/verify-network-uptime.mjs（227s 起算、3 秒 +3、重开页面仍 300s、断开 00:00:00、重连 ≤5s）；真机重开 Activity 后显示 00:00:31 与原生 elapsed 30.56s 一致，断开后 connectedSince=0。
 
 
 ## Completed tasks / 已完成任务
-<!-- card id=tasks kind=tasks rev=5 updated=2026-12-01T05:02:48.829Z -->
+<!-- card id=tasks kind=tasks rev=6 updated=2026-12-01T05:20:30.792Z -->
 
 - **T1** [done] 修复电脑端打开程序不能直接加速的问题 — 修复电脑端打开程序不能直接加速、手机端后台不自动选路、通知栏不更新节点三项，预览与真机验证通过 (12/01)
 - **T2** [done] 修复电脑端不能选择节点的 bug — 修复电脑端测速未完成（预热）时无法选择节点：节点按钮不再被 warming 禁用，游戏页/加速页/代理页均可选，锁定与解锁规则不变 (12/01)
 - **T3** [done] 打包新的电脑端与手机端客户端，更新版本号并推送 release — 发布 v0.4.2：版本号升至 0.4.2，Windows 安装包与 Android APK 本地构建通过，tag 推送后 CI 构建并发布 GitHub Release（5 个产物全部上传） (12/01)
 - **T4** [done] 电脑端左侧「我的游戏」正常但「游戏库」（本机已下载游戏扫描结果）不显示，需要修好本机游戏扫描/展示 — 修复本机游戏扫描、Steam 游戏启动报错、测速只测一小部分、开加速下载慢/卡顿四项；75 项单测、真实 178 节点 25s 测速、Steam 父进程验证、国内下载吞吐对照通过。 (12/01)
 - **T5** [done] 通过加速器从 Google 商店（Google Play）下载应用时速度缓慢，需要定位并修好 — 修复手机全局加速下 Google Play 商店页面与下载缓慢：Google 把 Play 下载 302 到国内缓存 gvt1-cn.com 却被境外节点拖死；手机端把 203.208.32.0/19 改为直连。真机实测 Play 下载 2.46MB/s，游戏/全局范围不变；已提交 c4ec954。 (12/01)
+- **T6** [done] 修复「网络类型识别错误」的 bug — 网络类型改为后端真实链路（电脑端网卡 / 手机端 ConnectivityManager），已加速时长按连接时刻每秒重算；83 项单测、浏览器 15 项断言、真机小米验证通过。 (12/01)
