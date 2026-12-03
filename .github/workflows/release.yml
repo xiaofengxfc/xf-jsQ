@@ -10,7 +10,8 @@ permissions:
   contents: write
 
 jobs:
-  windows:
+  # 打包前先跑质量门禁：单测 + 代码规范。以前这里只打包，坏代码直到用户装上才发现。
+  quality:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -22,6 +23,29 @@ jobs:
 
       - name: Install dependencies
         run: npm ci
+
+      - name: Run unit tests
+        run: npm test
+
+      - name: Check code hygiene
+        run: npm run check
+
+  windows:
+    needs: quality
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run unit tests
+        run: npm test
 
       - name: Set version from tag
         shell: pwsh
@@ -47,9 +71,22 @@ jobs:
             dist/*.blockmap
 
   android:
+    needs: quality
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run unit tests
+        run: npm test
+
 
       - uses: actions/setup-java@v4
         with:
