@@ -87,9 +87,29 @@ Java_com_xiaofengxfc_xfaccelerator_NativeProcess_spawn(
     return (jint) pid;
 }
 
+/**
+ * 回收子进程。
+ *
+ * 只用 WNOHANG 会漏：调用方刚发过 SIGTERM/SIGKILL，子进程往往还没真正退出，
+ * waitpid 立刻返回 0，之后没人再调，子进程就留成僵尸（ps 里 Z 状态）。
+ * 这里在返回 0 时短暂轮询几次，等到它真的退出再收；仍然没退出才放弃，
+ * 由下一次调用继续尝试（调用方会重复 reap，重复 waitpid 是安全的）。
+ */
 JNIEXPORT jint JNICALL
 Java_com_xiaofengxfc_xfaccelerator_NativeProcess_reap(JNIEnv *env, jobject thiz, jint pid) {
     int status = 0;
-    pid_t result = waitpid((pid_t) pid, &status, WNOHANG);
-    return (jint) result;
+    pid_t target = (pid_t) pid;
+    if (target <= 0) return -1;
+    // 最多等约 300ms：收到 SIGKILL 后子进程通常在几毫秒内退出。
+    for (int attempt = 0; attempt < 15; attempt++) {
+        pid_t result = waitpid(target, &status, WNOHANG);
+        if (result == target) return (jint) result;   // 已回收
+        if (result == -1) {
+            // ECHILD：不是本进程的子进程或已被回收，无需继续等。
+            return (jint) result;
+        }
+        usleep(20 * 1000);
+    }
+    // 还是没退出：本次不收，交给后续调用。至少不是白等一场。
+    return 0;
 }

@@ -109,6 +109,7 @@ object MihomoManager {
     private fun killOrphanCores() {
         val self = android.os.Process.myPid()
         val entries = File("/proc").listFiles() ?: return
+        val killed = ArrayList<Int>()
         for (entry in entries) {
             val name = entry.name
             if (name.isEmpty() || name.any { !it.isDigit() }) continue
@@ -119,11 +120,17 @@ object MihomoManager {
                 if (cmdline.contains("libmihomo.so")) {
                     android.util.Log.i("XFMihomo", "kill orphan core pid=" + target)
                     Os.kill(target, OsConstants.SIGTERM)
+                    killed.add(target)
                 }
             } catch (_: Exception) {
             }
         }
         Thread.sleep(250)
+        // 杀掉之后必须回收：本进程拉的子进程若已经退出而没人 waitpid，会一直留着僵尸。
+        // 非本进程的子进程 waitpid 返回 -1（ECHILD），只是白调一次，没有副作用。
+        for (target in killed) {
+            try { NativeProcess.reap(target) } catch (_: Exception) {}
+        }
     }
 
     fun stop() {
@@ -134,11 +141,24 @@ object MihomoManager {
             while (System.currentTimeMillis() < deadline && isProcessAlive(target)) {
                 Thread.sleep(80)
             }
+            var forceKilled = false
             if (isProcessAlive(target)) {
                 try { Os.kill(target, OsConstants.SIGKILL) } catch (_: Exception) {}
+                forceKilled = true
             }
             // posix_spawn 创建的子进程要由父进程回收，否则会留下僵尸进程。
+            // 强杀之后必须再多等一轮：SIGKILL 到进程真正退出有间隔，
+            // 只调一次 reap（WNOHANG）会返回 0 然后放弃，僵尸就留下了。
             try { NativeProcess.reap(target) } catch (_: Exception) {}
+            if (forceKilled) {
+                val hardDeadline = System.currentTimeMillis() + 800
+                while (System.currentTimeMillis() < hardDeadline) {
+                    if (!File("/proc/" + target).exists()) break
+                    try { NativeProcess.reap(target) } catch (_: Exception) {}
+                    Thread.sleep(60)
+                }
+                try { NativeProcess.reap(target) } catch (_: Exception) {}
+            }
         }
         pid = 0
         running = false
