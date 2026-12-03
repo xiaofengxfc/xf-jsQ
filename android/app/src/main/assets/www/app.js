@@ -4,7 +4,7 @@ import {
   escapeHtml, formatLatency, latencyTone, categoriesOf, filterGames, gameById,
   acceleratingGameId, accelerateScope, isAccelerating, chipHtml, rowItemHtml, currentNode,
   exitNodeName, isAutoMode, pickListHtml,
-  formatDuration, sparklinePoints, networkText, accelUptime,
+  formatDuration, sparklinePoints, networkText, accelUptime, formatTotalDuration, totalAccelMs,
 } from "./shared/game-library.js";
 
 const $ = (selector) => document.querySelector(selector);
@@ -244,6 +244,9 @@ function renderAccelScreen(status) {
     if (clock) clock.textContent = "00:00:00";
     return;
   }
+  // 累计加速时长：已结算总量 + 本次连接时长。
+  const totalEl = $("#accelTotal");
+  if (totalEl) totalEl.textContent = formatTotalDuration(totalAccelMs(state.status));
   // 已加速时刻以原生状态为准：网页重开、进程重建（磁贴发起的连接）都不会把计时清零。
   const since = Number(status.connectedSince) || 0;
   state.connectedSince = since || state.connectedSince || Date.now();

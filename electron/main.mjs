@@ -1,9 +1,11 @@
-import { app, BrowserWindow, dialog, session } from "electron";
+import { app, BrowserWindow, dialog, session, ipcMain } from "electron";
 import electronUpdater from "electron-updater";
 import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { readEnabled, writeEnabled, isSupported, launchedAtLogin } from "./autostart.mjs";
+import { createTray } from "./tray.mjs";
 
 const { autoUpdater } = electronUpdater;
 const UPDATE_SESSION_PARTITION = "electron-updater";
@@ -24,6 +26,8 @@ let updateDownloadInProgress = false;
 let proxyWatcher = null;
 let lastProxyConnected = null;
 let notesShown = false;
+let tray = null;
+let trayWanted = true;
 
 function applyRuntimePaths() {
   process.env.XF_DATA_DIR = isPackaged ? path.join(app.getPath("userData"), "data") : path.join(ROOT, "data");
@@ -84,10 +88,57 @@ function createWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      // 只用来读写「开机自启」这一类系统设置，页面仍然拿不到 Node。
+      preload: path.join(ROOT, "electron", "preload.cjs"),
     },
   });
   mainWindow.loadURL("http://127.0.0.1:" + serverPort + "/");
   mainWindow.on("closed", () => { mainWindow = null; });
+  // 点 × 不退出：先收进托盘，加速还在跑；真正退出走托盘菜单或 before-quit。
+  mainWindow.on("close", (event) => {
+    if (quitting || !trayWanted || !tray) return;
+    event.preventDefault();
+    mainWindow.hide();
+  });
+}
+
+function showMainWindow() {
+  if (!mainWindow) {
+    createWindow();
+    return;
+  }
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+}
+
+/** 后端地址：托盘与自启接口都用它。 */
+function backendUrl(pathname) {
+  return "http://127.0.0.1:" + serverPort + pathname;
+}
+
+async function disconnectFromTray() {
+  try {
+    await fetch(backendUrl("/api/disconnect"), { method: "POST", signal: AbortSignal.timeout(15000) });
+  } catch {}
+  tray?.refresh?.();
+}
+
+function setupTray() {
+  if (tray) return;
+  tray = createTray({
+    statusUrl: () => backendUrl("/api/status?compact=1"),
+    iconPath: () => path.join(ROOT, "public", "icon-192.png"),
+    showWindow: showMainWindow,
+    disconnect: disconnectFromTray,
+    quit: () => { quitting = true; app.quit(); },
+  });
+  const created = tray.start();
+  if (!created) {
+    // 托盘建不起来就退回老行为，别让窗口关不掉。
+    trayWanted = false;
+    tray = null;
+  }
 }
 
 function stripMarkdown(text) {
@@ -305,6 +356,7 @@ function setupUpdater() {
 async function createMainWindow() {
   await startBackend();
   createWindow();
+  setupTray();
   setupUpdater();
   mainWindow.webContents.once("did-finish-load", () => {
     showUpdatedNotes().catch((error) => logUpdate("showUpdatedNotes failed: " + (error.message || error)));
@@ -314,10 +366,51 @@ async function createMainWindow() {
   }, 4000).unref?.();
 }
 
+/** 开机自启：设置页通过 IPC 读写，状态以系统为准，不缓存。 */
+function setupAutostartBridge() {
+  ipcMain.handle("xf:autostart-get", () => ({ supported: isSupported(), enabled: readEnabled() }));
+  ipcMain.handle("xf:autostart-set", (_event, enabled) => {
+    const result = writeEnabled(Boolean(enabled));
+    return { supported: result.supported !== false, enabled: Boolean(result.enabled), error: result.error || null };
+  });
+}
+
 function stopBackend() {
   if (!backendProcess) return;
   try { spawn("taskkill", ["/PID", String(backendProcess.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" }); } catch {}
   backendProcess = null;
+}
+
+/**
+ * 自检入口：设置 XF_SELFCHECK_FILE 后，主进程只做一次能力探测再退出。
+ * 用来在本机/CI 验证「托盘能否创建」「自启接口是否可用」，不影响正常启动。
+ */
+async function writeSelfCheck() {
+  const target = process.env.XF_SELFCHECK_FILE;
+  if (!target) return false;
+  const report = { tray: false, menuItems: 0, iconEmpty: null, autostart: null, error: null };
+  try {
+    const { Menu, nativeImage, Tray } = await import("electron");
+    const image = nativeImage.createFromPath(path.join(ROOT, "public", "icon-192.png"));
+    report.iconEmpty = image.isEmpty();
+    if (!image.isEmpty()) {
+      const tray = new Tray(image);
+      const menu = Menu.buildFromTemplate([{ label: "自检", enabled: false }]);
+      tray.setContextMenu(menu);
+      report.tray = !tray.isDestroyed();
+      report.menuItems = menu.items.length;
+      tray.destroy();
+    }
+    const auto = await import("./autostart.mjs");
+    report.autostart = { supported: auto.isSupported(), enabled: auto.readEnabled(), atLogin: auto.launchedAtLogin() };
+  } catch (error) {
+    report.error = error?.message || String(error);
+  }
+  try {
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, JSON.stringify(report, null, 2), "utf8");
+  } catch {}
+  return true;
 }
 
 const gotLock = app.requestSingleInstanceLock();
@@ -333,8 +426,15 @@ if (!gotLock) {
 
   app.whenReady().then(async () => {
     app.setAppUserModelId("com.xiaofengxfc.xfaccelerator");
+    if (await writeSelfCheck()) {
+      app.quit();
+      return;
+    }
+    setupAutostartBridge();
     try {
       await createMainWindow();
+      // 开机自启拉起来的这一份先待在托盘里，不抢焦点。
+      if (launchedAtLogin() && mainWindow) mainWindow.hide();
     } catch (error) {
       dialog.showErrorBox("启动失败", error.message || String(error));
       app.quit();
@@ -342,7 +442,8 @@ if (!gotLock) {
   });
 
   app.on("window-all-closed", () => {
-    if (process.platform !== "darwin") app.quit();
+    // 有托盘时关窗口只是收起来，后台加速继续；没有托盘才按老行为退出。
+    if (process.platform !== "darwin" && (!trayWanted || !tray)) app.quit();
   });
 
   app.on("activate", () => {
@@ -350,7 +451,11 @@ if (!gotLock) {
   });
 
   app.on("before-quit", (event) => {
-    if (quitting) return;
+    if (quitting) {
+      try { tray?.destroy(); } catch {}
+      tray = null;
+      return;
+    }
     quitting = true;
     if (backendProcess) {
       event.preventDefault();

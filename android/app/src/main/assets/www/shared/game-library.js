@@ -190,6 +190,30 @@ export function formatDuration(ms) {
   return pad(hours) + ":" + pad(minutes) + ":" + pad(seconds);
 }
 
+/**
+ * 累计加速时长：口语化的「X 小时 Y 分钟」。
+ * 单次计时用 formatDuration（时分秒），累计量按秒跳没意义，所以分开。
+ */
+export function formatTotalDuration(ms) {
+  const minutes = Math.floor(Math.max(0, Number(ms) || 0) / 60000);
+  if (minutes <= 0) return "0 分钟";
+  const hours = Math.floor(minutes / 60);
+  const rest = minutes % 60;
+  if (!hours) return rest + " 分钟";
+  return rest ? hours + " 小时 " + rest + " 分钟" : hours + " 小时";
+}
+
+/**
+ * 累计时长 = 已结算总量 + 本次连接已持续的时间。
+ * 界面每秒调用一次，因此这里不写盘、只做加法。
+ */
+export function totalAccelMs(status, now = Date.now()) {
+  const settled = Number(status?.usage?.totalMs) || 0;
+  const since = Number(status?.connectedSince) || 0;
+  if (!status?.connected || !since || now <= since) return settled;
+  return settled + (now - since);
+}
+
 /** 丢包率：0.02 → "2%"。 */
 export function formatLoss(value) {
   if (value === null || value === undefined || !Number.isFinite(Number(value))) return "--";

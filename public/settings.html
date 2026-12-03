@@ -63,7 +63,17 @@
           </section>
 
           <section class="panel">
-            <div class="panel-head"><span class="index">03</span><h2>自动选路</h2></div>
+            <div class="panel-head"><span class="index">03</span><h2>桌面行为</h2></div>
+            <label class="switch-row">
+              <span><strong>开机自动启动</strong><small>开机后在托盘待命，加速不会自己乱开</small></span>
+              <input id="autostartToggle" type="checkbox" />
+              <i></i>
+            </label>
+            <p class="hint" id="autostartHint">关掉窗口只会收进托盘，加速继续运行；要退出请用托盘菜单。</p>
+          </section>
+
+          <section class="panel">
+            <div class="panel-head"><span class="index">04</span><h2>自动选路</h2></div>
             <label class="switch-row">
               <span><strong>最低延迟优先</strong><small>持续测速，自动切换更快线路</small></span>
               <input id="autoToggle" type="checkbox" />
@@ -78,7 +88,7 @@
           </section>
 
           <section class="panel core-panel">
-            <div class="panel-head"><span class="index">04</span><h2>内核</h2></div>
+            <div class="panel-head"><span class="index">05</span><h2>内核</h2></div>
             <dl class="core-list" id="coreInfo">
               <div><dt>内核版本</dt><dd>--</dd></div>
               <div><dt>控制端口</dt><dd>--</dd></div>

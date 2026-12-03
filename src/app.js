@@ -16,6 +16,7 @@ import { NetworkMonitor } from "./network.js";
 import { appendWithRotation } from "./log-rotate.js";
 import { snapshotProcesses, findGameProcess } from "./processes.js";
 import { baseNameOf } from "./path-utils.js";
+import { markSessionStart, readUsage, recoverDanglingSegment, settleSegment } from "./usage.js";
 
 const APP_VERSION = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, "package.json"), "utf8")).version;
 const DATA_DIR = process.env.XF_DATA_DIR ? path.resolve(process.env.XF_DATA_DIR) : path.join(PROJECT_ROOT, "data");
@@ -114,6 +115,8 @@ export class AcceleratorApp {
     this.connected = false;
     // 连接成功那一刻；「已加速」按它算，不能拿内核进程启动时间顶替（换线路/改设置都会重启内核）。
     this.connectedAt = null;
+    // 累计加速时长：启动先把上次没结算的一段补上（进程被杀时遗留的 since），再读出总数。
+    this.usage = recoverDanglingSegment(DATA_DIR);
     this.network = new NetworkMonitor();
     this.network.start();
     this.busy = null;
@@ -227,6 +230,12 @@ export class AcceleratorApp {
       connected: this.connected,
       // 已加速时刻用绝对时间戳传给界面：页面每秒自己重算，重开窗口/页面也不会清零。
       connectedSince: this.connected ? this.connectedAt : null,
+      // 累计加速时长（已结算的毫秒数）；当前这一段由界面按 connectedSince 自己加上去。
+      usage: {
+        totalMs: this.usage?.totalMs || 0,
+        sessions: this.usage?.sessions || 0,
+        lastAt: this.usage?.lastAt || null,
+      },
       network: this.network.current(),
       selected: this.selected || (this.connected ? this.fastestNodeName() : null),
       activeGame: this.activeGame,
@@ -288,6 +297,22 @@ export class AcceleratorApp {
       if (this.latencies.has(node.name)) push(node);
     }
     return out;
+  }
+
+  /**
+   * 结算当前这一段加速时长并写盘。
+   * 只有真的连通过（connectedAt 有值）才记账，避免"连了 0 秒"也累加一次会话。
+   */
+  settleUsage() {
+    if (!this.connectedAt) {
+      // 没在计时也要把磁盘上残留的 since 清掉，防止下次启动重复补账。
+      if (this.usage?.since) this.usage = settleSegment(DATA_DIR, null);
+      return this.usage;
+    }
+    const startedAt = this.connectedAt;
+    this.connectedAt = null;
+    this.usage = settleSegment(DATA_DIR, startedAt, Date.now());
+    return this.usage;
   }
 
   /** 记录一次节点失效；十分钟后自动淡出，给节点留恢复的机会。 */
@@ -614,6 +639,8 @@ export class AcceleratorApp {
       }
       this.connected = true;
       this.connectedAt = Date.now();
+      // 记下这一段的开始时刻并落盘：进程被杀后下次启动还能把漏掉的补回来。
+      markSessionStart(DATA_DIR, this.connectedAt);
       // 新连接才重新排首轮探测；同一条连接里改设置/换节点沿用已有节奏。
       this.probedOnce = false;
       this.selected = target;
@@ -645,7 +672,7 @@ export class AcceleratorApp {
       // 用户看到的就是"连上后所有网站都打不开"。
       try { clearSystemProxy(DATA_DIR); } catch {}
       this.connected = false;
-      this.connectedAt = null;
+      this.settleUsage();
       this.proxyCache = { at: 0, value: { enabled: false, server: "" } };
       this.stopAutoLoop();
       this.stopHealthLoop();
@@ -663,7 +690,8 @@ export class AcceleratorApp {
       await this.core.stop();
       clearSystemProxy(DATA_DIR);
       this.connected = false;
-      this.connectedAt = null;
+      // 断开是正常结算点：把这一段记进累计时长。
+      this.settleUsage();
       this.selected = null;
       this.activeGame = null;
       this.globalProxy = false;
@@ -951,7 +979,7 @@ export class AcceleratorApp {
       this.log("内核反复退出，已停止自动重启，请检查日志", "error");
       this.lastError = "内核反复退出，请检查日志";
       this.connected = false;
-      this.connectedAt = null;
+      this.settleUsage();
       this.stopHealthLoop();
       return;
     }
@@ -979,7 +1007,7 @@ export class AcceleratorApp {
     try { await this.core.stop(); } catch {}
     try { clearSystemProxy(DATA_DIR); } catch {}
     this.connected = false;
-    this.connectedAt = null;
+    this.settleUsage();
   }
 }
 

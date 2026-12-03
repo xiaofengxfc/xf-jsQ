@@ -5,6 +5,7 @@ import {
   acceleratingGameId, accelerateScope, isAccelerating, chipHtml, railItemHtml, currentNode,
   formatDuration, formatLoss, sparklinePoints, networkText, accelUptime,
   exitNodeName, isAutoMode, pickListHtml, needsAccelerateBeforeLaunch,
+  formatTotalDuration, totalAccelMs,
 } from "/shared/game-library.js";
 
 const $ = (selector) => document.querySelector(selector);
@@ -236,6 +237,9 @@ function renderAccelScreen(status) {
   $("#accelIcon").src = gameIconSrc(game);
   $("#accelGameName").textContent = game?.name || "加速中";
   $("#accelNodeName").textContent = exitNodeName(status);
+  // 累计加速时长：已结算总量 + 本次连接时长，每秒跟着计时器一起刷新。
+  const totalRow = $("#accelTotalRow");
+  if (totalRow) totalRow.textContent = formatTotalDuration(totalAccelMs(status));
   const modeTag = $("#accelNodeMode");
   if (modeTag) modeTag.textContent = isAutoMode(status) ? "自动" : "已锁定";
   const active = currentNode(status);

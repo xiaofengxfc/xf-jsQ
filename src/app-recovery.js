@@ -110,7 +110,7 @@ async recover(reason) {
     this.log("自动恢复次数过多，停止重试: " + reason, "error");
     this.lastError = "连接多次自动恢复失败，请手动重连";
     this.connected = false;
-    this.connectedAt = null;
+    this.settleUsage();
     this.stopHealthLoop();
     this.stopAutoLoop();
     return;
@@ -132,9 +132,10 @@ async recover(reason) {
       this.selected = null;
     }
     // 恢复要走完整的 connect：会重写配置、清残留内核、重新绑端口。
+    // 这一段先结算，重建后 connect 会重新开始计时，不会重复累加。
     this.busy = null;
     this.connected = false;
-    this.connectedAt = null;
+    this.settleUsage();
     this.stopHealthLoop();
     await this.connect({ ...options, attempts: 2 });
     this.log("自动恢复成功");

@@ -364,6 +364,43 @@ function bind() {
     } catch (error) { toast(error.message); }
   });
 
+  // 开机自启：只有 Electron 壳里才有桥接（xfDesktop），浏览器打开时整块置灰。
+  const autostartToggle = $("#autostartToggle");
+  const autostartHint = $("#autostartHint");
+  async function syncAutostart() {
+    if (!autostartToggle) return;
+    const bridge = window.xfDesktop;
+    if (!bridge?.getAutostart) {
+      autostartToggle.disabled = true;
+      autostartToggle.checked = false;
+      if (autostartHint) autostartHint.textContent = "浏览器里打开时没有系统权限，请在桌面端设置。";
+      return;
+    }
+    try {
+      const state = await bridge.getAutostart();
+      autostartToggle.disabled = !state.supported;
+      autostartToggle.checked = Boolean(state.enabled);
+      if (autostartHint && !state.supported) autostartHint.textContent = "当前是开发模式或系统不支持，打包安装后才生效。";
+    } catch {
+      autostartToggle.disabled = true;
+    }
+  }
+  autostartToggle?.addEventListener("change", async (event) => {
+    try {
+      const result = await window.xfDesktop.setAutostart(event.target.checked);
+      if (result?.error) {
+        toast("没写成开机自启：" + result.error);
+      } else {
+        toast(event.target.checked ? "开机将自动启动（托盘待命）" : "已关闭开机自启", true);
+      }
+      await syncAutostart();
+    } catch (error) {
+      toast(error.message || String(error));
+      await syncAutostart();
+    }
+  });
+  syncAutostart();
+
   $("#autoToggle").addEventListener("change", async (event) => {
     try {
       await api("/api/settings", { autoSelect: event.target.checked });
