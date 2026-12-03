@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { createServer } from "../src/server.js";
 import { detectInstalled, GAMES, localExtras, sortGames } from "../src/games.js";
+import { AcceleratorApp } from "../src/app.js";
 
 function listen(app) {
   return new Promise((resolve) => {
@@ -76,6 +77,30 @@ test("页面外壳不缓存：改版后必须拿到新的 HTML", async () => {
     server.close();
   }
 });
+
+test("紧凑状态只回首页需要的节点，完整状态回全量", () => {
+  const app = Object.create(AcceleratorApp.prototype);
+  app.nodes = Array.from({ length: 50 }, (_, i) => ({ id: "n" + i, name: "节点" + i, type: "ss", server: "1.1.1." + i, port: 80 }));
+  app.latencies = new Map([["节点3", { name: "节点3", avg: 42 }], ["节点9", { name: "节点9", avg: 88 }]]);
+  app.testedNodes = new Set(["节点3", "节点9"]);
+  app.selected = "节点3";
+  app.connected = false;
+  const slim = app.compactNodes();
+  assert.deepEqual(slim.map((node) => node.name), ["节点3", "节点9"], "紧凑列表只带当前节点与已测出延迟的节点");
+  assert.equal(slim[0].latency.avg, 42);
+  assert.equal(Object.keys(slim[0]).join(","), "name,latency", "字段要精简，别把 server/port 也传过去");
+});
+
+test("没连接也没测速时紧凑状态不乱给节点", () => {
+  const app = Object.create(AcceleratorApp.prototype);
+  app.nodes = [{ id: "a", name: "节点A", type: "ss", server: "1.1.1.1", port: 80 }];
+  app.latencies = new Map();
+  app.testedNodes = new Set();
+  app.selected = null;
+  app.connected = false;
+  assert.deepEqual(app.compactNodes(), [], "未连接未测速时没有可展示的节点");
+});
+
 
 test("扫描给出已安装判定所需的最少信息", () => {
   const detected = detectInstalled({ id: "x", name: "X", steamAppId: 1, processes: [], exeNames: [] }, {});

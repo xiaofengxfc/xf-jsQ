@@ -96,7 +96,9 @@ export function createServer(app) {
     }
     try {
       if (request.method === "GET" && pathname === "/api/status") {
-        return sendJson(response, 200, { ok: true, data: app.status() });
+        // ?compact=1：只回界面高频轮询需要的字段（节点列表压成 name+latency）。
+        const compact = url.searchParams.get("compact") === "1";
+        return sendJson(response, 200, { ok: true, data: app.status({ compact }) });
       }
       if (request.method === "GET" && pathname === "/api/logs") {
         return sendJson(response, 200, { ok: true, data: app.logs(Number(url.searchParams.get("limit")) || 300) });

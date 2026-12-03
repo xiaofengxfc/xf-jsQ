@@ -286,7 +286,9 @@ function render() {
 }
 
 async function refreshStatus() {
-  const status = await api("/api/status");
+  // 首页只需要"当前节点/延迟/连接状态"，用紧凑模式轮询：
+  // 178 个节点时完整状态约 27KB，每 2.5 秒传一次纯属浪费。
+  const status = await api("/api/status?compact=1");
   state.status = status;
   if (status.settings?.mode) state.mode = status.settings.mode;
   render();

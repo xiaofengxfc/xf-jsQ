@@ -204,7 +204,10 @@ export class AcceleratorApp {
     return this.proxyCache.value;
   }
 
-  status() {
+  status(options = {}) {
+    // compact：首页每 2.5 秒轮询一次，只为拿"当前节点 / 延迟 / 连接状态"，
+    // 不需要把 178 行节点列表（约 25KB）每次都传一遍。
+    const compact = options.compact === true;
     const uptime = this.core.startedAt ? Date.now() - this.core.startedAt : 0;
     return {
       version: APP_VERSION,
@@ -228,11 +231,14 @@ export class AcceleratorApp {
       mode: this.settings.mode,
       subscription: this.subscription,
       subscriptions: this.subscriptionsInfo(),
-      nodes: this.nodes.map((node) => ({
+      // 紧凑模式只回"当前选中"和"已测出延迟"的节点：首页要的就是出口节点名与延迟，
+      // 没测过、没在用的那一百多行传过去也没人看。
+      nodes: compact ? this.compactNodes() : this.nodes.map((node) => ({
         id: node.id, name: node.name, type: node.type, server: node.server, port: node.port,
         latency: this.latencies.get(node.name) || null,
         tested: this.testedNodes.has(node.name),
       })),
+      nodeCount: this.nodes.length,
       test: {
         running: Boolean(this.testProgress?.running),
         tested: this.testProgress?.tested || 0,
@@ -258,6 +264,27 @@ export class AcceleratorApp {
       lastError: this.lastError,
       logs: this.logs(80),
     };
+  }
+
+  /**
+   * 紧凑节点列表：只给首页轮询用。
+   * 保留「当前选中」和「已经测出延迟」的节点，界面据此显示出口节点与延迟；
+   * 其余没测过的节点不必每 2.5 秒传一遍。
+   */
+  compactNodes() {
+    const out = [];
+    const seen = new Set();
+    const push = (node) => {
+      if (!node || seen.has(node.name)) return;
+      seen.add(node.name);
+      out.push({ name: node.name, latency: this.latencies.get(node.name) || null });
+    };
+    const selectedName = this.selected || (this.connected ? this.fastestNodeName() : null);
+    if (selectedName) push(this.nodes.find((node) => node.name === selectedName) || { name: selectedName });
+    for (const node of this.nodes) {
+      if (this.latencies.has(node.name)) push(node);
+    }
+    return out;
   }
 
   /** 记录一次节点失效；十分钟后自动淡出，给节点留恢复的机会。 */
