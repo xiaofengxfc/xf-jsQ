@@ -176,12 +176,15 @@ jobs:
           const file = path.join(dir, apk);
           const data = fs.readFileSync(file);
           const sha256 = crypto.createHash('sha256').update(data).digest('hex');
+          // 中文默认串用 \u 转义：heredoc 在部分 runner 上不是 UTF-8，
+          // 直接写中文会在 android-latest.json 里变成乱码，手机端更新提示跟着乱码。
+          const fallbackNotes = '\u672c\u6b21\u66f4\u65b0\u5305\u542b\u7a33\u5b9a\u6027\u6539\u8fdb\u3002';
           fs.writeFileSync(path.join(dir, 'android-latest.json'), JSON.stringify({
             version,
             apk,
             sha256,
             size: data.length,
-            notes: process.env.RELEASE_NOTES || '本次更新包含稳定性改进。'
+            notes: process.env.RELEASE_NOTES || fallbackNotes
           }, null, 2));
           NODE
 
