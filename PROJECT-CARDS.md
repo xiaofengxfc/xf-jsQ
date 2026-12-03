@@ -1,11 +1,11 @@
-<!-- deep-ptc:project-cards v1 next=R1,F28,Q1,T11 -->
+<!-- deep-ptc:project-cards v1 next=R1,F29,Q1,T11 -->
 # Project cards
 
 > Maintained by Deep PTC in DeepSeek Harness: edit in a Deep PTC conversation, view 特点卡片 / Project cards.
 > User-approved settings guide this project. Features and requirements are records that can be checked and corrected.
 
 ## 功能记录
-<!-- card id=features kind=features rev=21 updated=2026-12-03T12:11:10.718Z -->
+<!-- card id=features kind=features rev=22 updated=2026-12-03T12:24:49.661Z -->
 
 - **F1** 手机控制中心磁贴（MihomoTileService）：点一下开/关加速，不打开 App；状态 ACTIVE/INACTIVE + 副标题；首次未授权时拉起 App 自动连接；长按经 QS_TILE_PREFERENCES 直接进 App。真机（Android 17）已验证点击开关与长按。
 - **F2** 加速范围由入口决定（手机端+电脑端）：代理页/控制中心磁贴=全局代理，游戏页=只加速选中游戏；电脑端游戏分流以 MATCH,DIRECT 收尾，手机端按 addAllowedApplication 收包名。已删除「加速范围」开关与 accelScope 字段。真机验证：全局连接放行全部 uid，游戏连接只放行目标游戏 uid。
@@ -34,6 +34,7 @@
 - **F25** F25 手机端游戏识别与磁贴提示：GameScanner 除包名关键词与 CATEGORY_GAME 外，再用游戏库名称/别名精确匹配已装应用，并排除「游戏服务/游戏高能/米游社/库街区/SDK/service」这类系统与社区应用（系统应用只有命中游戏库才保留）——真机识别从 10 条混入 4 条商店应用收敛为 6 款纯游戏（绝区零、鸣潮×2、异环、Limbus Company、逃跑吧！少年）。MihomoTileService 点击磁贴立即 Toast「正在启动加速服务…」/「正在停止加速服务…」/「正在连接，请稍候…」，并按结果提示「加速已开启」「已停止加速」「连接失败：原因」。验证：真机截图分别抓到启动与停止提示；连接后 tun0 建立、通知栏显示「全局加速 · 香港节点」。
 - **F26** F26 启动与加载提速：游戏库扫描（注册表/全盘目录/exe 图标）移到 worker 线程，冷启动不再阻塞事件循环——扫描期间 /api/status 从 1168ms 降到 8ms；/api/games 只回已安装游戏，首屏 928ms/172KB → 86ms/1.2KB；exe 图标按「路径+修改时间」落盘缓存；静态资源加 ETag/304（页面外壳仍 no-store）。顺带修复 Steam 库路径大小写重复导致同一游戏出现两次、清单外本机游戏与清单条目按 appid/目录重复。验证：117 项单测（新增 6 项回归）、真实后端接口计时、桌面截图 3 款已安装无重复。
 - **F27** F27 代码结构拆分：app.js 1186 → 953 行；游戏库与 Steam 启动拆到 src/app-games.js，连接自愈（心跳/换线/救援/重建/内核退出/切网）拆到 src/app-recovery.js，数据目录与 JSON 读写拆到 src/app-store.js，方法以 Object.assign 挂回原型，调用方式不变。验证：117 项单测全绿、原型方法齐全性检查、真实接口与界面截图无回归。
+- **F28** F28 稳定性和资源占用收尾：首页轮询改走 /api/status?compact=1，只回「当前选中 + 已测出延迟」的节点并附 nodeCount，178 节点下每次状态从 26.9KB 降到 1.6KB（省 94%），p95 延迟 2ms；app.log 与 core.log 按 8MB 轮转只留一份 .1 归档（原先 core.log 已 2.2MB 且只增不减）；同一条连接内改设置/换节点不再重复排 2.5 秒首轮探测（按连接维度记 probedOnce，新连接才重置）。验证：124 项单测全绿、代码规范检查通过、真实 178 节点接口计时。
 
 
 ## Completed tasks / 已完成任务
