@@ -5,7 +5,7 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-val appVersionName = (project.findProperty("versionName") as String?) ?: "0.6.1"
+val appVersionName = (project.findProperty("versionName") as String?) ?: "0.7.0"
 val appVersionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull()
     ?: appVersionName.split('.').let { parts ->
         (parts.getOrNull(0)?.toIntOrNull() ?: 0) * 10000 +
