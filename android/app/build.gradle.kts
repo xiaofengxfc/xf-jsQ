@@ -5,13 +5,16 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-val appVersionName = (project.findProperty("versionName") as String?) ?: "0.7.0"
+val appVersionName = (project.findProperty("versionName") as String?) ?: "0.7.1"
+// 版本号始终由 appVersionName 推导：只传 -PversionName 时也要能算出正的 versionCode，
+// 否则 versionCode 会落到 0，Gradle 直接拒绝构建（CI 就是只传 versionName 的）。
 val appVersionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull()
+    ?.takeIf { it > 0 }
     ?: appVersionName.split('.').let { parts ->
         (parts.getOrNull(0)?.toIntOrNull() ?: 0) * 10000 +
             (parts.getOrNull(1)?.toIntOrNull() ?: 0) * 1000 +
             (parts.getOrNull(2)?.toIntOrNull() ?: 0)
-    }
+    }.coerceAtLeast(1)
 val updateApiBase = (project.findProperty("updateApiBase") as String?) ?: "https://api.github.com"
 
 val keystoreProperties = Properties()
