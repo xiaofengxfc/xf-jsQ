@@ -403,6 +403,19 @@ async function writeSelfCheck() {
     }
     const auto = await import("./autostart.mjs");
     report.autostart = { supported: auto.isSupported(), enabled: auto.readEnabled(), atLogin: auto.launchedAtLogin() };
+    // 再用真实托盘模块建一次（不连后端，验证菜单组装不炸）
+    const mod = await import("./tray.mjs");
+    const probe = mod.createTray({
+      statusUrl: () => "http://127.0.0.1:1/none",
+      iconPath: () => path.join(ROOT, "public", "icon-192.png"),
+      showWindow: () => {},
+      disconnect: async () => {},
+      quit: () => {},
+    });
+    report.realTray = Boolean(probe.start());
+    report.realMenuModel = mod.trayMenuModel({ connected: true, globalProxy: false, selected: "香港01" }).map((item) => item.id);
+    report.realLabel = mod.trayLabel({ connected: true, globalProxy: true, selected: "日本02" });
+    probe.destroy();
   } catch (error) {
     report.error = error?.message || String(error);
   }
