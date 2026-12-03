@@ -13,6 +13,7 @@ import { recoveryMethods } from "./app-recovery.js";
 import * as gamesWorker from "./games-client.js";
 import { GAMES, catalogEntry, detectGame, detectInstalled, gameBrowseFilter, gameProfile, getGame, invalidateGamesCache, launchGame, localExtras, sortGames, validateGamePath } from "./games.js";
 import { NetworkMonitor } from "./network.js";
+import { appendWithRotation } from "./log-rotate.js";
 import { snapshotProcesses, findGameProcess } from "./processes.js";
 
 const APP_VERSION = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, "package.json"), "utf8")).version;
@@ -159,7 +160,7 @@ export class AcceleratorApp {
     const entry = { time: new Date().toISOString(), level, line: String(line) };
     this.events.push(entry);
     if (this.events.length > 400) this.events.splice(0, this.events.length - 400);
-    try { fs.appendFileSync(APP_LOG, "[" + entry.time + "] [" + level + "] " + entry.line + "\n"); } catch {}
+    try { appendWithRotation(APP_LOG, "[" + entry.time + "] [" + level + "] " + entry.line + "\n"); } catch {}
   }
 
   buildConfig(mode = this.settings.mode, extraProcesses = [], profile = null, globalProxy = false) {

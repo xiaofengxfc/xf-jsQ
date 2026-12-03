@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import YAML from "yaml";
+import { appendWithRotation } from "./log-rotate.js";
 
 export const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const CORE_VERSION = "1.19.34";
@@ -175,7 +176,9 @@ export class MihomoCore {
     if (!entry.line) return;
     this.logs.push(entry);
     if (this.logs.length > 600) this.logs.splice(0, this.logs.length - 600);
+    // 内核原生日志很啰嗦（几小时就能到几十 MB）：超过上限就轮转，只留一份历史。
     if (this.logStream) this.logStream.write("[" + entry.time + "] " + entry.line + "\n");
+    appendWithRotation(path.join(this.dataDir, "core.log"), "[" + entry.time + "] " + entry.line + "\n");
   }
 
   async start(config, options = {}) {
