@@ -1,11 +1,11 @@
-<!-- deep-ptc:project-cards v1 next=R1,F44,Q1,T13 -->
+<!-- deep-ptc:project-cards v1 next=R1,F47,Q1,T13 -->
 # Project cards
 
 > Maintained by Deep PTC in DeepSeek Harness: edit in a Deep PTC conversation, view 特点卡片 / Project cards.
 > User-approved settings guide this project. Features and requirements are records that can be checked and corrected.
 
 ## 功能记录
-<!-- card id=features kind=features rev=26 updated=2026-12-03T14:49:23.660Z -->
+<!-- card id=features kind=features rev=27 updated=2026-12-03T16:03:35.690Z -->
 
 - **F1** 手机控制中心磁贴（MihomoTileService）：点一下开/关加速，不打开 App；状态 ACTIVE/INACTIVE + 副标题；首次未授权时拉起 App 自动连接；长按经 QS_TILE_PREFERENCES 直接进 App。真机（Android 17）已验证点击开关与长按。
 - **F2** 加速范围由入口决定（手机端+电脑端）：代理页/控制中心磁贴=全局代理，游戏页=只加速选中游戏；电脑端游戏分流以 MATCH,DIRECT 收尾，手机端按 addAllowedApplication 收包名。已删除「加速范围」开关与 accelScope 字段。真机验证：全局连接放行全部 uid，游戏连接只放行目标游戏 uid。
@@ -50,6 +50,9 @@
 - **F41** 修复两处记账与日志缺陷：改设置触发重连前没有 settleUsage，这一段时间永久不计入累计时长（补单测）；core.log 同时被 logStream 与 appendWithRotation 写两遍导致体积翻倍、8MB 轮转阈值实际只剩 4MB，改为单一写入器并移除无用的 logStream。
 - **F42** 修复连接时会误杀用户的其它 Mihomo/Clash：reapStaleCores 按镜像名 tasklist 匹配所有 mihomo.exe。改为 ownCorePids 按可执行路径只认本程序内核（CIM 优先、Get-Process 兜底，取不到路径就不清）。验证：本机两个 mihomo 同时在跑，ownCorePids 只返回本程序的 24388，未覆盖用户的 24008。
 - **F43** 手机端四处修复：① stopVpn/onDestroy 在主线程同步等 tun2socks 与内核退出（最坏 3.7 秒卡 UI），改为后台线程收尾；② 自愈线程不感知断开/重连，会把新连接隧道杀掉并清零计时，加入 connectGeneration 代际校验；③ disconnect 后 vpnTunFd 从不归零，自愈会拿已关闭 fd 重建隧道，断开时置 0；④ 已连接时导入订阅只清空 selected 不重启内核，界面显示自动选择但内核仍走旧线路，改为断开并提示重连。另修磁贴 3 秒 pending 超时导致慢连接失败不提示（用 lastAction 独立记录），以及订阅列表被请求线程遍历时的并发修改异常（快照+同步）。验证：compileDebugKotlin 与 assembleDebug 均 BUILD SUCCESSFUL，app-debug.apk 35MB。
+- **F44** 修复内核退出后留下僵尸进程：NativeProcess.reap 只调一次 waitpid(WNOHANG)，刚发过 SIGTERM/SIGKILL 时子进程尚未退出，返回 0 就放弃，进程留成 Z 状态。改为返回 0 时短暂轮询直到真正回收；强杀路径补一轮等待；killOrphanCores 发 SIGTERM 后也逐个 reap。验证：真机 23049RAD8C 连续三轮连接/断开与磁贴停止，ps 均无 Z 状态进程、核心进程全部退出。
+- **F45** 真机验证 0.7.1（小米 23049RAD8C）：覆盖安装保留订阅与节点；首页连接后 tun0 建立、出口 IP 142.91.109.37 与界面节点一致、通知栏前台服务正常；连续 3 轮连接/断开无残留；磁贴点击写 XFTile 日志并提示「正在启动加速服务…」，连接 scope=global 生效、出口 IP 162.141.136.70；点磁贴停止时「正在停止加速服务…」「已停止加速」两条提示均出现（lastAction 独立于 3 秒 pending 生效）。
+- **F46** 版本升到 0.7.2：0.7.1 发版后在真机发现内核僵尸进程残留，修复后重新出包。
 
 
 ## Completed tasks / 已完成任务
