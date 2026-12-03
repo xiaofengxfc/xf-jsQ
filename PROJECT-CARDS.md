@@ -1,11 +1,11 @@
-<!-- deep-ptc:project-cards v1 next=R1,F31,Q1,T13 -->
+<!-- deep-ptc:project-cards v1 next=R1,F35,Q1,T13 -->
 # Project cards
 
 > Maintained by Deep PTC in DeepSeek Harness: edit in a Deep PTC conversation, view 特点卡片 / Project cards.
 > User-approved settings guide this project. Features and requirements are records that can be checked and corrected.
 
 ## 功能记录
-<!-- card id=features kind=features rev=24 updated=2026-12-03T12:58:53.353Z -->
+<!-- card id=features kind=features rev=25 updated=2026-12-03T13:42:50.110Z -->
 
 - **F1** 手机控制中心磁贴（MihomoTileService）：点一下开/关加速，不打开 App；状态 ACTIVE/INACTIVE + 副标题；首次未授权时拉起 App 自动连接；长按经 QS_TILE_PREFERENCES 直接进 App。真机（Android 17）已验证点击开关与长按。
 - **F2** 加速范围由入口决定（手机端+电脑端）：代理页/控制中心磁贴=全局代理，游戏页=只加速选中游戏；电脑端游戏分流以 MATCH,DIRECT 收尾，手机端按 addAllowedApplication 收包名。已删除「加速范围」开关与 accelScope 字段。真机验证：全局连接放行全部 uid，游戏连接只放行目标游戏 uid。
@@ -37,6 +37,10 @@
 - **F28** F28 稳定性和资源占用收尾：首页轮询改走 /api/status?compact=1，只回「当前选中 + 已测出延迟」的节点并附 nodeCount，178 节点下每次状态从 26.9KB 降到 1.6KB（省 94%），p95 延迟 2ms；app.log 与 core.log 按 8MB 轮转只留一份 .1 归档（原先 core.log 已 2.2MB 且只增不减）；同一条连接内改设置/换节点不再重复排 2.5 秒首轮探测（按连接维度记 probedOnce，新连接才重置）。验证：124 项单测全绿、代码规范检查通过、真实 178 节点接口计时。
 - **F29** F29 首屏加载态与失败重试：首页首屏加载时左栏渲染骨架占位（4 个 shimmer 条，遵守 prefers-reduced-motion），不再先空着再突然跳出列表；连不上本地后端时禁止空态显示「无法连接本地服务：原因」并支持点击重试，不必重启程序。验证：6 项浏览器断言全过、真实后端截图界面无回归、124 项单测全绿。
 - **F30** F30 跨平台路径修复：path.basename 在 Linux 只认「/」，Windows 路径（D:\Games\Foo\FooGame.exe）会原样返回，导致 Linux CI 上「识别到的 exe 补进程名」断言失败、Android 打包任务挂掉。新增 src/path-utils.js 的 baseNameOf（按 / 与 \ 双分隔符切分），games.js / steam.js / app.js / local-games.js 中处理 Windows 路径处统一改用它。验证：127 项单测全绿；把 path.basename 模拟成 Linux 语义后 games 测试 10 项全过。
+- **F31** F31 系统托盘快捷菜单：electron/tray.mjs，点窗口 × 收进托盘继续加速（不再直接退出），托盘菜单显示「全局/游戏加速 · 节点」，已连接时多一项「断开加速」，左键单击直接打开主界面，右键菜单；状态每 4 秒轮询且文本未变不重建菜单。托盘建不起来（图标损坏/平台无托盘）自动退回原有的关窗口退出行为。菜单逻辑抽成纯函数 trayLabel/trayMenuModel/menuTemplate，6 项单测覆盖未连接/已连接/断开项/回车回调。
+- **F32** F32 开机自启动开关：electron/autostart.mjs + electron/preload.cjs，设置页「03 桌面行为」面板提供开关，走 setLoginItemSettings 真实写入系统（macOS 加 openAsHidden），状态以系统为准回读；未打包或浏览器打开时置灰并说明原因；开机自启拉起的那次启动先进托盘不抢焦点。
+- **F33** F33 累计加速时长：src/usage.js，连接时记开始时刻并落盘、断开/自愈重建/退出时结算累加，进程被杀的残留段下次启动补账，单段 24 小时封顶防时钟跳变；status 返回 usage{totalMs,sessions,lastAt}，两端加速页显示「累计加速」（已结算 + 本次连接，每秒刷新）。7 项单测覆盖清零/累加/补账/封顶/时钟回拨/坏文件。
+- **F34** F34 Electron 子模块导入修正：具名导出（app/Tray/Menu/nativeImage）只有应用入口能静态 import，被入口导入的子模块必须 createRequire 加载，否则解析到 npm shim 并在启动时崩溃。tray.mjs 与 autostart.mjs 已按此修正；新增 XF_SELFCHECK_FILE 自检入口供可运行环境复核托盘与自启能力。
 
 
 ## Completed tasks / 已完成任务
