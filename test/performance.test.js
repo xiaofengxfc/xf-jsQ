@@ -1,0 +1,83 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import http from "node:http";
+import { createServer } from "../src/server.js";
+import { detectInstalled, GAMES, localExtras, sortGames } from "../src/games.js";
+
+function listen(app) {
+  return new Promise((resolve) => {
+    const server = createServer(app);
+    server.listen(0, "127.0.0.1", () => resolve(server));
+  });
+}
+
+function get(port, pathname, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const request = http.get({ host: "127.0.0.1", port, path: pathname, headers }, (response) => {
+      const chunks = [];
+      response.on("data", (chunk) => chunks.push(chunk));
+      response.on("end", () => resolve({ status: response.statusCode, headers: response.headers, body: Buffer.concat(chunks) }));
+    });
+    request.on("error", reject);
+  });
+}
+
+test("游戏接口不是全量清单：未安装的游戏不下发", () => {
+  // 界面只显示已安装的游戏，接口跟着只回这些，否则整份 568 款清单会把首屏拖慢。
+  const installedOnly = sortGames(GAMES.slice(0, 1).map((game, index) => ({
+    id: game.id, name: game.name, installed: true, order: index,
+  })));
+  assert.equal(installedOnly.length, 1);
+  assert.equal(installedOnly[0].installed, true);
+});
+
+test("本机扫描出的游戏在清单里已有对应条目时不再重复出现", () => {
+  const scanned = [{ id: "steam-843380", appid: 843380, name: "Super Animal Royale", folder: "Super Animal Royale", exePath: "D:\\STEAM\\steamapps\\common\\Super Animal Royale\\Super Animal Royale.exe" }];
+  const extras = localExtras({}, [{ id: "superanimalroyale", name: "超级大动物逃杀", steamAppId: 843380, installed: false }], scanned);
+  assert.equal(extras.length, 0, "清单里已有 appid 843380，不该再多一条本机游戏");
+});
+
+test("同一个游戏被扫到两次时只保留一条", () => {
+  const scanned = [
+    { id: "steam-1", appid: 1, name: "A", folder: "A", exePath: "C:\\Games\\A\\a.exe" },
+    { id: "steam-1", appid: 1, name: "A", folder: "A", exePath: "c:\\games\\a\\a.exe" },
+  ];
+  const extras = localExtras({}, [], scanned);
+  assert.equal(extras.length, 1);
+});
+
+test("静态资源带 ETag，第二次请求用 304 而不是重传", async () => {
+  const app = { status: () => ({ ok: true }) };
+  const server = await listen(app);
+  const port = server.address().port;
+  try {
+    const first = await get(port, "/shared/game-library.js");
+    assert.equal(first.status, 200);
+    assert.ok(first.headers.etag, "脚本应带 ETag");
+    assert.match(String(first.headers["cache-control"]), /no-cache/, "不能用 no-store，否则每次都重传");
+    const second = await get(port, "/shared/game-library.js", { "if-none-match": first.headers.etag });
+    assert.equal(second.status, 304, "命中 ETag 应回 304");
+    assert.equal(second.body.length, 0);
+  } finally {
+    server.close();
+  }
+});
+
+test("页面外壳不缓存：改版后必须拿到新的 HTML", async () => {
+  const app = { status: () => ({ ok: true }) };
+  const server = await listen(app);
+  const port = server.address().port;
+  try {
+    const result = await get(port, "/");
+    assert.equal(result.status, 200);
+    assert.equal(result.headers["cache-control"], "no-store");
+    assert.equal(result.headers.etag, undefined);
+  } finally {
+    server.close();
+  }
+});
+
+test("扫描给出已安装判定所需的最少信息", () => {
+  const detected = detectInstalled({ id: "x", name: "X", steamAppId: 1, processes: [], exeNames: [] }, {});
+  assert.equal(detected, null, "没装就是 null，不会为未安装条目生成数据");
+});

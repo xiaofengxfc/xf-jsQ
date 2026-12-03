@@ -29,7 +29,7 @@ const SKIP_DIRS = new Set([
   ".git",
 ]);
 
-const SKIP_EXE = /^(unins\d*|uninstall|setup|install(er)?|vcredist.*|vc_redist.*|dxsetup|dxwebsetup|directx.*|dotnet.*|ndp\d.*|oalinst|ue4prereqsetup.*|ue5prereqsetup.*|easyanticheat.*|eac_.*|battleye.*|steamerrorreporter|steamservice|steamwebhelper|steamworks.*|notification_helper|crasher|crashreport|crashhandler|tsc|node|python3?|java|javaw|git|bash|sh|cmd|powershell|7z|7za|curl|wget)\.exe$/i;
+const SKIP_EXE = /^(unins\d*|uninstall|setup|install(er)?|vcredist.*|vc_redist.*|dxsetup|dxwebsetup|directx.*|dotnet.*|ndp\d.*|oalinst|ue4prereqsetup.*|ue5prereqsetup.*|easyanticheat.*|eac_.*|battleye.*|steamerrorreporter|steamservice|steamwebhelper|steamworks.*|notification_helper|.*crash.*|tsc|node|python3?|java|javaw|git|bash|sh|cmd|powershell|7z|7za|curl|wget)\.exe$/i;
 
 // 只有工具类目录里的 exe 才整体跳过；游戏自己的 mod 目录可能还有启动器，不能一刀切。
 const TOOL_DIRS = new Set(["compiler", "node_modules", "sdk", "toolchain", ".git", "redist", "_commonredist"]);
@@ -150,7 +150,19 @@ export function scanSteamGames({ steamRoot = "" } = {}) {
       });
     }
   }
-  return games.map((game) => ({
+  // 同一个游戏可能经由多个库目录被扫到（软链接、vdf 里大小写不同的同一路径）：
+  // 按规范化 exe 路径与 id 去重，别在列表里出现两次。
+  const unique = [];
+  const seenPaths = new Set();
+  const seenIds = new Set();
+  for (const game of games) {
+    const pathKey = path.resolve(game.exePath).toLowerCase();
+    if (seenPaths.has(pathKey) || seenIds.has(game.id)) continue;
+    seenPaths.add(pathKey);
+    seenIds.add(game.id);
+    unique.push(game);
+  }
+  return unique.map((game) => ({
     ...game,
     short: shortOf(game.name),
     category: "本机游戏",

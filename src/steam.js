@@ -132,7 +132,17 @@ export function steamLibraries(customPath = "") {
     const text = fs.readFileSync(path.join(info.steamPath, "steamapps", "libraryfolders.vdf"), "utf8");
     for (const match of text.matchAll(/"path"\s+"([^"]+)"/g)) libraries.add(match[1].replace(/\\\\/g, "\\"));
   } catch {}
-  const paths = [...libraries].filter((item) => fs.existsSync(path.join(item, "steamapps")));
+  // Windows 路径大小写不敏感：vdf 里登记的 D:\Steam 和注册表的 d:\steam 是同一个库，
+  // 不去重会把同一个库扫两遍，游戏在列表里重复出现。
+  const seen = new Set();
+  const paths = [];
+  for (const item of libraries) {
+    if (!fs.existsSync(path.join(item, "steamapps"))) continue;
+    const key = path.resolve(item).toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    paths.push(item);
+  }
   librariesCache = { at: now, custom: String(customPath || ""), paths };
   return paths;
 }

@@ -3,7 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import { browseForExecutable, launchDetached, steamInfo, steamLibraries } from "./steam.js";
-import { localGames, pickGameExecutable } from "./local-games.js";
+import { invalidateLocalGames, localGames, pickGameExecutable } from "./local-games.js";
 import { STEAM_DOMAINS } from "./steam-domains.js";
 import { exeIconDataUri } from "./game-icon.js";
 
@@ -58,6 +58,21 @@ function readCatalog() {
 export const GAMES = readCatalog();
 
 const GAME_MAP = new Map(GAMES.map((game) => [game.id, game]));
+
+// 游戏 id → 已识别到的 exe 路径：接口只回一个图标地址，真正取图标时才用它。
+const iconHint = new Map();
+
+export function gameExeHint(id) {
+  const key = String(id || "");
+  if (iconHint.has(key)) return iconHint.get(key);
+  const local = localGames(false, "").find((game) => game.id === key);
+  return local?.exePath || null;
+}
+
+export function invalidateGamesCache() {
+  iconHint.clear();
+  invalidateLocalGames();
+}
 
 export function getGame(id, steamRoot = "") {
   const key = String(id || "");
@@ -253,11 +268,17 @@ function buildIndexes(steamRoot = "") {
   const locals = localGames(false, steamRoot);
   const localById = new Map();
   const steamByAppId = new Map();
+  // 本机扫描出来的目录名/游戏名 → exe：清单里有目录线索的游戏（没 appid）靠它认出已安装。
+  const localByFolder = new Map();
   for (const local of locals) {
     localById.set(local.id, local);
     if (local.appid) steamByAppId.set(String(local.appid), local.exePath);
+    for (const name of [local.folder, local.name]) {
+      const key = String(name || "").toLowerCase();
+      if (key && !localByFolder.has(key)) localByFolder.set(key, local.exePath);
+    }
   }
-  return { locals, localById, steamByAppId };
+  return { locals, localById, steamByAppId, localByFolder };
 }
 
 function detectWith(game, savedPaths, indexes, options = {}) {
@@ -276,6 +297,12 @@ function detectWith(game, savedPaths, indexes, options = {}) {
     if (exePath) return { path: exePath, source: "steam" };
     // 自动抓来的 Steam 游戏只有 appid，没装就是没装，不必再翻注册表和全盘目录。
     if (id.startsWith("steam-")) return null;
+  }
+  // 没有 appid 的国内网游：用清单里的目录线索去匹配本机扫描结果，避免同一个游戏
+  // 既出现在清单里、又作为"本机游戏"重复出现一遍。
+  for (const hint of [...(game.steamFolders || []), ...(game.pathHints || []).map((item) => path.basename(String(item)))]) {
+    const exePath = indexes.localByFolder?.get(String(hint).toLowerCase());
+    if (exePath) return { path: exePath, source: "local" };
   }
   if (options.fast) return null;
   return findInSteam(game) || findInRegistry(game) || findInCommon(game) || null;
@@ -325,38 +352,127 @@ function mergeLocalGames(catalog, scanned) {
       target.steamFolder = item.folder;
       continue;
     }
-    extras.push({ ...item, localGame: true });
+    // 同一个 Steam 游戏可能既以 appid 进了清单、又被本机扫描当成"清单外的游戏"：
+    // 按 appid 再认一次，避免它在左栏出现两次。
+    if (item.appid) {
+      const sameApp = catalog.find((game) => game.steamAppId && String(game.steamAppId) === String(item.appid));
+      if (sameApp) {
+        sameApp.installed = true;
+        sameApp.detectedPath = sameApp.detectedPath || item.exePath;
+        continue;
+      }
+    }
+    // 再按安装目录比一次：清单条目可能没有 appid 也没有目录线索，只有历史识别到的路径。
+    const byDir = catalog.find((game) => game.detectedPath && samePath(path.dirname(String(game.detectedPath)), path.dirname(String(item.exePath))));
+    if (byDir) {
+      if (!byDir.detectedPath) byDir.detectedPath = item.exePath;
+      continue;
+    }
+    // anchors 是合并对账用的别名（目录名/游戏名），接口返回前会删掉。
+    extras.push({ ...item, localGame: true, anchors: [item.folder, item.name].map((value) => String(value || "").toLowerCase()).filter(Boolean) });
   }
   return extras;
 }
 
-export function detectAllGames(savedPaths = {}) {
+export function catalogEntry(game, index, detected, savedPaths) {
+  return {
+    id: game.id, name: game.name, short: game.short, category: game.category, tone: game.tone,
+    // 没有官方封面的已安装游戏，退回 exe 自带图标；都没装就是空（列表不会出现）。
+    icon: game.icon || "",
+    detectedPath: detected?.path || null,
+    installed: Boolean(detected),
+    source: detected?.source || null,
+    steamAppId: game.steamAppId, steamFolders: game.steamFolders, pathHints: game.pathHints,
+    processes: resolveProcesses(game, savedPaths, detected), steam: Boolean(game.steam),
+    aliases: game.aliases, order: index,
+  };
+}
+
+/** 内置清单里的一款游戏是否装在本机（只看快路径：本机扫描索引 / 手动路径 / appid）。 */
+export function detectInstalled(game, savedPaths = {}, indexes = null) {
+  try { return detectWith(game, savedPaths, indexes || buildIndexes(savedPaths.steam || ""), { fast: true }); } catch { return null; }
+}
+
+export function localExtras(savedPaths = {}, catalog = null, scanned = null) {
+  // 默认拿真实清单对账：清单里已有的游戏（哪怕只有 appid）不该再作为"本机游戏"重复出现。
+  const list = catalog || GAMES;
+  const localList = scanned || localGames(false, savedPaths.steam || "");
+  const extras = mergeLocalGames(list, localList);
+  // 认到 exe 的备用路径要先记下：给图标懒加载用，返回给界面的条目本身不携带。
+  extras.forEach((extra) => { if (extra.detectedPath) iconHint.set(extra.id, extra.detectedPath); });
+  // 兜底去重：同一个游戏可能经由多个库目录被扫到，接口里不能出现两次。
+  const uniqueExtras = [];
+  const seenIds = new Set();
+  for (const extra of extras) {
+    const key = extra.id || String(extra.name || "");
+    if (seenIds.has(key)) continue;
+    seenIds.add(key);
+    uniqueExtras.push(extra);
+  }
+  return uniqueExtras.map((extra) => {
+    const copy = { ...extra };
+    delete copy.anchors;
+    delete copy.appid;
+    delete copy.folder;
+    delete copy.exePath;
+    delete copy.exeName;
+    delete copy.dir;
+    delete copy.localGame;
+    return copy;
+  });
+}
+
+export function sortGames(games) {
+  // 已安装的排前面；同组内保持清单原顺序（种子在前、Steam 热销榜在后）。
+  const merged = [...games];
+  merged.sort((left, right) => (Number(right.installed) - Number(left.installed)) || ((left.order ?? 9999) - (right.order ?? 9999)));
+  return merged.map(({ order, ...game }) => game);
+}
+
+/**
+ * 全量对账：把清单每一款都判定一遍并取图标。
+ * 这是启动预热（后台）用的重量级路径，不再出现在任何接口的同步调用链里。
+ */
+export function detectAllGames(savedPaths = {}, options = {}) {
   const indexes = buildIndexes(savedPaths.steam || "");
+  const withIcons = options.withIcons !== false;
   const catalog = GAMES.map((game, index) => {
     let detected = null;
     try { detected = detectWith(game, savedPaths, indexes); } catch {}
-    return {
-      id: game.id, name: game.name, short: game.short, category: game.category, tone: game.tone,
-      // 没有官方封面的已安装游戏，退回 exe 自带图标；都没装就是空（列表不会出现）。
-      icon: game.icon || (detected?.path ? exeIconDataUri(detected.path) : ""),
-      platforms: game.platforms,
-      installed: Boolean(detected), detectedPath: detected?.path || null, source: detected?.source || null,
-      steamAppId: game.steamAppId, steamFolders: game.steamFolders, pathHints: game.pathHints,
-      processes: resolveProcesses(game, savedPaths, detected), steam: Boolean(game.steam),
-      aliases: game.aliases, order: index,
-    };
+    const entry = catalogEntry(game, index, detected, savedPaths);
+    if (withIcons && !entry.icon && detected?.path) entry.icon = exeIconDataUri(detected.path);
+    return entry;
   });
-  const extras = mergeLocalGames(catalog, indexes.locals);
-  // 清单外的本机游戏（新发售/没进热销榜）同样用 exe 图标，别再显示默认图。
-  for (const extra of extras) {
-    if ((!extra.icon || extra.icon === "/icon.svg") && extra.detectedPath) {
-      extra.icon = exeIconDataUri(extra.detectedPath) || extra.icon;
+  const extras = localExtras(savedPaths, catalog, indexes.locals);
+  // 主线程同步阶段只更新了"已安装"的那几款；清单里其余条目直接对账一遍，
+  // 把它们的安装目录也登记下来，之后再拿本机游戏做一次对账。
+  const claimedDirs = new Set();
+  const claimedFolders = new Set();
+  for (const entry of catalog) {
+    if (!entry.installed || !entry.detectedPath) continue;
+    claimedDirs.add(path.dirname(String(entry.detectedPath)).toLowerCase());
+  }
+  for (const game of GAMES) {
+    for (const hint of [...(game.steamFolders || []), ...(game.pathHints || []).map((item) => path.basename(String(item)))]) {
+      claimedFolders.add(String(hint).toLowerCase());
     }
   }
-  const merged = [...catalog, ...extras];
-  // 已安装的排前面；同组内保持清单原顺序（种子在前、Steam 热销榜在后）。
-  merged.sort((left, right) => (Number(right.installed) - Number(left.installed)) || ((left.order ?? 9999) - (right.order ?? 9999)));
-  return merged.map(({ order, ...game }) => game);
+  const keptExtras = extras.filter((extra) => {
+    if (claimedDirs.has(path.dirname(String(extra.detectedPath || "")).toLowerCase())) return false;
+    return !(extra.anchors || []).some((anchor) => claimedFolders.has(anchor));
+  });
+  // 清单外的本机游戏（新发售/没进热销榜）同样用 exe 图标，别再显示默认图。
+  if (withIcons) {
+    for (const extra of keptExtras) {
+      if (!extra.icon || extra.icon === "/icon.svg") {
+        const uri = extra.detectedPath ? exeIconDataUri(extra.detectedPath) : "";
+        if (uri) extra.icon = uri;
+      }
+    }
+  }
+  const all = sortGames([...catalog, ...keptExtras]);
+  // anchors 只用于对账，不往接口外面带。
+  return all.map(({ anchors, ...game }) => game);
 }
 
 export function validateGamePath(filePath) {

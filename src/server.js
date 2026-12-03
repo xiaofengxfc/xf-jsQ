@@ -1,4 +1,5 @@
 import http from "node:http";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -44,7 +45,11 @@ function sendJson(response, status, payload) {
   response.end(body);
 }
 
-function serveStatic(response, pathname) {
+// 页面外壳（HTML）随版本变化，必须每次回源；脚本、样式、封面这类资源带内容指纹，
+// 用 ETag 协商，命中 304 就不用再传一遍（以前全部 no-store，每开一次窗口都重下几百张图）。
+const CACHEABLE = new Set([".js", ".css", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".ico"]);
+
+function serveStatic(request, response, pathname) {
   const shared = pathname.startsWith("/shared/");
   const baseDir = shared ? SHARED_DIR : PUBLIC_DIR;
   const relative = shared
@@ -62,11 +67,21 @@ function serveStatic(response, pathname) {
       response.end("Not found");
       return;
     }
-    response.writeHead(200, {
-      "Content-Type": MIME[path.extname(filePath)] || "application/octet-stream",
-      "Cache-Control": "no-store",
+    const ext = path.extname(filePath).toLowerCase();
+    const etag = "\"" + crypto.createHash("sha1").update(data).digest("hex").slice(0, 16) + "\"";
+    const cacheable = CACHEABLE.has(ext);
+    if (cacheable && (request?.headers?.["if-none-match"] || "") === etag) {
+      response.writeHead(304, { ETag: etag, "Cache-Control": "no-cache" });
+      response.end();
+      return;
+    }
+    const headers = {
+      "Content-Type": MIME[ext] || "application/octet-stream",
+      "Cache-Control": cacheable ? "no-cache" : "no-store",
       "Content-Length": data.length,
-    });
+    };
+    if (cacheable) headers.ETag = etag;
+    response.writeHead(200, headers);
     response.end(data);
   });
 }
@@ -76,7 +91,7 @@ export function createServer(app) {
     const url = new URL(request.url, "http://127.0.0.1");
     const pathname = url.pathname;
     if (!pathname.startsWith("/api/")) {
-      serveStatic(response, pathname);
+      serveStatic(request, response, pathname);
       return;
     }
     try {

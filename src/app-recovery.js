@@ -1,0 +1,150 @@
+// 连接自愈：心跳检查、换线、救援测速、整体重建、内核退出与网络切换。
+// 从 app.js 拆出来，只保留连接生命周期所需的方法，便于单独阅读和测试。
+import { measureAll } from "./latency.js";
+import { SETTINGS_FILE, writeJson } from "./app-store.js";
+
+// 挂到 AcceleratorApp.prototype 上，调用方式不变。
+export const recoveryMethods = {
+recordLatency(name, delay) {
+  const previous = this.latencies.get(name) || {};
+  const source = this.nodes.find((node) => node.name === name) || previous;
+  this.latencies.set(name, {
+    ...previous,
+    name,
+    type: source.type,
+    server: source.server,
+    port: source.port,
+    samples: 1,
+    min: delay,
+    avg: delay,
+    max: delay,
+    jitter: 0,
+    loss: 0,
+    score: delay,
+    entryMs: null,
+    sampledAt: new Date().toISOString(),
+  });
+  this.testedNodes.add(name);
+  this.lastTestAt = new Date().toISOString();
+},
+
+async registerHealthFailure(reason) {
+  this.healthFailures += 1;
+  this.log("连接检查失败 " + this.healthFailures + "/3: " + reason, "error");
+  if (this.healthFailures >= 3) {
+    this.healthFailures = 0;
+    await this.recover(reason);
+  }
+},
+
+/** 换到一条实测可用、延迟最低的线路（不动用户的锁定设置之外的东西）。 */
+async switchToHealthyNode() {
+  const candidates = [...this.latencies.entries()]
+    .filter(([name, item]) => name !== this.selected && item && item.avg != null && !this.deadNodes.has(name))
+    .sort((left, right) => left[1].avg - right[1].avg);
+  const next = candidates[0];
+  if (!next) return false;
+  try {
+    await this.core.select("GAME", next[0]);
+    this.selected = next[0];
+    this.settings.selectedNode = next[0];
+    this.selector.current = next[0];
+    writeJson(SETTINGS_FILE, this.settings);
+    this.log("当前线路不可用，已切换到 " + next[0] + " (" + next[1].avg + "ms)", "switch");
+    return true;
+  } catch {
+    return false;
+  }
+},
+
+
+/**
+ * 救援测速：当前线路失效、又没有已知可用的备选时，临时测一小批节点再切过去。
+ * 只测 10 个、并发 6、超时 4 秒，最多几秒就有结果，不会像全量测速那样拖几十秒。
+ */
+async rescueByMeasuring(limit = 10) {
+  if (!this.core.running) return false;
+  const measured = [...this.latencies.entries()]
+    .filter(([name, item]) => item && item.avg != null && name !== this.selected)
+    .sort((left, right) => left[1].avg - right[1].avg)
+    .map(([name]) => name);
+  // 优先用已测过的、且不在此前判定失效名单里的节点；全都不行就退回整表。
+  const fresh = measured.filter((name) => !this.deadNodes.has(name));
+  const pool = fresh.length ? fresh : measured.length ? measured : this.nodes.map((node) => node.name);
+  const targets = pool.filter((name) => name !== this.selected).slice(0, limit);
+  if (!targets.length) return false;
+  try {
+    const picked = this.nodes.filter((node) => targets.includes(node.name));
+    const results = await measureAll(this.core, picked, {
+      url: this.settings.testUrl,
+      samples: 1,
+      timeout: 4000,
+      concurrency: Math.min(6, picked.length),
+    });
+    for (const item of results) {
+      if (item.avg === null) continue;
+      this.latencies.set(item.name, item);
+      this.testedNodes.add(item.name);
+    }
+    const best = results.filter((item) => item.avg !== null).sort((left, right) => left.score - right.score)[0];
+    if (!best) return false;
+    await this.core.select("GAME", best.name);
+    this.selected = best.name;
+    this.settings.selectedNode = best.name;
+    this.selector.current = best.name;
+    writeJson(SETTINGS_FILE, this.settings);
+    this.log("救援测速：切到可用线路 " + best.name + " (" + best.avg + "ms)", "switch");
+    return true;
+  } catch (error) {
+    this.log("救援测速失败: " + error.message, "error");
+    return false;
+  }
+},
+
+/** 自动恢复：按上一次的连接参数重建连接，失败次数过多就停下来交给用户。 */
+async recover(reason) {
+  if (this.recovering) return;
+  const now = Date.now();
+  if (now - this.lastRecoverAt > 600000) this.recoverCount = 0;
+  if (this.recoverCount >= 5) {
+    this.log("自动恢复次数过多，停止重试: " + reason, "error");
+    this.lastError = "连接多次自动恢复失败，请手动重连";
+    this.connected = false;
+    this.connectedAt = null;
+    this.stopHealthLoop();
+    this.stopAutoLoop();
+    return;
+  }
+  this.recovering = true;
+  this.recoverCount += 1;
+  this.lastRecoverAt = now;
+  this.lastError = "连接异常，正在自动恢复（" + reason + "）";
+  this.log("连接异常，开始自动恢复: " + reason, "switch");
+  try {
+    const options = { ...(this.lastConnectOptions || {
+      mode: this.settings.mode,
+      global: this.globalProxy,
+      gameId: this.activeGame?.id,
+    }) };
+    // 线路本身坏了就换一条重建，别按原节点再来一次（那样只会继续失败）。
+    if (/线路/.test(String(reason))) {
+      options.node = this.pickRecoveryNode() || "";
+      this.selected = null;
+    }
+    // 恢复要走完整的 connect：会重写配置、清残留内核、重新绑端口。
+    this.busy = null;
+    this.connected = false;
+    this.connectedAt = null;
+    this.stopHealthLoop();
+    await this.connect({ ...options, attempts: 2 });
+    this.log("自动恢复成功");
+    this.lastError = null;
+  } catch (error) {
+    this.lastError = "自动恢复失败: " + error.message;
+    this.log("自动恢复失败: " + error.message, "error");
+  } finally {
+    this.recovering = false;
+  }
+}
+
+};

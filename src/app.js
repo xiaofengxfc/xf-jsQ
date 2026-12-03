@@ -8,7 +8,10 @@ import { buildMihomoConfig, renderMihomoConfig } from "./config.js";
 import { measureAll, AutoSelector } from "./latency.js";
 import { backupSystemProxy, clearSystemProxy, getSystemProxy, setSystemProxy } from "./systemproxy.js";
 import { browseForExecutable, findSteamApp, launchSteam, launchSteamGame, resolveSteamRoot, steamInfo } from "./steam.js";
-import { detectAllGames, detectGame, gameBrowseFilter, gameProfile, getGame, launchGame, validateGamePath } from "./games.js";
+import { gameLibraryMethods } from "./app-games.js";
+import { recoveryMethods } from "./app-recovery.js";
+import * as gamesWorker from "./games-client.js";
+import { GAMES, catalogEntry, detectGame, detectInstalled, gameBrowseFilter, gameProfile, getGame, invalidateGamesCache, launchGame, localExtras, sortGames, validateGamePath } from "./games.js";
 import { NetworkMonitor } from "./network.js";
 import { snapshotProcesses, findGameProcess } from "./processes.js";
 
@@ -103,6 +106,9 @@ export class AcceleratorApp {
     this.globalProxy = false;
     this.steamCache = null;
     this.gamesCache = null;
+    // 游戏库后台扫描状态：同步只判定"已安装"，其余条目与图标由 worker 补。
+    this.gamesScan = null;
+    this.gamesDirty = false;
     this.connected = false;
     // 连接成功那一刻；「已加速」按它算，不能拿内核进程启动时间顶替（换线路/改设置都会重启内核）。
     this.connectedAt = null;
@@ -644,107 +650,6 @@ export class AcceleratorApp {
     }
   }
 
-  getGames(force = false) {
-    const now = Date.now();
-    if (!force && this.gamesCache && now - this.gamesCache.at < 30000) return this.gamesCache.games;
-    const saved = { ...(this.settings.gamePaths || {}) };
-    if (this.settings.steamPath) saved.steam = this.settings.gamePaths?.steam || this.settings.steamPath;
-    const games = detectAllGames(saved);
-    this.gamesCache = { at: now, games };
-    return games;
-  }
-
-  setGamePath(id, input) {
-    const game = getGame(id, this.settings.steamPath);
-    if (!game) throw new Error("未知游戏");
-    const resolved = validateGamePath(input);
-    this.settings.gamePaths = { ...(this.settings.gamePaths || {}), [game.id]: resolved };
-    if (game.id === "steam") this.settings.steamPath = path.dirname(resolved);
-    this.gamesCache = null;
-    writeJson(SETTINGS_FILE, this.settings);
-    this.log("游戏路径已设置: " + game.name + " → " + resolved);
-    return { gameId: game.id, path: resolved };
-  }
-
-  browseGamePath(id) {
-    const game = getGame(id, this.settings.steamPath);
-    if (!game) throw new Error("未知游戏");
-    const selected = browseForExecutable("选择 " + game.name + " 的可执行文件", gameBrowseFilter(game));
-    if (!selected) return { cancelled: true };
-    return { cancelled: false, ...this.setGamePath(game.id, selected) };
-  }
-
-  detectGamePath(id) {
-    const game = getGame(id, this.settings.steamPath);
-    if (!game) throw new Error("未知游戏");
-    const saved = this.settings.gamePaths?.[game.id] || (game.id === "steam" ? this.settings.steamPath : "");
-    const detected = detectGame(game.id, { ...(this.settings.gamePaths || {}), steam: saved });
-    if (!detected) {
-      const error = new Error("没有自动找到 " + game.name + " 的安装路径");
-      error.code = "GAME_PATH_REQUIRED";
-      throw error;
-    }
-    return { ...this.setGamePath(game.id, detected.path), source: detected.source };
-  }
-
-  launchGameClient(id) {
-    const game = getGame(id, this.settings.steamPath);
-    if (!game) throw new Error("未知游戏");
-    const saved = this.settings.gamePaths?.[game.id] || (game.id === "steam" ? this.settings.steamPath : "");
-    const detected = detectGame(game.id, { ...(this.settings.gamePaths || {}), steam: saved });
-    let filePath = null;
-    if (saved && fs.existsSync(saved) && fs.statSync(saved).isFile()) filePath = saved;
-    if (!filePath) filePath = detected?.path;
-    if (!filePath) {
-      const error = new Error("没有找到 " + game.name + " 的安装路径，请先选择游戏可执行文件");
-      error.code = "GAME_PATH_REQUIRED";
-      throw error;
-    }
-    // Steam 游戏交给 Steam 客户端启动（不走子进程，避免继承本程序的管理员权限）。
-    // 以管理员跑 TUN 时直接 spawn 游戏会让 Steamworks 连不上普通权限的 Steam 客户端，
-    // 游戏就报 "This game requires you to be logged into Steam while playing"。
-    let app = game.steam ? null : findSteamApp({ ...game, detectedPath: filePath }, this.settings.steamPath);
-    // 自动抓来的 Steam 游戏没有 steamFolders，目录名也未必对得上：识别源是 Steam 就按 appid 启动。
-    if (!app && game.steamAppId && detected?.source === "steam") app = { appid: game.steamAppId };
-    if (app?.appid) {
-      const result = launchSteamGame(app.appid);
-      this.log("通过 Steam 启动 " + game.name + "（appid " + app.appid + "）");
-      return { ...result, path: filePath, via: "steam" };
-    }
-    const result = launchGame(filePath);
-    this.log("正在启动 " + game.name + ": " + result.path + "（经 shell，非管理员权限）");
-    return { ...result, via: "exe" };
-  }
-
-  getSteamInfo(force = false) {
-    const now = Date.now();
-    if (!force && this.steamCache && now - this.steamCache.at < 60000) return this.steamCache.value;
-    const info = steamInfo(this.settings.steamPath);
-    this.steamCache = { at: now, value: info };
-    return info;
-  }
-
-  setSteamPath(input) {
-    const root = resolveSteamRoot(input);
-    if (!root) throw new Error("没有找到 Steam，请选择 steam.exe 或 Steam 安装目录");
-    this.settings.steamPath = root;
-    this.steamCache = null;
-    writeJson(SETTINGS_FILE, this.settings);
-    this.log("Steam 路径已设置: " + root);
-    return this.getSteamInfo(true);
-  }
-
-  browseSteamPath() {
-    const selected = browseForExecutable("选择 Steam 安装目录中的 steam.exe", "Steam (steam.exe)|steam.exe|可执行文件 (*.exe)|*.exe");
-    if (!selected) return { cancelled: true, ...this.getSteamInfo() };
-    return { cancelled: false, ...this.setSteamPath(selected) };
-  }
-
-  launchSteamClient() {
-    const result = launchSteam(this.settings.steamPath);
-    this.log("正在打开 Steam: " + result.path);
-    return result;
-  }
 
   async selectNode(name) {
     if (!name) {
@@ -1002,148 +907,6 @@ export class AcceleratorApp {
     }
   }
 
-  recordLatency(name, delay) {
-    const previous = this.latencies.get(name) || {};
-    const source = this.nodes.find((node) => node.name === name) || previous;
-    this.latencies.set(name, {
-      ...previous,
-      name,
-      type: source.type,
-      server: source.server,
-      port: source.port,
-      samples: 1,
-      min: delay,
-      avg: delay,
-      max: delay,
-      jitter: 0,
-      loss: 0,
-      score: delay,
-      entryMs: null,
-      sampledAt: new Date().toISOString(),
-    });
-    this.testedNodes.add(name);
-    this.lastTestAt = new Date().toISOString();
-  }
-
-  async registerHealthFailure(reason) {
-    this.healthFailures += 1;
-    this.log("连接检查失败 " + this.healthFailures + "/3: " + reason, "error");
-    if (this.healthFailures >= 3) {
-      this.healthFailures = 0;
-      await this.recover(reason);
-    }
-  }
-
-  /** 换到一条实测可用、延迟最低的线路（不动用户的锁定设置之外的东西）。 */
-  async switchToHealthyNode() {
-    const candidates = [...this.latencies.entries()]
-      .filter(([name, item]) => name !== this.selected && item && item.avg != null && !this.deadNodes.has(name))
-      .sort((left, right) => left[1].avg - right[1].avg);
-    const next = candidates[0];
-    if (!next) return false;
-    try {
-      await this.core.select("GAME", next[0]);
-      this.selected = next[0];
-      this.settings.selectedNode = next[0];
-      this.selector.current = next[0];
-      writeJson(SETTINGS_FILE, this.settings);
-      this.log("当前线路不可用，已切换到 " + next[0] + " (" + next[1].avg + "ms)", "switch");
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-
-  /**
-   * 救援测速：当前线路失效、又没有已知可用的备选时，临时测一小批节点再切过去。
-   * 只测 10 个、并发 6、超时 4 秒，最多几秒就有结果，不会像全量测速那样拖几十秒。
-   */
-  async rescueByMeasuring(limit = 10) {
-    if (!this.core.running) return false;
-    const measured = [...this.latencies.entries()]
-      .filter(([name, item]) => item && item.avg != null && name !== this.selected)
-      .sort((left, right) => left[1].avg - right[1].avg)
-      .map(([name]) => name);
-    // 优先用已测过的、且不在此前判定失效名单里的节点；全都不行就退回整表。
-    const fresh = measured.filter((name) => !this.deadNodes.has(name));
-    const pool = fresh.length ? fresh : measured.length ? measured : this.nodes.map((node) => node.name);
-    const targets = pool.filter((name) => name !== this.selected).slice(0, limit);
-    if (!targets.length) return false;
-    try {
-      const picked = this.nodes.filter((node) => targets.includes(node.name));
-      const results = await measureAll(this.core, picked, {
-        url: this.settings.testUrl,
-        samples: 1,
-        timeout: 4000,
-        concurrency: Math.min(6, picked.length),
-      });
-      for (const item of results) {
-        if (item.avg === null) continue;
-        this.latencies.set(item.name, item);
-        this.testedNodes.add(item.name);
-      }
-      const best = results.filter((item) => item.avg !== null).sort((left, right) => left.score - right.score)[0];
-      if (!best) return false;
-      await this.core.select("GAME", best.name);
-      this.selected = best.name;
-      this.settings.selectedNode = best.name;
-      this.selector.current = best.name;
-      writeJson(SETTINGS_FILE, this.settings);
-      this.log("救援测速：切到可用线路 " + best.name + " (" + best.avg + "ms)", "switch");
-      return true;
-    } catch (error) {
-      this.log("救援测速失败: " + error.message, "error");
-      return false;
-    }
-  }
-
-  /** 自动恢复：按上一次的连接参数重建连接，失败次数过多就停下来交给用户。 */
-  async recover(reason) {
-    if (this.recovering) return;
-    const now = Date.now();
-    if (now - this.lastRecoverAt > 600000) this.recoverCount = 0;
-    if (this.recoverCount >= 5) {
-      this.log("自动恢复次数过多，停止重试: " + reason, "error");
-      this.lastError = "连接多次自动恢复失败，请手动重连";
-      this.connected = false;
-      this.connectedAt = null;
-      this.stopHealthLoop();
-      this.stopAutoLoop();
-      return;
-    }
-    this.recovering = true;
-    this.recoverCount += 1;
-    this.lastRecoverAt = now;
-    this.lastError = "连接异常，正在自动恢复（" + reason + "）";
-    this.log("连接异常，开始自动恢复: " + reason, "switch");
-    try {
-      const options = { ...(this.lastConnectOptions || {
-        mode: this.settings.mode,
-        global: this.globalProxy,
-        gameId: this.activeGame?.id,
-      }) };
-      // 线路本身坏了就换一条重建，别按原节点再来一次（那样只会继续失败）。
-      if (/线路/.test(String(reason))) {
-        options.node = this.pickRecoveryNode() || "";
-        this.selected = null;
-      }
-      // 恢复要走完整的 connect：会重写配置、清残留内核、重新绑端口。
-      this.busy = null;
-      this.connected = false;
-      this.connectedAt = null;
-      this.stopHealthLoop();
-      await this.connect({ ...options, attempts: 2 });
-      this.log("自动恢复成功");
-      this.lastError = null;
-    } catch (error) {
-      this.lastError = "自动恢复失败: " + error.message;
-      this.log("自动恢复失败: " + error.message, "error");
-    } finally {
-      this.recovering = false;
-    }
-  }
-
   /** 内核进程自己退出了（崩溃/被结束）：自动重启，短时间反复退出就停下来。 */
   handleCoreExit(info) {
     if (!this.connected) return;
@@ -1184,3 +947,6 @@ export class AcceleratorApp {
     this.connectedAt = null;
   }
 }
+
+// 拆出去的两块方法挂回原型，调用方式（this.getGames()/this.recover() 等）不变。
+Object.assign(AcceleratorApp.prototype, gameLibraryMethods, recoveryMethods);
