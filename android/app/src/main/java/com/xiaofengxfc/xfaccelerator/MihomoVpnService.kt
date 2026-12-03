@@ -37,6 +37,14 @@ class MihomoVpnService : VpnService() {
         fun updateNode(node: String?) {
             instance?.refreshNode(node)
         }
+
+        /** 自愈失败时由 AppController 调用：把 VPN 彻底停掉，别让界面显示"已加速"却没网。 */
+        fun requestStop() {
+            val current = instance ?: return
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                runCatching { current.stopVpn(silent = true) }
+            }
+        }
     }
 
     private var vpnInterface: ParcelFileDescriptor? = null
@@ -207,7 +215,7 @@ class MihomoVpnService : VpnService() {
         }
     }
 
-    private fun stopVpn(silent: Boolean = false) {
+    fun stopVpn(silent: Boolean = false) {
         try { AppController.disconnect() } catch (_: Exception) {}
         try { vpnInterface?.close() } catch (_: Exception) {}
         vpnInterface = null

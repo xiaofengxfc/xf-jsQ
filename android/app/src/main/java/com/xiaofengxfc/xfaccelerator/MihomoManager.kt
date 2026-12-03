@@ -205,6 +205,9 @@ object MihomoManager {
         }
     }
 
+    /** 内核真的还活着吗：running 只是启动时置的标志，进程被杀不会自己变。 */
+    fun isAlive(): Boolean = running && isProcessAlive(pid)
+
     fun controlPort(): Int = CONTROL_PORT
     fun mixedPort(): Int = MIXED_PORT
 }

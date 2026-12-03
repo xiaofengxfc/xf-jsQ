@@ -152,6 +152,10 @@ export class MihomoCore {
     this.startedAt = null;
     this.mode = null;
     this.configPath = null;
+    /** 主动停止中：退出事件不能当成"内核崩溃"。 */
+    this.stopping = false;
+    /** 内核意外退出回调（上层据此自动重启）。 */
+    this.onExit = null;
     fs.mkdirSync(this.dataDir, { recursive: true });
   }
 
@@ -234,12 +238,19 @@ export class MihomoCore {
     child.stdout.on("data", (chunk) => String(chunk).split(/\r?\n/).forEach((line) => this.pushLog(line)));
     child.stderr.on("data", (chunk) => String(chunk).split(/\r?\n/).forEach((line) => this.pushLog(line, "stderr")));
     child.on("exit", (code, signal) => {
-      this.pushLog("内核退出 code=" + code + " signal=" + signal, code === 0 ? "info" : "error");
-      this.child = null;
-      this.startedAt = null;
+      const intentional = this.stopping;
+      this.pushLog("内核退出 code=" + code + " signal=" + signal + (intentional ? "（主动停止）" : ""), code === 0 || intentional ? "info" : "error");
+      if (this.child === child) {
+        this.child = null;
+        this.startedAt = null;
+      }
       if (this.logStream) {
         this.logStream.end();
         this.logStream = null;
+      }
+      // 主动断开/换线路时退出是预期行为；否则交给上层自动重启。
+      if (!intentional) {
+        try { this.onExit?.({ code, signal }); } catch {}
       }
     });
     try {
@@ -318,6 +329,8 @@ export class MihomoCore {
   async stop() {
     const child = this.child;
     if (!child) return;
+    // 标记成主动停止：下面的 taskkill 会触发 exit，不能让它被当成崩溃去自动重启。
+    this.stopping = true;
     this.pushLog("停止内核 pid=" + child.pid, "info");
     try {
       spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
@@ -331,6 +344,7 @@ export class MihomoCore {
     });
     this.child = null;
     this.startedAt = null;
+    this.stopping = false;
     if (this.logStream) {
       this.logStream.end();
       this.logStream = null;

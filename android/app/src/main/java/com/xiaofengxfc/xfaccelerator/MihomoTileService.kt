@@ -13,6 +13,7 @@ import android.os.Looper
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import android.util.Log
+import android.widget.Toast
 import androidx.core.content.ContextCompat
 
 /**
@@ -47,9 +48,20 @@ class MihomoTileService : TileService() {
                 // 自动/手动换了节点：只刷新副标题，不动进行中的点按状态（G3）。
                 MihomoVpnService.ACTION_NODE -> render()
                 MihomoVpnService.ACTION_STATE -> {
+                    val state = intent.getStringExtra(MihomoVpnService.EXTRA_STATE)
+                    val message = intent.getStringExtra(MihomoVpnService.EXTRA_MESSAGE)
+                    val wasPending = pending
                     pending = null
                     attempt++
                     render()
+                    // 只有磁贴自己发起的操作才提示结果，别被后台的状态广播刷屏。
+                    when (state) {
+                        "connected" -> if (wasPending == "connect") toast("加速已开启")
+                        "disconnected" -> if (wasPending == "stop") toast("已停止加速")
+                        "error" -> if (wasPending == "connect") {
+                            toast("连接失败：" + (message ?: "未知原因").replace('\n', ' ').take(30))
+                        }
+                    }
                 }
             }
         }
@@ -104,31 +116,56 @@ class MihomoTileService : TileService() {
     private fun toggle() {
         if (AppController.nodes.isEmpty()) {
             // 没有订阅连不上，直接把 App 打开让用户导入，磁贴副标题同时给出原因。
+            toast("还没有节点订阅，正在打开应用")
             openApp(connectOnOpen = false)
             return
         }
         val kernelUp = MihomoManager.running
         if (AppController.connected && kernelUp) {
+            toast("正在停止加速服务…")
             beginPending("stop")
             stopVpnService()
             return
         }
         if (AppController.connected) {
             // 内核已经不在了但状态没清干净：先断开，下一次点击就是干净的重连。
+            toast("正在停止加速服务…")
             beginPending("stop")
             stopVpnService()
             return
         }
-        if (AppController.connecting) return
+        if (AppController.connecting) {
+            // 上一次点击还在连接中：给个提示，别让用户以为没反应又点一次。
+            toast("正在连接，请稍候…")
+            return
+        }
         if (VpnService.prepare(this) != null) {
             // 还没授权 VPN：Service 里拿不到授权结果，交给 App 的授权流程接着连接。
+            toast("需要授权 VPN，正在打开应用")
             openApp(connectOnOpen = true)
             return
         }
+        // 启动内核要几秒，先立刻告诉用户"正在启动服务"，
+        // 不然点完磁贴只有副标题变化，看起来像没响应。
+        toast("正在启动加速服务…")
         beginPending("connect")
         if (!startVpnService()) {
             pending = null
+            toast("正在打开应用完成连接…")
             openApp(connectOnOpen = true)
+        }
+    }
+
+    /** 磁贴上的即时提示：点击后立刻给反馈，不用等广播回来。 */
+    private fun toast(message: String) {
+        try {
+            // 留一条日志：真机上没法从截图稳定抓到 Toast，排障时靠它确认提示确实弹出过。
+            Log.i(TAG, "提示: " + message)
+            handler.post {
+                Toast.makeText(applicationContext, message, Toast.LENGTH_SHORT).show()
+            }
+        } catch (error: Exception) {
+            Log.w(TAG, "显示提示失败: " + message, error)
         }
     }
 

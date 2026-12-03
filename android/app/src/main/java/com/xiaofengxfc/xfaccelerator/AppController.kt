@@ -61,11 +61,23 @@ object AppController {
     @Volatile private var appVisible = false
     private var autoLoop: Thread? = null
 
+    /** 心跳自愈：连接后每 10 秒校验一次内核与当前线路。 */
+    private var healthLoop: Thread? = null
+    @Volatile private var healthFailures = 0
+    @Volatile private var nodeFailures = 0
+    @Volatile private var recovering = false
+    @Volatile private var recoverCount = 0
+    private var lastRecoverAt = 0L
+    /** 网络变化回调：换 Wi-Fi / 移动网络时重建隧道。 */
+    private var networkCallback: android.net.ConnectivityManager.NetworkCallback? = null
+
     private val logs = ArrayList<LogEntry>()
     // 178 个节点、4 个线程时一轮要一两分钟，界面长时间只有一小部分节点有延迟；
     // 16 个线程能把整轮压到十几秒，失败节点再补测一次。
     private val executor = Executors.newFixedThreadPool(16)
     private var tunnelPid = 0
+    /** 本次连接的 TUN fd：自愈时用它重建内核与 tun2socks，不用重新申请 VPN。 */
+    private var vpnTunFd = 0
     private var lastTrafficAt = 0L
     private var downloadTotal = 0L
     private var uploadTotal = 0L
@@ -537,6 +549,7 @@ object AppController {
             val config = MihomoConfig.build(nodes, prefs, 0, MihomoManager.newSecret(), prefs.testUrl)
             MihomoManager.start(config, 0)
             coreVersion = MihomoManager.version()
+            vpnTunFd = tunFd
             startTunnel(tunFd)
             connectedAt = System.currentTimeMillis()
             connected = true
@@ -544,8 +557,13 @@ object AppController {
             prefs.selectedNode = selected ?: ""
             if (selected != null) runCatching { MihomoManager.select("GAME", selected!!) }
             log((if (activeScope == "game") "游戏加速已连接: " else "全局加速已连接: ") + (selected ?: "自动选择"))
+            healthFailures = 0
+            nodeFailures = 0
             // 入口可能来自磁贴或通知拉起，没有界面也要开始周期测速与自动选路（G2）。
             startAutoLoop()
+            // 连上以后要有人盯着：内核被杀、线路失效、切网络都要能自愈。
+            startHealthLoop()
+            watchNetwork()
         } catch (error: Exception) {
             stopTunnel()
             connected = false
@@ -648,10 +666,196 @@ object AppController {
             connectedAt = 0L
             connecting = false
             activeScope = "global"
+            recovering = false
+            healthFailures = 0
+            nodeFailures = 0
+            stopHealthLoop()
+            unwatchNetwork()
             // 断开后不再需要后台测速；界面在前台时保留循环继续刷新延迟。
             if (!appVisible) stopAutoLoop()
             log("加速已断开")
         }
+    }
+
+
+    /** 连接后每 10 秒校验一次：内核在不在、隧道在不在、当前线路通不通。 */
+    private fun startHealthLoop() {
+        stopHealthLoop()
+        if (!connected) return
+        healthLoop = Thread {
+            var lastTick = System.currentTimeMillis()
+            try {
+                while (!Thread.currentThread().isInterrupted) {
+                    Thread.sleep(10_000)
+                    if (!connected) break
+                    val now = System.currentTimeMillis()
+                    // 定时器一跳就是几十秒，基本是系统休眠/唤醒：唤醒后旧链路大多已失效。
+                    if (now - lastTick > 60_000) {
+                        log("检测到系统休眠/挂起 " + (now - lastTick) / 1000 + " 秒，正在校验连接")
+                    }
+                    lastTick = now
+                    runCatching { healthCheck() }
+                }
+            } catch (_: InterruptedException) {
+            }
+        }.apply { isDaemon = true; name = "xf-health" }
+        healthLoop?.start()
+    }
+
+    private fun stopHealthLoop() {
+        healthLoop?.interrupt()
+        healthLoop = null
+    }
+
+    private fun healthCheck() {
+        if (!connected || recovering || connecting) return
+        if (testing || busy != null) return
+
+        if (!MihomoManager.isAlive() || MihomoManager.version() == null) {
+            healthFailures += 1
+            log("连接检查失败 " + healthFailures + "/3: 内核无响应", "error")
+            if (healthFailures >= 3) {
+                healthFailures = 0
+                recover("内核无响应")
+            }
+            return
+        }
+        if (tunnelPid <= 0 || !isProcessAlive(tunnelPid)) {
+            healthFailures += 1
+            log("连接检查失败 " + healthFailures + "/3: 隧道已退出", "error")
+            if (healthFailures >= 3) {
+                healthFailures = 0
+                recover("隧道已退出")
+            }
+            return
+        }
+
+        val name = selected ?: return
+        try {
+            val delay = MihomoManager.proxyDelay(name, prefs.testUrl, 5000)
+            latencies[name] = NodeLatency(delay, null)
+            testedNodes.add(name)
+            lastTestAt = System.currentTimeMillis()
+            healthFailures = 0
+            nodeFailures = 0
+        } catch (_: Exception) {
+            nodeFailures += 1
+            // 当前线路连不上：先换一条能用的，换不了再整体重建。
+            if (nodeFailures >= 2) {
+                nodeFailures = 0
+                if (switchToHealthyNode()) return
+            }
+            healthFailures += 1
+            log("连接检查失败 " + healthFailures + "/3: 当前线路探测失败", "error")
+            if (healthFailures >= 3) {
+                healthFailures = 0
+                recover("当前线路探测失败")
+            }
+        }
+    }
+
+    /** 切到实测延迟最低的另一条可用线路。 */
+    private fun switchToHealthyNode(): Boolean {
+        val next = latencies.entries
+            .filter { it.key != selected && it.value.avg > 0 }
+            .minByOrNull { it.value.avg } ?: return false
+        return try {
+            MihomoManager.select("GAME", next.key)
+            selected = next.key
+            prefs.selectedNode = next.key
+            log("当前线路不可用，已切换到 " + next.key + "（" + next.value.avg + "ms）", "switch")
+            syncNotificationNode()
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * 自动恢复：用同一个 TUN fd 重启内核与 tun2socks。
+     * VPN 接口本身还在，重建这两层就够了；接口都没了就只能停掉服务，让用户重连。
+     */
+    private fun recover(reason: String) {
+        if (recovering || !connected) return
+        val now = System.currentTimeMillis()
+        if (now - lastRecoverAt > 600_000) recoverCount = 0
+        if (recoverCount >= 5) {
+            log("自动恢复次数过多，停止重试: " + reason, "error")
+            lastError = "连接多次自动恢复失败，请手动重连"
+            connected = false
+            connectedAt = 0L
+            stopHealthLoop()
+            unwatchNetwork()
+            MihomoVpnService.requestStop()
+            return
+        }
+        recoverCount += 1
+        lastRecoverAt = now
+        recovering = true
+        lastError = "连接异常，正在自动恢复（" + reason + "）"
+        log("连接异常，开始自动恢复: " + reason, "switch")
+        Thread {
+            try {
+                val fd = vpnTunFd
+                if (fd <= 0) throw IllegalStateException("VPN 接口已失效")
+                stopTunnel()
+                runCatching { MihomoManager.stop() }
+                val config = MihomoConfig.build(nodes, prefs, 0, MihomoManager.newSecret(), prefs.testUrl)
+                MihomoManager.start(config, 0)
+                coreVersion = MihomoManager.version()
+                if (selected != null) runCatching { MihomoManager.select("GAME", selected!!) }
+                startTunnel(fd)
+                connected = true
+                connectedAt = System.currentTimeMillis()
+                healthFailures = 0
+                nodeFailures = 0
+                lastError = null
+                log("自动恢复成功")
+            } catch (error: Exception) {
+                lastError = "自动恢复失败: " + (error.message ?: error.toString())
+                log("自动恢复失败: " + lastError, "error")
+                connected = false
+                connectedAt = 0L
+                stopHealthLoop()
+                unwatchNetwork()
+                MihomoVpnService.requestStop()
+            } finally {
+                recovering = false
+            }
+        }.apply { isDaemon = true; name = "xf-recover" }.start()
+    }
+
+    /** 监听默认网络变化：换 Wi-Fi / 切移动网络时立即校验一次，失效就自愈。 */
+    private fun watchNetwork() {
+        if (networkCallback != null) return
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.N) return
+        val manager = appContext.getSystemService(android.net.ConnectivityManager::class.java) ?: return
+        val callback = object : android.net.ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: android.net.Network) { onNetworkChanged() }
+            override fun onLost(network: android.net.Network) { onNetworkChanged() }
+        }
+        val registered = runCatching { manager.registerDefaultNetworkCallback(callback) }.isSuccess
+        if (registered) networkCallback = callback
+    }
+
+    private fun unwatchNetwork() {
+        val callback = networkCallback ?: return
+        networkCallback = null
+        runCatching {
+            appContext.getSystemService(android.net.ConnectivityManager::class.java)
+                ?.unregisterNetworkCallback(callback)
+        }
+    }
+
+    private fun onNetworkChanged() {
+        if (!connected) return
+        // 系统在刚切换时会连着回调好几次，等网络稳定一点再检查。
+        Thread {
+            try { Thread.sleep(1500) } catch (_: InterruptedException) { return@Thread }
+            if (!connected || recovering) return@Thread
+            log("网络已切换，正在校验连接")
+            runCatching { healthCheck() }
+        }.apply { isDaemon = true }.start()
     }
 
     fun selectNode(name: String): JSONObject {

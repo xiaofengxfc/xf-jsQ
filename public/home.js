@@ -62,12 +62,15 @@ function renderHeader() {
   const status = state.status;
   if (!status) return;
   const connected = Boolean(status.connected);
+  // 正在自动恢复（内核崩溃/线路失效后自愈）时如实告诉用户，
+  // 不要一边显示"加速中"一边其实连不通。
+  const recovering = Boolean(status.recovering);
   for (const id of ["globalStatus", "headStatus"]) {
     const node = document.getElementById(id);
     if (!node) continue;
-    node.classList.toggle("on", connected);
+    node.classList.toggle("on", connected && !recovering);
     const label = node.querySelector("span");
-    if (label) label.textContent = connected ? "加速中" : "未加速";
+    if (label) label.textContent = recovering ? "正在自动恢复" : connected ? "加速中" : "未加速";
   }
   // 节点选择统一走弹窗（与手机端同一套节点行），顶栏只显示真实在用的线路名。
   const nodeName = exitNodeName(status);

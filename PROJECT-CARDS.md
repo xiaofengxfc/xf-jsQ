@@ -1,11 +1,11 @@
-<!-- deep-ptc:project-cards v1 next=R1,F23,Q1,T9 -->
+<!-- deep-ptc:project-cards v1 next=R1,F26,Q1,T9 -->
 # Project cards
 
 > Maintained by Deep PTC in DeepSeek Harness: edit in a Deep PTC conversation, view 特点卡片 / Project cards.
 > User-approved settings guide this project. Features and requirements are records that can be checked and corrected.
 
 ## 功能记录
-<!-- card id=features kind=features rev=19 updated=2026-12-01T05:54:21.686Z -->
+<!-- card id=features kind=features rev=20 updated=2026-12-03T11:03:38.886Z -->
 
 - **F1** 手机控制中心磁贴（MihomoTileService）：点一下开/关加速，不打开 App；状态 ACTIVE/INACTIVE + 副标题；首次未授权时拉起 App 自动连接；长按经 QS_TILE_PREFERENCES 直接进 App。真机（Android 17）已验证点击开关与长按。
 - **F2** 加速范围由入口决定（手机端+电脑端）：代理页/控制中心磁贴=全局代理，游戏页=只加速选中游戏；电脑端游戏分流以 MATCH,DIRECT 收尾，手机端按 addAllowedApplication 收包名。已删除「加速范围」开关与 accelScope 字段。真机验证：全局连接放行全部 uid，游戏连接只放行目标游戏 uid。
@@ -29,6 +29,9 @@
 - **F20** 网络类型由后端给真实链路类型：电脑端 src/network.js 后台每 20 秒用 Get-NetRoute/Get-NetAdapter 取默认路由所在物理网卡（802.11→Wi-Fi、802.3→有线网络、Wireless WAN→移动网络；排除 TUN/TAP/虚拟机；PowerShell 不可用时按网卡名兜底），手机端 NetworkState.kt 用 ConnectivityManager 遍历网络、跳过 VPN 网络并按 validated 优先取真实链路；shared 的 networkLabel 只认 type，不再把 effectiveType（4G）当网络类型，状态字段 network。验证：本机识别为 ethernet（Realtek GbE），.probe/verify-desktop-status.mjs 6 项、.probe/verify-network-uptime.mjs 15 项（有线/Wi-Fi/移动网络三种文案），真机 23049RAD8C 蜂窝下显示「移动网络」。
 - **F21** 已加速时长按连接时刻计时：电脑端 src/app.js 在 connect 成功写 connectedAt、断开清空并由 status 返回 connectedSince；手机端 AppController 原生记录 connectedAt 并在 status 返回；界面用 shared 的 accelUptime 每秒重算（两端各 1 秒定时器），不再跟随 2/2.5 秒轮询跳格，断开归零、重连重新计时、重开页面/窗口不清零。验证：.probe/verify-network-uptime.mjs（227s 起算、3 秒 +3、重开页面仍 300s、断开 00:00:00、重连 ≤5s）；真机重开 Activity 后显示 00:00:31 与原生 elapsed 30.56s 一致，断开后 connectedSince=0。
 - **F22** F22 游戏库覆盖主流加速器：内置清单从手写 19 款改为 shared/games-catalog.json 单一源，npm run build:catalog 由种子 121 款（国内网游/平台/手游）+ Steam 热销榜 447 款生成 568 款电脑端清单与 38 款手游清单，封面抓官方商店图（含 appdetails header_image 与 coverUrl 通道）缩到 230px，共 513 张存 public/game-covers；列表只显示本机已安装/已下载的游戏，Steam 游戏按 appid 认安装、识别到的 exe 自动补进程名，识别不到仍可手动选 exe；图标优先级：官方封面 → 旧版官方图标 → exe 自带图标（src/game-icon.js 现取）→ 首字母色块；手机端清单进 assets/www/catalog.json，按包名或应用名匹配已装应用、清单外已装游戏以 pkg:<包名> 进列表，未安装条目不参与点击/建连。验证：91 项单测；真实 /api/games 568 款 4 已安装，已安装 4 款分别取到 steam 图标与鸣潮/街霸6/超级动物大逃杀官方封面；独立数据实例截图确认左栏只有 4 款；真机 80304ad1 游戏页只显示 5 款已安装（含绝区零/鸣潮真实图标与 3 款本机游戏），分类胶囊按已安装统计。另修复安装包 files 漏 shared/**、封面 MIME、手机端清单副本漂移测试。
+- **F23** F23 连接自愈（两端）：电脑端连接后每 10 秒心跳（内核接口 + 当前线路），连续 3 次失败自动重建；内核退出即自动重启（十分钟内限 5 次）；线路失效先切已测可用节点、再救援测速 10 个节点，最后才整体重建，并记住失效节点优先避开；connect 失败自动重试一次；网络指纹（类型+网卡+IPv4）变化与休眠唤醒（定时器跳 >60s）后立即校验；状态返回 recovering，界面显示「正在自动恢复」。手机端 AppController 同样 10 秒心跳（内核存活+tun2socks 存活+当前线路），复用同一 TUN fd 重启内核与隧道自愈，ConnectivityManager 网络变化后延迟 1.5 秒校验。验证：.probe/verify-stability.mjs 真实杀内核 10 项全过；111 项单测；真机 23049RAD8C 切 Wi-Fi/蜂窝 connectedSince 不变且日志出现「网络已切换，正在校验连接」。
+- **F24** F24 游戏进程识别（电脑端）：新增 src/processes.js 一次取全表进程快照（PowerShell Get-Process，tasklist 兜底，2 秒缓存）替代逐个 tasklist；分流规则在 PROCESS-NAME 之外按游戏安装目录生成 PROCESS-PATH-WILDCARD，启动器换名拉起也能命中（用真实内核 mihomo -t 校验规则合法）；games.js 的 profile 带上 dirs，「游戏是否在运行」按 exe 名或安装路径判定。验证：111 项单测（目录匹配、换名拉起、宽泛目录拦截、去重）；.probe/verify-process-recognition.mjs 用真实进程 4 项全过。
+- **F25** F25 手机端游戏识别与磁贴提示：GameScanner 除包名关键词与 CATEGORY_GAME 外，再用游戏库名称/别名精确匹配已装应用，并排除「游戏服务/游戏高能/米游社/库街区/SDK/service」这类系统与社区应用（系统应用只有命中游戏库才保留）——真机识别从 10 条混入 4 条商店应用收敛为 6 款纯游戏（绝区零、鸣潮×2、异环、Limbus Company、逃跑吧！少年）。MihomoTileService 点击磁贴立即 Toast「正在启动加速服务…」/「正在停止加速服务…」/「正在连接，请稍候…」，并按结果提示「加速已开启」「已停止加速」「连接失败：原因」。验证：真机截图分别抓到启动与停止提示；连接后 tun0 建立、通知栏显示「全局加速 · 香港节点」。
 
 
 ## Completed tasks / 已完成任务

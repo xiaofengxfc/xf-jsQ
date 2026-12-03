@@ -61,6 +61,23 @@ function profileProcesses(profile, settings) {
 }
 
 /**
+ * 按安装目录分流：启动器（Steam / WeGame / 启动器壳）最终拉起哪个 exe，
+ * 进程名往往和清单里写的不一样，只靠 PROCESS-NAME 就漏掉，游戏流量掉回 DIRECT。
+ * 这里给每个游戏目录生成一条通配规则，目录下的任何可执行文件都算这个游戏。
+ */
+export function profilePathRules(profile) {
+  const dirs = profile && Array.isArray(profile.dirs) ? profile.dirs : [];
+  // 先统一斜杠再去重：D:/Games/X 与 D:\Games\X\ 是同一个目录，不能生成两条规则。
+  const normalized = [];
+  for (const item of dirs) {
+    const dir = String(item || "").trim().replace(/\//g, "\\").replace(/\\+$/, "");
+    if (!dir) continue;
+    if (!normalized.includes(dir)) normalized.push(dir);
+  }
+  return normalized.map((dir) => "PROCESS-PATH-WILDCARD," + dir + "\\*,GAME");
+}
+
+/**
  * 规则由"从哪个页面点的加速"决定，不再由设置项决定：
  * - 代理页 / 控制中心磁贴：globalProxy=true，除私网外全部走 GAME；
  * - 游戏页：只把该游戏的进程与域名送进 GAME，其余一律 DIRECT。
@@ -89,6 +106,7 @@ function buildRules(settings) {
   rules.push(...PRIVATE_RULES);
   rules.push(...offlineRules());
   for (const name of profileProcesses(profile, settings)) rules.push("PROCESS-NAME," + name + ",GAME");
+  rules.push(...profilePathRules(profile));
   if (profile) {
     for (const domain of profile.domains || []) rules.push("DOMAIN-SUFFIX," + domain + ",GAME");
   }

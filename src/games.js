@@ -77,11 +77,52 @@ export function resolveProcesses(game, savedPaths = {}, detected = null) {
   return unique(names);
 }
 
+// 这些目录下的通配规则等于"整盘加速"，必须挡掉，否则按目录分流会误伤所有程序。
+const BROAD_DIRS = [
+  "c:\\windows", "c:\\program files", "c:\\program files (x86)", "c:\\programdata",
+  "c:\\users", "c:\\", "d:\\", "e:\\", "f:\\",
+];
+
+function isBroadDir(dir) {
+  const text = String(dir || "").trim().toLowerCase().replace(/\//g, "\\").replace(/[\\]+$/, "");
+  if (!text) return true;
+  if (BROAD_DIRS.includes(text)) return true;
+  // 只有 `盘符:\一级目录` 这种也挡掉：范围太大，不可能是单个游戏。
+  const segments = text.split("\\").filter(Boolean);
+  return segments.length < 2;
+}
+
+/**
+ * 游戏目录：exe 所在目录 + 已识别的安装根目录。
+ * 启动器往往在安装根目录下换名拉起游戏本体，只按 exe 名分流会漏。
+ */
+export function resolveGameDirs(game, savedPaths = {}, detected = null) {
+  const dirs = [];
+  const hit = detected || (game ? quickDetect(game, savedPaths) : null);
+  const saved = savedPaths?.[game?.id];
+  for (const candidate of [hit?.path, saved, hit?.dir, game?.dir]) {
+    if (!candidate) continue;
+    const text = String(candidate).trim();
+    if (!text) continue;
+    const dir = /\.exe$/i.test(text) ? path.dirname(text) : text;
+    if (isBroadDir(dir)) continue;
+    dirs.push(dir);
+  }
+  return unique(dirs);
+}
+
 export function gameProfile(id, steamRoot = "", savedPaths = null) {
   const game = getGame(id, steamRoot);
   if (!game) return null;
   const saved = savedPaths && typeof savedPaths === "object" ? savedPaths : { steam: steamRoot };
-  return { id: game.id, name: game.name, processes: resolveProcesses(game, saved), domains: game.domains || [] };
+  const detected = game.installed ? quickDetect(game, saved) : null;
+  return {
+    id: game.id,
+    name: game.name,
+    processes: resolveProcesses(game, saved, detected),
+    dirs: resolveGameDirs(game, saved, detected),
+    domains: game.domains || [],
+  };
 }
 
 let registryCache = null;

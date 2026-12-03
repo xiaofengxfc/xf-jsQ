@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buildMihomoConfig, renderMihomoConfig } from "../src/config.js";
+import { buildMihomoConfig, renderMihomoConfig, profilePathRules } from "../src/config.js";
 
 const nodes = [
   { name: "A", type: "trojan", server: "1.1.1.1", port: 443, proxy: { name: "A", type: "trojan", server: "1.1.1.1", port: 443, password: "x" } },
@@ -98,4 +98,32 @@ test("同一份设置下，全局与游戏配置的兜底规则不同", () => {
   assert.equal(global.rules.at(-1), "MATCH,GAME");
   assert.ok(!global.rules.some((rule) => rule.startsWith("PROCESS-NAME,")));
   assert.ok(game.rules.some((rule) => rule.startsWith("PROCESS-NAME,steam.exe")));
+});
+
+test("游戏目录生成通配分流规则，启动器换名也能命中", () => {
+  const profile = {
+    id: "zzz",
+    name: "绝区零",
+    processes: ["ZenlessZoneZero.exe"],
+    dirs: ["D:\\Games\\ZZZ", "D:\\Games\\ZZZ\\Game"],
+    domains: [],
+  };
+  const config = buildMihomoConfig({ nodes, mode: "tun", settings: { profile, secret: "s" } });
+  assert.ok(config.rules.includes("PROCESS-NAME,ZenlessZoneZero.exe,GAME"));
+  assert.ok(config.rules.includes("PROCESS-PATH-WILDCARD,D:\\Games\\ZZZ\\*,GAME"));
+  assert.ok(config.rules.includes("PROCESS-PATH-WILDCARD,D:\\Games\\ZZZ\\Game\\*,GAME"));
+  // 目录规则不能顶掉"非游戏流量直连"的收尾规则
+  assert.equal(config.rules.at(-1), "MATCH,DIRECT");
+});
+
+test("通配规则统一用反斜杠，避免同一目录生成两条重复规则", () => {
+  const profile = { id: "x", name: "x", processes: [], dirs: ["D:/Games/X", "D:\\Games\\X\\"], domains: [] };
+  const rules = profilePathRules(profile);
+  assert.deepEqual(rules, ["PROCESS-PATH-WILDCARD,D:\\Games\\X\\*,GAME"]);
+});
+
+test("全局代理不加游戏目录规则（整机已走 GAME，没必要按目录匹配）", () => {
+  const profile = { id: "zzz", name: "绝区零", processes: ["ZenlessZoneZero.exe"], dirs: ["D:\\Games\\ZZZ"], domains: [] };
+  const config = buildMihomoConfig({ nodes, mode: "tun", settings: { profile, globalProxy: true, secret: "s" } });
+  assert.ok(!config.rules.some((rule) => rule.startsWith("PROCESS-PATH-WILDCARD")));
 });

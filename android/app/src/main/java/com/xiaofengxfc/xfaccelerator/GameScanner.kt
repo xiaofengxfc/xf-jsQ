@@ -24,8 +24,12 @@ object GameScanner {
         "pokemon", "arcade", ".m4399", "gamecenter", "cloudgame",
     )
     // 商店、社区、助手类应用名字里也常带 game/发行商名，不能当游戏进"本机游戏"。
-    private val NOT_GAME_LABEL = Regex("游戏盒|游戏中心|助手|社区|论坛|盒子|商店|市场|大厅|平台|攻略|资讯|加速器|俱乐部")
-    private val NOT_GAME_PACKAGE = Regex("\\.(bbs|forum|community|store|market|assistant|helper|toolbox)(\\.|$)")
+    // 商店、社区、助手、系统服务类应用名字里也常带 game/发行商名，不能当游戏进"本机游戏"。
+    private val NOT_GAME_LABEL = Regex(
+        "游戏盒|游戏中心|助手|社区|论坛|盒子|商店|市场|大厅|平台|攻略|资讯|加速器|俱乐部|" +
+            "游戏服务|游戏高能|高能时刻|米游社|街区|服务|中心|插件|管理|SDK"
+    )
+    private val NOT_GAME_PACKAGE = Regex("\\.(bbs|forum|community|store|market|assistant|helper|toolbox|sdk|service|provider|plugin)(\\.|$)")
 
     fun isGame(packageName: String): Boolean {
         val lower = packageName.lowercase()
@@ -36,6 +40,41 @@ object GameScanner {
     /** 清单外的应用要不要当作"本机游戏"：名字像商店/社区的排除掉。 */
     fun isExtraGame(app: InstalledApp): Boolean =
         app.game && !NOT_GAME_LABEL.containsMatchIn(app.label)
+
+    /**
+     * 应用名和游戏库里的名字/别名对得上，也算游戏。
+     * 只看包名会漏掉一大票国内手游：包名是 com.xxx.yyy，既没有关键词，
+     * 也没打 CATEGORY_GAME 标记，用户在自己的游戏列表里根本找不到。
+     */
+    @Volatile
+    private var catalogLabels: Set<String>? = null
+
+    private fun normalizeLabel(value: String): String {
+        val builder = StringBuilder(value.length)
+        for (char in value.lowercase()) {
+            if (char.isLetterOrDigit()) builder.append(char)
+        }
+        return builder.toString()
+    }
+
+    private fun catalogLabelSet(context: Context): Set<String> {
+        catalogLabels?.let { return it }
+        val set = HashSet<String>()
+        for (entry in GameLibrary.entries(context)) {
+            set.add(normalizeLabel(entry.name))
+            for (alias in entry.aliases) set.add(normalizeLabel(alias))
+        }
+        // 太短的名字（"游戏""传奇"这类）容易误伤，只留 3 个字以上的。
+        val filtered = set.filter { it.length >= 3 }.toSet()
+        catalogLabels = filtered
+        return filtered
+    }
+
+    fun matchesCatalog(context: Context, label: String): Boolean {
+        val key = normalizeLabel(label)
+        if (key.length < 3) return false
+        return catalogLabelSet(context).contains(key)
+    }
 
     @Volatile var lastApiCount: Int = -1
         private set
@@ -53,7 +92,12 @@ object GameScanner {
             val label = if (app != null) runCatching { pm.getApplicationLabel(app).toString() }.getOrDefault(packageName) else packageName
             val isSystem = app != null && (app.flags and ApplicationInfo.FLAG_SYSTEM) != 0
             val category = try { app?.category ?: -1 } catch (_: Throwable) { -1 }
-            val looksLikeGame = category == ApplicationInfo.CATEGORY_GAME || isGame(packageName)
+            // 系统应用只有在"确实是游戏"时才留下：小米的"游戏服务/游戏高能时刻"这类
+            // 包名带 game 的系统组件混进列表后，用户根本没法用它加速。
+            val byCatalog = matchesCatalog(context, label)
+            val looksLikeGame = category == ApplicationInfo.CATEGORY_GAME ||
+                byCatalog ||
+                (isGame(packageName) && !isSystem)
             if (isSystem && !looksLikeGame) continue
             found.add(Triple(packageName, label, looksLikeGame))
         }

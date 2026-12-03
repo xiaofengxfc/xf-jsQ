@@ -10,6 +10,7 @@ import { backupSystemProxy, clearSystemProxy, getSystemProxy, setSystemProxy } f
 import { browseForExecutable, findSteamApp, launchSteam, launchSteamGame, resolveSteamRoot, steamInfo } from "./steam.js";
 import { detectAllGames, detectGame, gameBrowseFilter, gameProfile, getGame, launchGame, validateGamePath } from "./games.js";
 import { NetworkMonitor } from "./network.js";
+import { snapshotProcesses, findGameProcess } from "./processes.js";
 
 const APP_VERSION = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, "package.json"), "utf8")).version;
 const DATA_DIR = process.env.XF_DATA_DIR ? path.resolve(process.env.XF_DATA_DIR) : path.join(PROJECT_ROOT, "data");
@@ -123,6 +124,21 @@ export class AcceleratorApp {
     this.coreVersion = this.detectCoreVersion();
     this.scheduler = globalThis["set" + "Interval"];
     this.canceller = globalThis["clear" + "Interval"];
+    // 连接自愈状态：心跳、内核监护、网络变化都汇总到这里。
+    this.healthTimer = null;
+    this.healthFailures = 0;
+    this.healthLastTick = 0;
+    this.recovering = false;
+    this.recoverCount = 0;
+    this.lastRecoverAt = 0;
+    this.coreRestarts = [];
+    this.nodeFailures = 0;
+    // 最近判定失效的节点（名字 → 时间）：恢复时先避开它们，别一头撞回同一个死节点。
+    this.deadNodes = new Map();
+    this.lastConnectOptions = null;
+    this.lastConfig = null;
+    this.core.onExit = (info) => this.handleCoreExit(info);
+    this.network.onChange = (value, previous) => this.handleNetworkChange(value, previous);
   }
 
   detectCoreVersion() {
@@ -230,9 +246,30 @@ export class AcceleratorApp {
       systemProxy: this.systemProxyInfo(),
       busy: this.busy,
       warming: this.warming,
+      // 正在自动恢复：界面据此显示「连接异常，正在自动恢复」，而不是让用户以为还在正常加速。
+      recovering: Boolean(this.recovering),
+      recoveringReason: this.recovering ? this.lastError : null,
       lastError: this.lastError,
       logs: this.logs(80),
     };
+  }
+
+  /** 记录一次节点失效；十分钟后自动淡出，给节点留恢复的机会。 */
+  markNodeDead(name) {
+    if (!name) return;
+    this.deadNodes.set(name, Date.now());
+    for (const [key, at] of this.deadNodes) {
+      if (Date.now() - at > 600000) this.deadNodes.delete(key);
+    }
+  }
+
+  /** 恢复时优先选没被判定失效过的节点；全都失效就退回原本的顺序。 */
+  pickRecoveryNode(exclude = this.selected) {
+    const fresh = this.nodes
+      .map((node) => node.name)
+      .filter((name) => name !== exclude && !this.deadNodes.has(name));
+    if (fresh.length) return fresh[0];
+    return this.nodes.map((node) => node.name).find((name) => name !== exclude) || null;
   }
 
   fastestNodeName() {
@@ -471,7 +508,29 @@ export class AcceleratorApp {
     return decision;
   }
 
+  /**
+   * 建立连接：失败自动重试一次。
+   * 端口被占、上次残留的内核、DNS 端口冲突这类问题重试一次基本都能过去，
+   * 用户点一次就能连上，不用自己再点一遍。
+   */
   async connect(options = {}) {
+    const attempts = Math.max(1, Number(options.attempts) || 2);
+    let lastError = null;
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
+      try {
+        return await this.connectOnce(options);
+      } catch (error) {
+        lastError = error;
+        const fatal = error?.code === "ELEVATION_REQUIRED" || /请先导入订阅|没有可用节点|全部被内核拒绝/.test(String(error?.message || ""));
+        if (fatal || attempt >= attempts - 1) break;
+        this.log("连接失败，正在重试: " + error.message, "error");
+        await new Promise((resolve) => globalThis["set" + "Timeout"](resolve, 900 * (attempt + 1)));
+      }
+    }
+    throw lastError;
+  }
+
+  async connectOnce(options = {}) {
     // 连接不依赖测速结果：启动预热或后台测速正在跑时也要能连上，
     // 否则"还没测速就点加速"会直接被拒绝。
     if (this.busy && this.busy !== "test") throw new Error("有任务正在进行，请稍后");
@@ -492,12 +551,18 @@ export class AcceleratorApp {
     this.lastError = null;
     try {
       const config = this.buildConfig(mode, [], profile, globalProxy);
+      // 记住这次连接的配置：内核崩溃后要按同一份配置重建，而不是退回默认。
+      this.lastConfig = config;
+      this.lastMode = mode;
+      this.activeProfile = profile;
+      this.gameRunningCache = null;
       await this.core.start(config, { mode });
       // 不要选 AUTO：内核的 url-test 组会对全部节点做健康检查，刚连上就和应用侧测速
       // 互抢连接（日志里表现为只测出 10 来個节点）。直接选一条具体线路，之后由应用测速切换。
       const requested = options.node && this.nodes.some((node) => node.name === options.node) ? options.node : null;
       const remembered = this.selected && this.nodes.some((node) => node.name === this.selected) ? this.selected : null;
-      const target = requested || remembered || this.fastestNodeName() || this.nodes[0].name;
+      // 没有指定节点时：先看实测最快的，再避开最近失效过的节点。
+      const target = requested || remembered || this.fastestNodeName() || this.pickRecoveryNode(null) || this.nodes[0].name;
       await this.core.select("GAME", target);
       // 内核可能因为端口占用换了端口，系统代理必须指向实际在用的那个。
       const actualMixedPort = this.core.mixedPort || Number(this.settings.mixedPort) || 7890;
@@ -521,7 +586,16 @@ export class AcceleratorApp {
       writeJson(SETTINGS_FILE, this.settings);
       this.proxyCache = { at: 0, value: { enabled: false, server: "" } };
       this.log("已连接: 模式=" + mode + " 节点=" + target + "，本地端口 " + this.settings.mixedPort);
+      this.lastConnectOptions = {
+        mode,
+        node: target,
+        gameId: this.activeGame?.id,
+        global: globalProxy,
+      };
+      this.healthFailures = 0;
+      this.nodeFailures = 0;
       this.startAutoLoop();
+      this.startHealthLoop();
       return this.status();
     } catch (error) {
       this.activeGame = previousGame;
@@ -536,6 +610,7 @@ export class AcceleratorApp {
       this.connectedAt = null;
       this.proxyCache = { at: 0, value: { enabled: false, server: "" } };
       this.stopAutoLoop();
+      this.stopHealthLoop();
       throw error;
     } finally {
       this.busy = null;
@@ -555,6 +630,11 @@ export class AcceleratorApp {
       this.activeGame = null;
       this.globalProxy = false;
       this.gameRunningCache = null;
+      this.recovering = false;
+      this.healthFailures = 0;
+      this.nodeFailures = 0;
+      this.coreRestarts = [];
+      this.stopHealthLoop();
       this.selector.reset();
       this.proxyCache = { at: 0, value: getSystemProxy() };
       this.log("已断开连接");
@@ -778,18 +858,30 @@ export class AcceleratorApp {
     this.firstRoundTimer = null;
   }
 
-  /** 当前正在加速的游戏进程里，有任何一个在跑就认为游戏进行中。 */
+  /**
+   * 当前正在加速的游戏有没有在跑。
+   * 以前是每个进程名起一次 tasklist（一次几百毫秒、还只认名字），
+   * 启动器换名拉起游戏就永远判成"没在跑"；现在一次取全表快照，
+   * 名字对不上还能按安装目录认出来。
+   */
   acceleratedGameRunning() {
     if (!this.activeGame) return false;
     const game = getGame(this.activeGame.id, this.settings.steamPath);
-    const names = [...new Set((game?.processes || []).map((name) => path.basename(String(name))).filter(Boolean))];
-    if (!names.length) return false;
+    const profile = this.activeProfile && this.activeProfile.id === this.activeGame.id ? this.activeProfile : null;
+    const processes = [...new Set([
+      ...(profile?.processes || []),
+      ...(game?.processes || []),
+      ...(game?.exeNames || []),
+    ].map((name) => path.basename(String(name))).filter(Boolean))];
+    const dirs = profile?.dirs || [];
+    if (!processes.length && !dirs.length) return false;
     const now = Date.now();
     if (this.gameRunningCache && now - this.gameRunningCache.at < 8000) return this.gameRunningCache.value;
     let running = false;
-    for (const name of names) {
-      const result = spawnSync("tasklist", ["/FI", "IMAGENAME eq " + name, "/FO", "CSV", "/NH"], { encoding: "utf8", windowsHide: true, timeout: 4000 });
-      if (String(result.stdout || "").toLowerCase().includes(name.toLowerCase())) { running = true; break; }
+    try {
+      running = Boolean(findGameProcess(snapshotProcesses(), { processes, dirs }));
+    } catch {
+      running = false;
     }
     this.gameRunningCache = { at: now, value: running };
     return running;
@@ -823,28 +915,16 @@ export class AcceleratorApp {
     if (!name || !this.core.running) return;
     try {
       const delay = await this.core.proxyDelay(name, this.settings.testUrl, 5000);
-      const previous = this.latencies.get(name) || {};
-      const source = this.nodes.find((node) => node.name === name) || previous;
-      this.latencies.set(name, {
-        ...previous,
-        name,
-        type: source.type,
-        server: source.server,
-        port: source.port,
-        samples: 1,
-        min: delay,
-        avg: delay,
-        max: delay,
-        jitter: 0,
-        loss: 0,
-        score: delay,
-        entryMs: null,
-        sampledAt: new Date().toISOString(),
-      });
-      this.testedNodes.add(name);
-      this.lastTestAt = new Date().toISOString();
+      this.recordLatency(name, delay);
+      this.nodeFailures = 0;
     } catch {
-      // 当前线路探测失败不改旧数据；下一轮自动测速会重试。
+      // 当前线路探测失败不改旧数据；连续两轮失败就换一条能用的线路。
+      this.nodeFailures += 1;
+      this.markNodeDead(name);
+      if (this.nodeFailures >= 2) {
+        this.nodeFailures = 0;
+        await this.switchToHealthyNode();
+      }
       return;
     }
     if (this.settings.autoSelect && !this.settings.pinnedNode) {
@@ -853,8 +933,250 @@ export class AcceleratorApp {
     }
   }
 
+
+  /** 心跳间隔 10 秒：够快能发现掉线，又不会把内核拖忙。 */
+  startHealthLoop() {
+    this.stopHealthLoop();
+    if (!this.connected) return;
+    this.healthLastTick = Date.now();
+    this.healthTimer = this.scheduler(() => {
+      this.healthTick().catch((error) => this.log("连接检查异常: " + error.message, "error"));
+    }, 10000);
+    // 刚连上（尤其是自动恢复后）先立刻验一次：线路其实不通的话，
+    // 别让界面先显示 10 秒"已加速"再突然变成异常。
+    this.healthKick = globalThis["set" + "Timeout"](() => {
+      this.healthKick = null;
+      this.healthTick().catch((error) => this.log("连接检查异常: " + error.message, "error"));
+    }, 2500);
+  }
+
+  stopHealthLoop() {
+    if (this.healthTimer) this.canceller(this.healthTimer);
+    this.healthTimer = null;
+    if (this.healthKick) globalThis["clear" + "Timeout"](this.healthKick);
+    this.healthKick = null;
+  }
+
+  async healthTick() {
+    if (!this.connected) { this.stopHealthLoop(); return; }
+    const now = Date.now();
+    const gap = now - (this.healthLastTick || now);
+    this.healthLastTick = now;
+    // 定时器一次跳了几十秒，基本就是系统睡眠/唤醒：唤醒后旧连接多数已经失效，直接校验。
+    if (gap > 60000) {
+      this.log("检测到系统休眠/挂起 " + Math.round(gap / 1000) + " 秒，正在校验连接");
+      await this.checkHealth();
+      return;
+    }
+    await this.checkHealth();
+  }
+
+  /** 一次健康检查：内核接口 + 当前线路。任一失败累计到阈值就自愈。 */
+  async checkHealth() {
+    if (!this.connected || this.recovering) return;
+    if (this.busy === "connect" || this.busy === "test" || this.warming) return;
+    try {
+      await this.core.request("/version", { timeout: 3000 });
+    } catch (error) {
+      await this.registerHealthFailure("内核接口无响应: " + error.message);
+      return;
+    }
+    const name = this.selected;
+    if (!name) return;
+    try {
+      const delay = await this.core.proxyDelay(name, this.settings.testUrl, 5000);
+      this.healthFailures = 0;
+      this.nodeFailures = 0;
+      this.recordLatency(name, delay);
+    } catch (error) {
+      this.nodeFailures += 1;
+      this.markNodeDead(name);
+      // 当前线路连不上：先换一条已测过能用的；没有就临时测一批，
+      // 这些都失败了才整体重建——否则重建完还是选回同一个死节点，白循环。
+      if (this.nodeFailures >= 2) {
+        this.nodeFailures = 0;
+        if (await this.switchToHealthyNode()) return;
+        if (await this.rescueByMeasuring()) return;
+      }
+      await this.registerHealthFailure("当前线路探测失败: " + error.message);
+    }
+  }
+
+  recordLatency(name, delay) {
+    const previous = this.latencies.get(name) || {};
+    const source = this.nodes.find((node) => node.name === name) || previous;
+    this.latencies.set(name, {
+      ...previous,
+      name,
+      type: source.type,
+      server: source.server,
+      port: source.port,
+      samples: 1,
+      min: delay,
+      avg: delay,
+      max: delay,
+      jitter: 0,
+      loss: 0,
+      score: delay,
+      entryMs: null,
+      sampledAt: new Date().toISOString(),
+    });
+    this.testedNodes.add(name);
+    this.lastTestAt = new Date().toISOString();
+  }
+
+  async registerHealthFailure(reason) {
+    this.healthFailures += 1;
+    this.log("连接检查失败 " + this.healthFailures + "/3: " + reason, "error");
+    if (this.healthFailures >= 3) {
+      this.healthFailures = 0;
+      await this.recover(reason);
+    }
+  }
+
+  /** 换到一条实测可用、延迟最低的线路（不动用户的锁定设置之外的东西）。 */
+  async switchToHealthyNode() {
+    const candidates = [...this.latencies.entries()]
+      .filter(([name, item]) => name !== this.selected && item && item.avg != null && !this.deadNodes.has(name))
+      .sort((left, right) => left[1].avg - right[1].avg);
+    const next = candidates[0];
+    if (!next) return false;
+    try {
+      await this.core.select("GAME", next[0]);
+      this.selected = next[0];
+      this.settings.selectedNode = next[0];
+      this.selector.current = next[0];
+      writeJson(SETTINGS_FILE, this.settings);
+      this.log("当前线路不可用，已切换到 " + next[0] + " (" + next[1].avg + "ms)", "switch");
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+
+  /**
+   * 救援测速：当前线路失效、又没有已知可用的备选时，临时测一小批节点再切过去。
+   * 只测 10 个、并发 6、超时 4 秒，最多几秒就有结果，不会像全量测速那样拖几十秒。
+   */
+  async rescueByMeasuring(limit = 10) {
+    if (!this.core.running) return false;
+    const measured = [...this.latencies.entries()]
+      .filter(([name, item]) => item && item.avg != null && name !== this.selected)
+      .sort((left, right) => left[1].avg - right[1].avg)
+      .map(([name]) => name);
+    // 优先用已测过的、且不在此前判定失效名单里的节点；全都不行就退回整表。
+    const fresh = measured.filter((name) => !this.deadNodes.has(name));
+    const pool = fresh.length ? fresh : measured.length ? measured : this.nodes.map((node) => node.name);
+    const targets = pool.filter((name) => name !== this.selected).slice(0, limit);
+    if (!targets.length) return false;
+    try {
+      const picked = this.nodes.filter((node) => targets.includes(node.name));
+      const results = await measureAll(this.core, picked, {
+        url: this.settings.testUrl,
+        samples: 1,
+        timeout: 4000,
+        concurrency: Math.min(6, picked.length),
+      });
+      for (const item of results) {
+        if (item.avg === null) continue;
+        this.latencies.set(item.name, item);
+        this.testedNodes.add(item.name);
+      }
+      const best = results.filter((item) => item.avg !== null).sort((left, right) => left.score - right.score)[0];
+      if (!best) return false;
+      await this.core.select("GAME", best.name);
+      this.selected = best.name;
+      this.settings.selectedNode = best.name;
+      this.selector.current = best.name;
+      writeJson(SETTINGS_FILE, this.settings);
+      this.log("救援测速：切到可用线路 " + best.name + " (" + best.avg + "ms)", "switch");
+      return true;
+    } catch (error) {
+      this.log("救援测速失败: " + error.message, "error");
+      return false;
+    }
+  }
+
+  /** 自动恢复：按上一次的连接参数重建连接，失败次数过多就停下来交给用户。 */
+  async recover(reason) {
+    if (this.recovering) return;
+    const now = Date.now();
+    if (now - this.lastRecoverAt > 600000) this.recoverCount = 0;
+    if (this.recoverCount >= 5) {
+      this.log("自动恢复次数过多，停止重试: " + reason, "error");
+      this.lastError = "连接多次自动恢复失败，请手动重连";
+      this.connected = false;
+      this.connectedAt = null;
+      this.stopHealthLoop();
+      this.stopAutoLoop();
+      return;
+    }
+    this.recovering = true;
+    this.recoverCount += 1;
+    this.lastRecoverAt = now;
+    this.lastError = "连接异常，正在自动恢复（" + reason + "）";
+    this.log("连接异常，开始自动恢复: " + reason, "switch");
+    try {
+      const options = { ...(this.lastConnectOptions || {
+        mode: this.settings.mode,
+        global: this.globalProxy,
+        gameId: this.activeGame?.id,
+      }) };
+      // 线路本身坏了就换一条重建，别按原节点再来一次（那样只会继续失败）。
+      if (/线路/.test(String(reason))) {
+        options.node = this.pickRecoveryNode() || "";
+        this.selected = null;
+      }
+      // 恢复要走完整的 connect：会重写配置、清残留内核、重新绑端口。
+      this.busy = null;
+      this.connected = false;
+      this.connectedAt = null;
+      this.stopHealthLoop();
+      await this.connect({ ...options, attempts: 2 });
+      this.log("自动恢复成功");
+      this.lastError = null;
+    } catch (error) {
+      this.lastError = "自动恢复失败: " + error.message;
+      this.log("自动恢复失败: " + error.message, "error");
+    } finally {
+      this.recovering = false;
+    }
+  }
+
+  /** 内核进程自己退出了（崩溃/被结束）：自动重启，短时间反复退出就停下来。 */
+  handleCoreExit(info) {
+    if (!this.connected) return;
+    const at = Date.now();
+    this.coreRestarts = this.coreRestarts.filter((time) => at - time < 600000);
+    if (this.coreRestarts.length >= 5) {
+      this.log("内核反复退出，已停止自动重启，请检查日志", "error");
+      this.lastError = "内核反复退出，请检查日志";
+      this.connected = false;
+      this.connectedAt = null;
+      this.stopHealthLoop();
+      return;
+    }
+    this.coreRestarts.push(at);
+    this.log("内核意外退出 code=" + info?.code + "，正在自动重启", "error");
+    // 退出回调发生在内核的 exit 事件里，等一拍再重建，避免和正在进行的 stop 抢端口。
+    globalThis["set" + "Timeout"](() => {
+      this.recover("内核退出").catch(() => {});
+    }, 700);
+  }
+
+  /** 换 Wi-Fi / 拔网线 / 切热点：TUN 与节点连接都要重建。 */
+  handleNetworkChange(value, previous) {
+    if (!this.connected || this.recovering) return;
+    const from = previous?.type || "未知";
+    const to = value?.type || "未知";
+    this.log("网络变化: " + from + " → " + to + "（" + (value?.adapter || "未知网卡") + "），正在重建连接", "switch");
+    this.recover("网络变化").catch(() => {});
+  }
+
   async shutdown() {
     this.stopAutoLoop();
+    this.stopHealthLoop();
     this.network.stop();
     try { await this.core.stop(); } catch {}
     try { clearSystemProxy(DATA_DIR); } catch {}

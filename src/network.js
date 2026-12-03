@@ -138,16 +138,40 @@ export async function detectNetwork() {
 }
 
 /**
+ * 网络指纹：类型 + 网卡 + 本机 IPv4。
+ * 换 Wi-Fi / 拔网线 / 切热点时，即使网卡名没变，IPv4 也会变，
+ * 用它来判断"网络换了，TUN 需要重建"。
+ */
+export function networkFingerprint(value, interfaces = os.networkInterfaces()) {
+  const type = String(value?.type || "");
+  const adapter = String(value?.adapter || "");
+  const ips = [];
+  for (const list of Object.values(interfaces || {})) {
+    for (const item of list || []) {
+      if (!item || item.internal) continue;
+      if (item.family !== "IPv4" && item.family !== 4) continue;
+      ips.push(String(item.address || ""));
+    }
+  }
+  ips.sort();
+  return [type, adapter, ips.join(",")].filter(Boolean).join("|");
+}
+
+/**
  * 后台定时刷新网络类型：/api/status 每 2 秒被轮询一次，
  * 不能每次都去启一个 PowerShell，所以状态只读缓存，识别在后台跑。
  */
 export class NetworkMonitor {
-  constructor({ intervalMs = 20000, detect = detectNetwork } = {}) {
+  constructor({ intervalMs = 20000, detect = detectNetwork, fingerprint = networkFingerprint } = {}) {
     this.intervalMs = intervalMs;
     this.detect = detect;
+    this.fingerprint = fingerprint;
     this.value = null;
     this.pending = null;
     this.timer = null;
+    this.finger = "";
+    /** 网络变化回调：换 Wi-Fi / 拔网线时通知上层重建连接。 */
+    this.onChange = null;
   }
 
   refresh() {
@@ -156,7 +180,17 @@ export class NetworkMonitor {
       .then(() => this.detect())
       .catch(() => null)
       .then((value) => {
-        if (value) this.value = value;
+        if (value) {
+          const previous = this.value;
+          const before = this.finger;
+          const next = String(this.fingerprint(value) || "");
+          this.value = value;
+          this.finger = next;
+          // 第一次识别只记指纹，不算"网络变化"，否则程序一启动就会白重连一次。
+          if (previous && before && next && before !== next) {
+            try { this.onChange?.(value, previous); } catch {}
+          }
+        }
         this.pending = null;
         return this.value;
       });
