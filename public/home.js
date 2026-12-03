@@ -26,6 +26,9 @@ const state = {
   // 连接成功那一刻（后端 connectedSince）；「已加速」每秒按它重算。
   connectedSince: 0,
   latencyHistory: [],
+  // 首屏状态：loading 时骨架占位，error 时给重试入口，避免接口慢/挂掉时看到一片空白。
+  loading: true,
+  loadError: "",
 };
 
 const formatMs = (value) => formatLatency(value);
@@ -119,8 +122,19 @@ function renderGames() {
   const railCount = $("#railCount");
   if (railCount) railCount.textContent = String(counts.installed);
   const empty = $("#libraryEmpty");
-  empty.hidden = games.length > 0;
-  if (!games.length) empty.textContent = state.games.length ? "没有匹配的游戏" : "还没有检测到已安装的游戏";
+  empty.hidden = games.length > 0 || state.loading;
+  if (!games.length && !state.loading) {
+    empty.textContent = state.loadError
+      ? "无法连接本地服务：" + state.loadError
+      : state.games.length ? "没有匹配的游戏" : "还没有检测到已安装的游戏";
+    empty.classList.toggle("retry", Boolean(state.loadError));
+  }
+  // 首屏加载时给个骨架，别让左栏先空着再"啪"地跳出列表。
+  grid.classList.toggle("skeleton", state.loading);
+  if (state.loading && grid.dataset.signature !== "loading") {
+    grid.dataset.signature = "loading";
+    grid.innerHTML = Array.from({ length: 4 }, () => '<div class="rail-skeleton"><span></span></div>').join("");
+  }
   // 只在内容真的变化时重建：2.5 秒一次的轮询不该打断悬停/点击和图标加载。
   const signature = [
     games.map((game) => game.id).join(","),
@@ -582,9 +596,24 @@ async function boot() {
   bind();
   try {
     await loadAll();
+    state.loading = false;
+    state.loadError = "";
   } catch (error) {
+    state.loading = false;
+    state.loadError = error.message || String(error);
     toast("无法连接本地服务：" + error.message);
   }
+  render();
+  // 本地后端没起来时，用户重试一下就能恢复，不必重启程序。
+  $("#libraryEmpty")?.addEventListener("click", async () => {
+    if (!state.loadError) return;
+    state.loading = true;
+    state.loadError = "";
+    render();
+    try { await loadAll(); state.loadError = ""; } catch (error) { state.loadError = error.message || String(error); }
+    state.loading = false;
+    render();
+  });
   const poll = async () => {
     try { await refreshStatus(); } catch {}
     window.setTimeout(poll, 2500);

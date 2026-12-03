@@ -410,6 +410,15 @@ button, input { font-family: inherit; }
 .install-badge { margin-left: auto; flex: none; padding: 2px 6px; border-radius: 999px; background: #f2f4f7; color: var(--dim); font-size: 9.5px; white-space: nowrap; }
 .install-badge.ok { background: var(--green-soft); color: var(--green); }
 .library-empty { padding: 30px 0; text-align: center; color: var(--dim); font-size: 12px; }
+/* 首屏骨架：接口回来之前先占位，避免左栏空白再突然跳出列表 */
+.biu-rail-list.skeleton { gap: 10px; pointer-events: none; }
+.rail-skeleton { display: flex; align-items: center; gap: 10px; height: 54px; padding: 0 10px; border-radius: 12px; background: #f5f6f8; }
+.rail-skeleton span { width: 34px; height: 34px; border-radius: 10px; background: linear-gradient(90deg, #eceef2 25%, #f4f5f7 37%, #eceef2 63%); background-size: 400% 100%; animation: rail-shimmer 1.4s ease infinite; }
+@keyframes rail-shimmer { 0% { background-position: 100% 50%; } 100% { background-position: 0 50%; } }
+@media (prefers-reduced-motion: reduce) { .rail-skeleton span { animation: none; } }
+/* 连不上本地服务时给个可点击的重试入口，而不是一句死文案 */
+.library-empty.retry { color: var(--accent); cursor: pointer; }
+.library-empty.retry:hover { text-decoration: underline; }
 
 
 /* ---------- global proxy ---------- */

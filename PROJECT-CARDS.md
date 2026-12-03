@@ -1,4 +1,4 @@
-<!-- deep-ptc:project-cards v1 next=R1,F29,Q1,T11 -->
+<!-- deep-ptc:project-cards v1 next=R1,F29,Q1,T12 -->
 # Project cards
 
 > Maintained by Deep PTC in DeepSeek Harness: edit in a Deep PTC conversation, view 特点卡片 / Project cards.
@@ -38,7 +38,7 @@
 
 
 ## Completed tasks / 已完成任务
-<!-- card id=tasks kind=tasks rev=15 updated=2026-12-03T11:30:18.162Z -->
+<!-- card id=tasks kind=tasks rev=16 updated=2026-12-03T12:28:13.873Z -->
 - **T1** [done] 修复电脑端打开程序不能直接加速的问题 — 修复电脑端打开程序不能直接加速、手机端后台不自动选路、通知栏不更新节点三项，预览与真机验证通过 (12/01)
 - **T2** [done] 修复电脑端不能选择节点的 bug — 修复电脑端测速未完成（预热）时无法选择节点：节点按钮不再被 warming 禁用，游戏页/加速页/代理页均可选，锁定与解锁规则不变 (12/01)
 - **T3** [done] 打包新的电脑端与手机端客户端，更新版本号并推送 release — 发布 v0.4.2：版本号升至 0.4.2，Windows 安装包与 Android APK 本地构建通过，tag 推送后 CI 构建并发布 GitHub Release（5 个产物全部上传） (12/01)
@@ -49,3 +49,4 @@
 - **T8** [done] 打包新一版客户端：电脑端（Windows 安装包）与手机端（Android APK）都要重新构建。 — 发布 v0.5.0：版本号升至 0.5.0（两端一致），Windows 安装包与 APK 本地构建通过，tag v0.5.0 推送后 CI 发布 GitHub Release，5 个产物上传齐全 (12/01)
 - **T9** [done] 提交并构建新版本：连接自愈、游戏进程识别、磁贴启动提示三项改动提交为 2d19f1d，版本升至 0.6.0，tag v0.6.0 推送后 CI 构建成功，Release 上传 5 个产物（Windows 安装包 140.65 MB、APK 30.05 MB、latest.yml、blockmap、android-latest.json）；CI 的 APK 已装到真机确认 versionName=0.6.0。本地 electron-builder 打包因 Electron 包下载为 0 字节失败，Windows 安装包由 CI 产出。
 - **T10** [done] 优化连接的稳定性（电脑端与手机端加速连接） — 三项优化已提交并发布 v0.6.0，CI 构建成功、Release 产物齐全，APK 已装真机验证 (12/03)
+- **T11** [done] 优化 xf-jsQ 项目：优先解决「加载慢」，再依次推进稳定性与性能、代码结构、工程交付、界面体验四个方向。 — 加载提速、代码结构拆分、CI 质量门禁与稳定性收尾全部完成：124 项单测通过，已提交 6 次并推送远端 efa31e7。 (12/03)
