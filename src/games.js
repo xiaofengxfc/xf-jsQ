@@ -6,6 +6,7 @@ import { browseForExecutable, launchDetached, steamInfo, steamLibraries } from "
 import { invalidateLocalGames, localGames, pickGameExecutable } from "./local-games.js";
 import { STEAM_DOMAINS } from "./steam-domains.js";
 import { exeIconDataUri } from "./game-icon.js";
+import { baseNameOf } from "./path-utils.js";
 
 const ROOT_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 // 内置清单是 build-catalog.mjs 生成的：种子（主流网游/手游）+ Steam 热销榜。
@@ -83,12 +84,14 @@ export function getGame(id, steamRoot = "") {
 }
 
 /** 识别到的 exe 就是最准的进程名：清单里没写进程名的游戏，装上以后也能按进程分流。 */
+export { baseNameOf } from "./path-utils.js";
+
 export function resolveProcesses(game, savedPaths = {}, detected = null) {
   const names = [...(game?.processes || []), ...(game?.exeNames || [])];
   const saved = savedPaths?.[game?.id];
-  if (saved) names.push(path.basename(String(saved)));
+  if (saved) names.push(baseNameOf(saved));
   const hit = detected || (game ? quickDetect(game, savedPaths) : null);
-  if (hit?.path) names.push(path.basename(hit.path));
+  if (hit?.path) names.push(baseNameOf(hit.path));
   return unique(names);
 }
 
@@ -174,7 +177,7 @@ export function registryKeywords(game) {
   if (!game) return [];
   const explicit = Array.isArray(game.keywords) ? game.keywords.filter(Boolean).map(String) : [];
   if (explicit.length) return explicit;
-  const hints = (game.pathHints || []).map((hint) => path.basename(String(hint)));
+  const hints = (game.pathHints || []).map((hint) => baseNameOf(String(hint)));
   return [game.name, ...hints].filter((item) => item && item.length >= 2);
 }
 
@@ -187,7 +190,7 @@ function findInRegistry(game) {
     const candidates = [item.InstallLocation];
     if (item.DisplayIcon) candidates.push(String(item.DisplayIcon).replace(/,\d+$/, "").replace(/^"|"$/g, ""));
     for (const candidate of candidates) {
-      const found = findExecutable(candidate, game.exeNames.length ? game.exeNames : [path.basename(String(item.DisplayIcon || ""))]);
+      const found = findExecutable(candidate, game.exeNames.length ? game.exeNames : [baseNameOf(String(item.DisplayIcon || ""))]);
       if (found) return { path: found, source: "registry" };
     }
   }
@@ -199,7 +202,7 @@ function findExecutable(directory, exeNames, maxDepth = 4) {
   const wanted = new Set(exeNames.map((name) => String(name).toLowerCase()).filter(Boolean));
   try {
     if (fs.statSync(directory).isFile()) {
-      return wanted.size === 0 || wanted.has(path.basename(directory).toLowerCase()) ? directory : null;
+      return wanted.size === 0 || wanted.has(baseNameOf(directory).toLowerCase()) ? directory : null;
     }
   } catch { return null; }
   const queue = [{ dir: directory, depth: 0 }];
@@ -300,7 +303,7 @@ function detectWith(game, savedPaths, indexes, options = {}) {
   }
   // 没有 appid 的国内网游：用清单里的目录线索去匹配本机扫描结果，避免同一个游戏
   // 既出现在清单里、又作为"本机游戏"重复出现一遍。
-  for (const hint of [...(game.steamFolders || []), ...(game.pathHints || []).map((item) => path.basename(String(item)))]) {
+  for (const hint of [...(game.steamFolders || []), ...(game.pathHints || []).map((item) => baseNameOf(String(item)))]) {
     const exePath = indexes.localByFolder?.get(String(hint).toLowerCase());
     if (exePath) return { path: exePath, source: "local" };
   }
@@ -340,7 +343,7 @@ function mergeLocalGames(catalog, scanned) {
     const folders = [item.folder, item.name].map((value) => String(value || "").toLowerCase());
     const target = catalog.find((game) => {
       if (game.steamAppId && item.appid && String(game.steamAppId) === String(item.appid)) return true;
-      const hints = [...(game.steamFolders || []), ...(game.pathHints || []).map((hint) => path.basename(String(hint)))];
+      const hints = [...(game.steamFolders || []), ...(game.pathHints || []).map((hint) => baseNameOf(String(hint)))];
       if (hints.some((hint) => folders.includes(String(hint).toLowerCase()))) return true;
       return game.detectedPath ? samePath(game.detectedPath, item.exePath) : false;
     });
@@ -453,7 +456,7 @@ export function detectAllGames(savedPaths = {}, options = {}) {
     claimedDirs.add(path.dirname(String(entry.detectedPath)).toLowerCase());
   }
   for (const game of GAMES) {
-    for (const hint of [...(game.steamFolders || []), ...(game.pathHints || []).map((item) => path.basename(String(item)))]) {
+    for (const hint of [...(game.steamFolders || []), ...(game.pathHints || []).map((item) => baseNameOf(String(item)))]) {
       claimedFolders.add(String(hint).toLowerCase());
     }
   }

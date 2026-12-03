@@ -3,6 +3,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { listSteamApps, steamLibraries } from "./steam.js";
+import { baseNameOf } from "./path-utils.js";
 
 const SKIP_DIRS = new Set([
   "steamworks shared",
@@ -71,7 +72,7 @@ function hashOf(text) {
 /** 在游戏目录里挑最像游戏本体的可执行文件：跳过反作弊、安装器和运行库。 */
 export function pickGameExecutable(directory, hints = [], maxDepth = 3) {
   if (!directory) return null;
-  const wanted = [...hints, path.basename(directory)].map(normalize).filter(Boolean);
+  const wanted = [...hints, baseNameOf(directory)].map(normalize).filter(Boolean);
   const queue = [{ dir: directory, depth: 0 }];
   let best = null;
   while (queue.length) {
@@ -91,7 +92,7 @@ export function pickGameExecutable(directory, hints = [], maxDepth = 3) {
       let size = 0;
       try { size = fs.statSync(full).size; } catch { continue; }
       if (size < 64 * 1024) continue;
-      const base = normalize(path.basename(entry.name, ".exe"));
+      const base = normalize(String(entry.name).replace(/\.exe$/i, ""));
       let score = Math.log10(size) * 4 - current.depth * 3;
       if (wanted.some((item) => item && (base.includes(item) || item.includes(base)))) score += 40;
       if (!best || score > best.score) best = { path: full, score };
@@ -118,7 +119,7 @@ export function scanSteamGames({ steamRoot = "" } = {}) {
       folder: app.installdir,
       dir: app.dir,
       exePath,
-      exeName: path.basename(exePath),
+      exeName: baseNameOf(exePath),
       source: "steam",
       registered: true,
     });
@@ -144,7 +145,7 @@ export function scanSteamGames({ steamRoot = "" } = {}) {
         folder: entry.name,
         dir,
         exePath,
-        exeName: path.basename(exePath),
+        exeName: baseNameOf(exePath),
         source: "steam-folder",
         registered: false,
       });

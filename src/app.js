@@ -15,6 +15,7 @@ import { GAMES, catalogEntry, detectGame, detectInstalled, gameBrowseFilter, gam
 import { NetworkMonitor } from "./network.js";
 import { appendWithRotation } from "./log-rotate.js";
 import { snapshotProcesses, findGameProcess } from "./processes.js";
+import { baseNameOf } from "./path-utils.js";
 
 const APP_VERSION = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, "package.json"), "utf8")).version;
 const DATA_DIR = process.env.XF_DATA_DIR ? path.resolve(process.env.XF_DATA_DIR) : path.join(PROJECT_ROOT, "data");
@@ -811,7 +812,7 @@ export class AcceleratorApp {
       ...(profile?.processes || []),
       ...(game?.processes || []),
       ...(game?.exeNames || []),
-    ].map((name) => path.basename(String(name))).filter(Boolean))];
+    ].map((name) => baseNameOf(String(name))).filter(Boolean))];
     const dirs = profile?.dirs || [];
     if (!processes.length && !dirs.length) return false;
     const now = Date.now();

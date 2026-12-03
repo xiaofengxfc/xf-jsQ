@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
+import { baseNameOf } from "./path-utils.js";
 
 function regQuery(key, value) {
   const result = spawnSync("reg", ["query", key, "/v", value], { encoding: "utf8", windowsHide: true, timeout: 15000 });
@@ -187,7 +188,7 @@ export function findSteamApp(game, customPath = "", apps = null) {
   const list = Array.isArray(apps) ? apps : listSteamApps(customPath);
   const wanted = [
     ...(game.steamFolders || []),
-    ...(game.pathHints || []).map((hint) => path.basename(String(hint))),
+    ...(game.pathHints || []).map((hint) => baseNameOf(String(hint))),
   ].map((item) => String(item).trim().toLowerCase()).filter(Boolean);
   const name = String(game.name || "").trim().toLowerCase();
   let best = null;
