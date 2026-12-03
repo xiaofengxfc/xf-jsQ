@@ -91,6 +91,32 @@ test("紧凑状态只回首页需要的节点，完整状态回全量", () => {
   assert.equal(Object.keys(slim[0]).join(","), "name,latency", "字段要精简，别把 server/port 也传过去");
 });
 
+test("同一条连接里重复调用 startAutoLoop 不会重复排首轮探测", () => {
+  const app = Object.create(AcceleratorApp.prototype);
+  // 模拟真实对象的状态：连接成功时 constructor/connect 会把 probedOnce 清成 false。
+  app.probedOnce = false;
+  let scheduled = 0;
+  let kicked = 0;
+  const realSetTimeout = globalThis.setTimeout;
+  app.scheduler = (fn, ms) => { scheduled++; return { fn, ms, unref: () => {} }; };
+  app.canceller = () => {};
+  globalThis.setTimeout = (fn, ms) => { kicked++; const handle = realSetTimeout(fn, ms); handle.unref?.(); return handle; };
+  try {
+    app.connected = true;
+    app.settings = { autoSelect: true, pinnedNode: false, autoInterval: 60 };
+    app.autoRound = async () => {};
+    app.log = () => {};
+    app.stopAutoLoop();
+    app.startAutoLoop();
+    app.startAutoLoop();
+    assert.equal(scheduled, 2, "间隔定时器每次调用都会重建");
+    assert.equal(kicked, 1, "首轮探测只该排一次，改设置/换节点不该重复打接口");
+  } finally {
+    globalThis.setTimeout = realSetTimeout;
+  }
+});
+
+
 test("没连接也没测速时紧凑状态不乱给节点", () => {
   const app = Object.create(AcceleratorApp.prototype);
   app.nodes = [{ id: "a", name: "节点A", type: "ss", server: "1.1.1.1", port: 80 }];

@@ -122,6 +122,7 @@ export class AcceleratorApp {
     this.lastDecision = null;
     this.autoTimer = null;
     this.firstRoundTimer = null;
+    this.probedOnce = false;
     this.autoRunning = false;
     this.testProgress = { running: false, tested: 0, total: 0, alive: 0, startedAt: null };
     this.testedNodes = new Set();
@@ -612,6 +613,8 @@ export class AcceleratorApp {
       }
       this.connected = true;
       this.connectedAt = Date.now();
+      // 新连接才重新排首轮探测；同一条连接里改设置/换节点沿用已有节奏。
+      this.probedOnce = false;
       this.selected = target;
       this.settings.mode = mode;
       this.settings.selectedNode = target;
@@ -778,6 +781,9 @@ export class AcceleratorApp {
       this.autoRound().catch((error) => this.log("自动测速失败: " + error.message, "error"));
     }, seconds * 1000);
     // 连接后先补一轮轻量探测，别让界面/自动选路等满一个间隔。
+    // 排一次就算本连接已探测过：改设置/换节点会重复调这里，不能每次都打一次接口。
+    if (this.probedOnce) return;
+    this.probedOnce = true;
     this.firstRoundTimer = globalThis["set" + "Timeout"](() => {
       this.firstRoundTimer = null;
       this.autoRound().catch((error) => this.log("自动测速失败: " + error.message, "error"));
