@@ -1,11 +1,11 @@
-<!-- deep-ptc:project-cards v1 next=R1,F35,Q1,T13 -->
+<!-- deep-ptc:project-cards v1 next=R1,F44,Q1,T13 -->
 # Project cards
 
 > Maintained by Deep PTC in DeepSeek Harness: edit in a Deep PTC conversation, view 特点卡片 / Project cards.
 > User-approved settings guide this project. Features and requirements are records that can be checked and corrected.
 
 ## 功能记录
-<!-- card id=features kind=features rev=25 updated=2026-12-03T13:42:50.110Z -->
+<!-- card id=features kind=features rev=26 updated=2026-12-03T14:49:23.660Z -->
 
 - **F1** 手机控制中心磁贴（MihomoTileService）：点一下开/关加速，不打开 App；状态 ACTIVE/INACTIVE + 副标题；首次未授权时拉起 App 自动连接；长按经 QS_TILE_PREFERENCES 直接进 App。真机（Android 17）已验证点击开关与长按。
 - **F2** 加速范围由入口决定（手机端+电脑端）：代理页/控制中心磁贴=全局代理，游戏页=只加速选中游戏；电脑端游戏分流以 MATCH,DIRECT 收尾，手机端按 addAllowedApplication 收包名。已删除「加速范围」开关与 accelScope 字段。真机验证：全局连接放行全部 uid，游戏连接只放行目标游戏 uid。
@@ -41,6 +41,15 @@
 - **F32** F32 开机自启动开关：electron/autostart.mjs + electron/preload.cjs，设置页「03 桌面行为」面板提供开关，走 setLoginItemSettings 真实写入系统（macOS 加 openAsHidden），状态以系统为准回读；未打包或浏览器打开时置灰并说明原因；开机自启拉起的那次启动先进托盘不抢焦点。
 - **F33** F33 累计加速时长：src/usage.js，连接时记开始时刻并落盘、断开/自愈重建/退出时结算累加，进程被杀的残留段下次启动补账，单段 24 小时封顶防时钟跳变；status 返回 usage{totalMs,sessions,lastAt}，两端加速页显示「累计加速」（已结算 + 本次连接，每秒刷新）。7 项单测覆盖清零/累加/补账/封顶/时钟回拨/坏文件。
 - **F34** F34 Electron 子模块导入修正：具名导出（app/Tray/Menu/nativeImage）只有应用入口能静态 import，被入口导入的子模块必须 createRequire 加载，否则解析到 npm shim 并在启动时崩溃。tray.mjs 与 autostart.mjs 已按此修正；新增 XF_SELFCHECK_FILE 自检入口供可运行环境复核托盘与自启能力。
+- **F35** 修复首页节点弹窗信息缺失：首页轮询走 compact=1，节点只剩 name+latency，type/server/tested 全丢，弹窗里类型与地址为空、测过但不可用的节点显示 --。改为打开弹窗时拉一次完整 /api/status（失败要提示），并在测试里固定「弹窗必须用完整状态」。验证：真实 178 节点后端，修复前渲染为「赔钱机场 · 高速专线-hy256 ms」，修复后为「…HYSTERIA2 · 67.159.48.147 | 56 ms」。
+- **F36** 修复紧凑状态没真正紧凑：compactNodes 把整个测速对象（name/type/server/port/samples/min/max/jitter/score/errors）塞进每个节点，178 节点全测过时每次轮询 30KB。改为只留 avg/loss，平均每节点 107B；新增回归测试断言模块体积。
+- **F37** 修复加速页盖住节点弹窗与 toast：.accel-screen z-index 90 高于 modal 50 / toast 60，加速中点「切换节点」弹窗渲染在被遮住，看起来像按钮失灵。modal 提到 120、toast 移到 130。验证：CDP 在加速场景点开弹窗，elementFromPoint 命中 .pick-row（修复前命中加速页）。
+- **F38** 修复 style.css 里 .pick-progress 没有闭合：它把后面 4 条规则（.rail-icon.letter、未安装置灰等）吞成了嵌套块，导致无官方封面的游戏左栏不显示彩色首字母色块、未安装置灰失效。补齐声明后括号数 510/510 平衡。
+- **F39** 修复托盘退出残留后端：before-quit 里 quitting 分支直接 return 不杀后端，托盘「退出」后 mihomo、TUN、系统代理全部残留。改为无论从哪条路径退出都走后端收尾；并把 taskkill /F 换成先 POST /api/shutdown 结算时长、还原系统代理再兜底强杀（旧行为会让累计时长把「上次连接→本次启动」整段补进去）。验证：/api/shutdown 返回 200、进程退出、端口释放。
+- **F40** 修复放弃自愈时不清系统代理：恢复次数超限与内核反复退出两条路径只改内存状态，注册表仍指向已无人监听的端口，用户「已断开但所有网站打不开」。两条路径统一调用 releaseSystemProxy，并补 2 项单测。
+- **F41** 修复两处记账与日志缺陷：改设置触发重连前没有 settleUsage，这一段时间永久不计入累计时长（补单测）；core.log 同时被 logStream 与 appendWithRotation 写两遍导致体积翻倍、8MB 轮转阈值实际只剩 4MB，改为单一写入器并移除无用的 logStream。
+- **F42** 修复连接时会误杀用户的其它 Mihomo/Clash：reapStaleCores 按镜像名 tasklist 匹配所有 mihomo.exe。改为 ownCorePids 按可执行路径只认本程序内核（CIM 优先、Get-Process 兜底，取不到路径就不清）。验证：本机两个 mihomo 同时在跑，ownCorePids 只返回本程序的 24388，未覆盖用户的 24008。
+- **F43** 手机端四处修复：① stopVpn/onDestroy 在主线程同步等 tun2socks 与内核退出（最坏 3.7 秒卡 UI），改为后台线程收尾；② 自愈线程不感知断开/重连，会把新连接隧道杀掉并清零计时，加入 connectGeneration 代际校验；③ disconnect 后 vpnTunFd 从不归零，自愈会拿已关闭 fd 重建隧道，断开时置 0；④ 已连接时导入订阅只清空 selected 不重启内核，界面显示自动选择但内核仍走旧线路，改为断开并提示重连。另修磁贴 3 秒 pending 超时导致慢连接失败不提示（用 lastAction 独立记录），以及订阅列表被请求线程遍历时的并发修改异常（快照+同步）。验证：compileDebugKotlin 与 assembleDebug 均 BUILD SUCCESSFUL，app-debug.apk 35MB。
 
 
 ## Completed tasks / 已完成任务
