@@ -31,6 +31,51 @@ function makeApp() {
   return app;
 }
 
+test("放弃自动恢复时要把系统代理还原，别留个没人监听的端口给系统", async () => {
+  const app = makeApp();
+  let released = 0;
+  app.releaseSystemProxy = () => { released += 1; };
+  app.settleUsage = () => {};
+  app.recoverCount = 5;
+  app.lastRecoverAt = Date.now();
+  app.settings.mode = "system";
+  // 恢复次数已经超限：这一轮直接放弃，不改动网络却留下系统代理
+  await app.recover("线路失效");
+  assert.equal(released, 1, "放弃恢复必须还原系统代理");
+  assert.equal(app.connected, false);
+  assert.match(String(app.lastError), /请手动重连/);
+});
+
+test("改设置重建内核前先结算时长，这一段不能丢", async () => {
+  const app = makeApp();
+  let settled = 0;
+  let connectedWith = null;
+  app.settleUsage = () => { settled += 1; };
+  app.writeJson = () => {};
+  app.log = () => {};
+  app.selector = { margin: 20, reset() {} };
+  app.startAutoLoop = () => {};
+  app.status = () => ({ ok: true });
+  app.connectedAt = 12345;
+  app.connect = async (options) => { connectedWith = options; return {}; };
+  // 只改一个需要重建内核的字段
+  await app.updateSettings({ mixedPort: 7891 });
+  assert.equal(settled, 1, "重建内核前必须把当前这一段结算掉，否则永久记账丢失");
+  assert.ok(connectedWith, "配置变更要触发一次重连");
+  app.settings.autoSelect = true;
+});
+
+test("内核反复退出到上限后同样还原系统代理", () => {
+  const app = makeApp();
+  let released = 0;
+  app.releaseSystemProxy = () => { released += 1; };
+  app.settleUsage = () => {};
+  app.coreRestarts = [Date.now() - 1000, Date.now() - 2000, Date.now() - 3000, Date.now() - 4000, Date.now() - 5000];
+  app.handleCoreExit({ code: 1 });
+  assert.equal(released, 1, "停止自动重启时不能把系统代理留在死端口上");
+  assert.equal(app.connected, false);
+});
+
 test("连续失败不到 3 次不触发恢复，达到 3 次才重建连接", async () => {
   const app = makeApp();
   let recoveries = 0;

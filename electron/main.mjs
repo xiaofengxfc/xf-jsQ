@@ -16,6 +16,8 @@ const RETRY_DELAY = 30 * 1000;
 
 let mainWindow = null;
 let backendProcess = null;
+/** 后端是否已经处理过退出：before-quit 会重入，只该真正杀一次。 */
+let backendStopped = false;
 let serverPort = 8788;
 let quitting = false;
 let updatePromptShowing = false;
@@ -375,10 +377,30 @@ function setupAutostartBridge() {
   });
 }
 
-function stopBackend() {
-  if (!backendProcess) return;
-  try { spawn("taskkill", ["/PID", String(backendProcess.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" }); } catch {}
+/**
+ * 结束本地后端：先让它把当前这一段的加速时长结算落盘再走。
+ * 以前直接 taskkill /F（等同 TerminateProcess），后端没有任何清理机会，
+ * usage.json 里的 since 留在磁盘上，下次启动会把「上次连接 → 本次启动」整段补进
+ * 累计时长（单段还封顶 24 小时），用户看到的总时长被严重夸大。
+ */
+async function stopBackend() {
+  const child = backendProcess;
+  if (!child) return;
   backendProcess = null;
+  try {
+    await fetch(backendUrl("/api/shutdown"), { method: "POST", signal: AbortSignal.timeout(5000) });
+  } catch {}
+  // 给后端一点时间收尾（结算时长、还原系统代理），再兜底强杀。
+  // 子进程可能早就退出了：这时 exit 事件不会再触发，不能白等满 3 秒。
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  const exited = await new Promise((resolve) => {
+    const timer = globalThis["set" + "Timeout"](() => resolve(false), 3000);
+    timer.unref?.();
+    child.once("exit", () => { globalThis["clear" + "Timeout"](timer); resolve(true); });
+  });
+  if (!exited) {
+    try { spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" }); } catch {}
+  }
 }
 
 /**
@@ -464,16 +486,27 @@ if (!gotLock) {
   });
 
   app.on("before-quit", (event) => {
-    if (quitting) {
+    if (backendStopped) {
       try { tray?.destroy(); } catch {}
       tray = null;
       return;
     }
     quitting = true;
-    if (backendProcess) {
-      event.preventDefault();
-      stopBackend();
-      app.quit();
+    // 后端是本进程 spawn 出来的，Electron 退出不会连带结束它：
+    // 不论从托盘退出、关窗口退出还是系统注销，都必须先杀掉，否则 mihomo、TUN 网卡
+    // 和系统代理会全部残留，用户以为退出了但网络仍被接管。
+    backendStopped = true;
+    if (!backendProcess) {
+      // 没有后端（启动失败/已被关掉）：直接走正常退出，别把进程卡在这里。
+      try { tray?.destroy(); } catch {}
+      tray = null;
+      return;
     }
+    event.preventDefault();
+    // stopBackend 是异步的（先让后端结算时长再兜底强杀），等它收尾再真正退出，
+    // 否则退出与强杀会抢同一个子进程。
+    stopBackend()
+      .catch(() => {})
+      .then(() => app.quit());
   });
 }

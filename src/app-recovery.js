@@ -1,7 +1,8 @@
 // 连接自愈：心跳检查、换线、救援测速、整体重建、内核退出与网络切换。
 // 从 app.js 拆出来，只保留连接生命周期所需的方法，便于单独阅读和测试。
 import { measureAll } from "./latency.js";
-import { SETTINGS_FILE, writeJson } from "./app-store.js";
+import { DATA_DIR, SETTINGS_FILE, writeJson } from "./app-store.js";
+import { clearSystemProxy } from "./systemproxy.js";
 
 // 挂到 AcceleratorApp.prototype 上，调用方式不变。
 export const recoveryMethods = {
@@ -26,6 +27,15 @@ recordLatency(name, delay) {
   });
   this.testedNodes.add(name);
   this.lastTestAt = new Date().toISOString();
+},
+
+/**
+ * 放弃自动恢复时把系统代理还原。
+ * 两条放弃路径（恢复次数超限、内核反复退出）都会调用它，
+ * 避免出现「界面显示已断开、但所有网站都打不开」的死端口。
+ */
+releaseSystemProxy() {
+  try { clearSystemProxy(DATA_DIR); } catch {}
 },
 
 async registerHealthFailure(reason) {
@@ -113,6 +123,10 @@ async recover(reason) {
     this.settleUsage();
     this.stopHealthLoop();
     this.stopAutoLoop();
+    // 放弃恢复时必须把系统代理还原：否则注册表仍指向一个已经没人监听的端口，
+    // 界面显示「未连接」，但浏览器和桌面应用所有请求都打不开。
+    this.releaseSystemProxy();
+    this.proxyCache = { at: 0, value: { enabled: false, server: "" } };
     return;
   }
   this.recovering = true;

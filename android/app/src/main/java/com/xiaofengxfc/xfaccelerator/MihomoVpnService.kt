@@ -216,8 +216,10 @@ class MihomoVpnService : VpnService() {
     }
 
     fun stopVpn(silent: Boolean = false) {
-        try { AppController.disconnect() } catch (_: Exception) {}
-        try { vpnInterface?.close() } catch (_: Exception) {}
+        // AppController.disconnect() 要等 tun2socks 与内核退出，最坏会同步阻塞约 3.7 秒。
+        // onStartCommand / onDestroy 都跑在主线程（也就是 WebView 的 UI 线程），
+        // 直接在这里等会让整个界面卡住、还可能 ANR：先把收尾丢到后台线程。
+        val closing = vpnInterface
         vpnInterface = null
         started = false
         lastNotificationText = ""
@@ -225,6 +227,10 @@ class MihomoVpnService : VpnService() {
         if (!silent) notifyState("disconnected", "已断开")
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
+        Thread {
+            try { AppController.disconnect() } catch (_: Exception) {}
+            try { closing?.close() } catch (_: Exception) {}
+        }.apply { isDaemon = true; name = "xf-stop-vpn" }.start()
     }
 
     override fun onRevoke() {
@@ -233,12 +239,16 @@ class MihomoVpnService : VpnService() {
     }
 
     override fun onDestroy() {
-        try { AppController.disconnect() } catch (_: Exception) {}
-        try { vpnInterface?.close() } catch (_: Exception) {}
+        // 同样是主线程：把「等子进程退出」的部分丢到后台，本方法立即返回。
+        val closing = vpnInterface
         vpnInterface = null
         started = false
         lastNotificationText = ""
         if (instance === this) instance = null
+        try { closing?.close() } catch (_: Exception) {}
+        Thread {
+            try { AppController.disconnect() } catch (_: Exception) {}
+        }.apply { isDaemon = true; name = "xf-destroy-vpn" }.start()
         super.onDestroy()
     }
 }

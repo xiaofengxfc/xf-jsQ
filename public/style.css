@@ -278,7 +278,9 @@ button, input { font-family: inherit; }
 .modal-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 50;
+  /* 必须高于全屏加速页（90）：加速页里点「切换节点」时弹窗要盖在它上面，
+     否则弹窗渲染在加速页底下，用户看不到也点不到，表现就是按钮失灵。 */
+  z-index: 120;
   display: grid;
   place-items: center;
   padding: 20px;
@@ -647,7 +649,8 @@ tr.dead .lat-bar { display: none; }
   position: fixed;
   right: 24px;
   bottom: 24px;
-  z-index: 60;
+  /* 同样要压在加速页（90）之上，否则加速中换线路的提示会被整页遮住。 */
+  z-index: 130;
   max-width: 420px;
   padding: 12px 16px;
   border: 1px solid #fecdca;
@@ -929,7 +932,9 @@ tr.dead .lat-bar { display: none; }
 
 /* 节点选择弹窗里的测速进度 */
 .pick-progress {
-
+  padding: 8px 12px; border-radius: 10px; margin-bottom: 2px;
+  background: var(--accent-soft); color: var(--accent); font-size: 12px; font-weight: 600;
+}
 
 /* ── 全部游戏库：未安装的游戏仍然列出来，但置灰；没有封面的用首字母色块 ── */
 .rail-icon.letter {

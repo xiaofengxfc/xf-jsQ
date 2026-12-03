@@ -149,7 +149,6 @@ export class MihomoCore {
     this.port = 9090;
     this.secret = "";
     this.logs = [];
-    this.logStream = null;
     this.startedAt = null;
     this.mode = null;
     this.configPath = null;
@@ -177,7 +176,8 @@ export class MihomoCore {
     this.logs.push(entry);
     if (this.logs.length > 600) this.logs.splice(0, this.logs.length - 600);
     // 内核原生日志很啰嗦（几小时就能到几十 MB）：超过上限就轮转，只留一份历史。
-    if (this.logStream) this.logStream.write("[" + entry.time + "] " + entry.line + "\n");
+    // 只用一个写入器：以前这里既写 logStream 又调 appendWithRotation，两个都追加同一个
+    // core.log，每条日志落两遍，体积翻倍、8MB 轮转阈值实际只剩 4MB。
     appendWithRotation(path.join(this.dataDir, "core.log"), "[" + entry.time + "] " + entry.line + "\n");
   }
 
@@ -229,7 +229,6 @@ export class MihomoCore {
     this.mode = options.mode || "system";
     this.configPath = path.join(this.dataDir, "config.yaml");
     fs.writeFileSync(this.configPath, YAML.stringify(config, { lineWidth: 0 }), "utf8");
-    this.logStream = fs.createWriteStream(path.join(this.dataDir, "core.log"), { flags: "a" });
     this.pushLog("启动内核: " + this.exe + " (mode=" + this.mode + ")");
     const child = spawn(this.exe, ["-d", this.dataDir, "-f", this.configPath], {
       cwd: PROJECT_ROOT,
@@ -246,10 +245,6 @@ export class MihomoCore {
       if (this.child === child) {
         this.child = null;
         this.startedAt = null;
-      }
-      if (this.logStream) {
-        this.logStream.end();
-        this.logStream = null;
       }
       // 主动断开/换线路时退出是预期行为；否则交给上层自动重启。
       if (!intentional) {
@@ -294,13 +289,38 @@ export class MihomoCore {
   }
 
   /**
+   * 本程序自己的 mihomo 进程号。
+   * 以前按镜像名（IMAGENAME eq mihomo.exe）匹配，会把用户另外装的 Mihomo/Clash 客户端
+   * 一起 taskkill /F 掉——那些进程恰好也叫 mihomo.exe。这里改成按可执行文件路径比对本程序
+   * 的 core 目录，只动自己拉起来的实例。
+   */
+  ownCorePids() {
+    const exe = String(this.exe || corePath() || "");
+    if (!exe) return [];
+    // 只认可执行路径与本程序内核一致的那个实例。
+    // 先用 CIM（拿得到完整路径，不受 Get-Process 取 Path 时权限不足的影响），
+    // 再退回 Get-Process；两条都拿不到路径就什么都不清——按名字清会把用户
+    // 另一个 Mihomo/Clash 客户端一起杀掉，残留内核则由端口冲突的自动换端口兜底。
+    const wanted = exe.replace(/'/g, "''");
+    const scripts = [
+      "Get-CimInstance Win32_Process -Filter \"Name='mihomo.exe'\" | Where-Object { $_.ExecutablePath -and $_.ExecutablePath -ieq '" + wanted + "' } | Select-Object -ExpandProperty ProcessId",
+      "Get-Process -Name mihomo -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path -ieq '" + wanted + "' } | Select-Object -ExpandProperty Id",
+    ];
+    for (const script of scripts) {
+      const result = spawnSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", script], { encoding: "utf8", windowsHide: true, timeout: 8000 });
+      const ids = String(result.stdout || "").split(/\r?\n/).map((line) => line.trim()).filter((line) => /^\d+$/.test(line));
+      if (ids.length) return ids;
+    }
+    return [];
+  }
+
+  /**
    * 结束上一次残留的内核进程（只动本程序使用的 mihomo）。
    * 用管理员权限启动过的旧内核，普通权限的 taskkill 会 Access denied：
    * 这时不能假装清理成功，要把进程号返回给上层，给出"请用管理员重启控制台"的提示。
    */
   async reapStaleCores() {
-    const result = spawnSync("tasklist", ["/FI", "IMAGENAME eq mihomo.exe", "/FO", "CSV", "/NH"], { encoding: "utf8", windowsHide: true, timeout: 8000 });
-    const pids = [...String(result.stdout || "").matchAll(/"(mihomo\.exe)","(\d+)"/gi)].map((m) => m[2]);
+    const pids = this.ownCorePids();
     const alive = pids.filter((pid) => String(this.child?.pid || "") !== pid);
     if (!alive.length) return [];
     this.pushLog("清理残留内核进程: " + alive.join(","), "info");
@@ -348,10 +368,6 @@ export class MihomoCore {
     this.child = null;
     this.startedAt = null;
     this.stopping = false;
-    if (this.logStream) {
-      this.logStream.end();
-      this.logStream = null;
-    }
   }
 
   async request(endpoint, options = {}) {

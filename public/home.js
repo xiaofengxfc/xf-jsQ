@@ -543,8 +543,21 @@ function bind() {
     $("#accelScreen").hidden = false;
     renderAccelScreen(state.status);
   });
-  const openNodePicker = () => {
-    renderNodePicker(state.status);
+  /**
+   * 打开节点弹窗：必须用「完整状态」渲染。
+   * 首页轮询走 compact=1，节点只剩 name + latency，type/server/tested 都没有，
+   * 直接拿它渲染会得到一列空的类型与地址，测过但不可用的节点也不会标「不可用」。
+   */
+  const openNodePicker = async () => {
+    let status = state.status;
+    try {
+      status = await api("/api/status");
+      state.status = status;
+    } catch (error) {
+      // 拉不到完整状态时别装作正常：节点行会缺类型/地址，要先告诉用户。
+      toast("读取节点列表失败：" + (error.message || error));
+    }
+    renderNodePicker(status);
     $("#nodeModal").hidden = false;
   };
   $("#openNodePicker").addEventListener("click", openNodePicker);

@@ -68,6 +68,12 @@ object AppController {
     @Volatile private var recovering = false
     @Volatile private var recoverCount = 0
     private var lastRecoverAt = 0L
+    /**
+     * 连接代际：每次连接/断开都 +1。
+     * 自愈线程是后台线程，跑完要几十秒，期间用户可能已经断开甚至重新连上；
+     * 线程靠这个计数判断自己是否还有效，过期就什么都不做地退出。
+     */
+    @Volatile private var connectGeneration = 0
     /** 网络变化回调：换 Wi-Fi / 移动网络时重建隧道。 */
     private var networkCallback: android.net.ConnectivityManager.NetworkCallback? = null
 
@@ -136,7 +142,11 @@ object AppController {
 
     fun subscriptionsJson(): JSONArray {
         val array = JSONArray()
-        for (entry in subscriptions) {
+        // 请求线程每 2 秒会调到这里，界面线程同时可能增删订阅：
+        // 直接遍历普通 ArrayList 会抛 ConcurrentModificationException（接口变成 HTTP 400，
+        // 界面又把这个错误吞掉，表现为状态静默少更新一轮）。先拍个快照再遍历。
+        val snapshot = synchronized(subscriptions) { ArrayList(subscriptions) }
+        for (entry in snapshot) {
             array.put(
                 JSONObject()
                     .put("id", entry.id)
@@ -314,13 +324,25 @@ object AppController {
                 format = result.format,
                 importedAt = result.importedAt
             )
-            if (index >= 0) subscriptions[index] = entry else subscriptions.add(entry)
+            // 与 subscriptionsJson 的快照互斥，避免请求线程读到半更新的列表。
+            synchronized(subscriptions) {
+                if (index >= 0) subscriptions[index] = entry else subscriptions.add(entry)
+            }
             rebuildNodes()
             latencies.clear()
+            // 已连接时不能只清空选中：内核还在跑旧配置、旧线路，
+            // 界面却显示「自动选择」，之后自动选路与手动选节点都会对不上而静默失败。
+            // 先把连接断开，让用户重连到新节点列表。
+            val wasConnected = connected
             selected = null
             prefs.selectedNode = ""
             prefs.subscriptionUrl = clean
             NodeStore.saveSubscriptions(appContext, subscriptions)
+            if (wasConnected) {
+                runCatching { disconnect() }
+                lastError = "订阅已更新，请重新连接"
+                log("订阅已更新，当前连接已断开，请重新连接", "info")
+            }
             startAutoLoop()
             log("订阅导入成功: " + result.nodes.size + " 个节点 (" + result.format + ")，当前共 " + subscriptions.size + " 个订阅 / " + nodes.size + " 个节点" + if (result.errors.isNotEmpty()) "，" + result.errors.size + " 条解析失败" else "")
             return statusJson()
@@ -336,7 +358,7 @@ object AppController {
     fun removeSubscription(id: Int): JSONObject {
         if (busy != null) throw IllegalStateException("有任务正在进行，请稍后")
         val target = subscriptions.firstOrNull { it.id == id } ?: throw IllegalArgumentException("订阅不存在")
-        subscriptions.remove(target)
+        synchronized(subscriptions) { subscriptions.remove(target) }
         rebuildNodes()
         latencies.clear()
         selected = null
@@ -537,6 +559,8 @@ object AppController {
 
     fun connectVpn(tunFd: Int, scope: String = "global") {
         setBusy("connect")
+        // 新连接开始：之前在跑的自愈线程一律作废。
+        connectGeneration += 1
         connecting = true
         activeScope = if (scope == "game") "game" else "global"
         lastError = null
@@ -657,11 +681,22 @@ object AppController {
         }
     }
 
+    /**
+     * 断开连接。加同步：现在是后台线程在收尾（stopVpn 与 onDestroy 各起一条），
+     * 两条线程同时进来会重复 kill/reap 同一个子进程，这里让它们串行。
+     */
+    @Synchronized
     fun disconnect() {
         try {
             stopTunnel()
             MihomoManager.stop()
         } finally {
+            // VPN 侧已经 close() 掉这条 fd，这里必须归零：
+            // 关闭后的 fd 号仍然 > 0，自愈若拿它当有效 fd 重建隧道，
+            // 轻则 tun2socks 起不来，重则读到系统复用给别的文件的 fd。
+            vpnTunFd = 0
+            // 让还在跑的自愈线程知道自己已经过期，别在断开后又把隧道建回来。
+            connectGeneration += 1
             connected = false
             connectedAt = 0L
             connecting = false
@@ -795,15 +830,32 @@ object AppController {
         lastError = "连接异常，正在自动恢复（" + reason + "）"
         log("连接异常，开始自动恢复: " + reason, "switch")
         Thread {
+            // 记下发起恢复时的连接代际：重建要几十秒，期间用户可能已经断开或重新连接，
+            // 那个线程必须自己放弃，否则会把新连接的隧道杀掉并把加速计时清零。
+            val generation = connectGeneration
+            val stale = { generation != connectGeneration }
             try {
                 val fd = vpnTunFd
                 if (fd <= 0) throw IllegalStateException("VPN 接口已失效")
                 stopTunnel()
+                if (stale()) {
+                    log("连接已被用户断开或重连，放弃本次自动恢复")
+                    return@Thread
+                }
                 runCatching { MihomoManager.stop() }
                 val config = MihomoConfig.build(nodes, prefs, 0, MihomoManager.newSecret(), prefs.testUrl)
                 MihomoManager.start(config, 0)
+                if (stale()) {
+                    log("连接已被用户断开或重连，放弃本次自动恢复")
+                    return@Thread
+                }
                 coreVersion = MihomoManager.version()
                 if (selected != null) runCatching { MihomoManager.select("GAME", selected!!) }
+                // 建隧道前最后确认一次：这一步之后就不该再被上一轮的断开覆盖。
+                if (stale()) {
+                    log("连接已被用户断开或重连，放弃本次自动恢复")
+                    return@Thread
+                }
                 startTunnel(fd)
                 connected = true
                 connectedAt = System.currentTimeMillis()

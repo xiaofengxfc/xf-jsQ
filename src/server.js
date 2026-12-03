@@ -178,6 +178,16 @@ export function createServer(app) {
         const body = await readBody(request);
         return sendJson(response, 200, { ok: true, data: await app.updateSettings(body) });
       }
+      if (request.method === "POST" && pathname === "/api/shutdown") {
+        // 桌面程序退出前先走这里：结算时长、还原系统代理、停内核，再让进程自己退出。
+        // 直接 taskkill /F 会让这些收尾全部跳过（累计时长虚高、系统代理残留）。
+        const done = (async () => {
+          try { await app.shutdown(); } catch {}
+          setImmediate(() => process.exit(0));
+        })();
+        await done;
+        return sendJson(response, 200, { ok: true, data: { stopping: true } });
+      }
       sendJson(response, 404, { ok: false, error: "接口不存在" });
     } catch (error) {
       sendJson(response, error.code === "ELEVATION_REQUIRED" ? 403 : 400, {

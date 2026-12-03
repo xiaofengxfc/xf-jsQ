@@ -286,10 +286,16 @@ export class AcceleratorApp {
   compactNodes() {
     const out = [];
     const seen = new Set();
+    // 紧凑模式里 latency 只留界面真正读的字段（avg / loss）。
+    // 之前把整个测速对象（name/type/server/port/samples/min/max/jitter/score/errors）
+    // 原样塞进来，178 个节点全测过时每次轮询要传 30KB，相当于没有紧凑化。
+    const slimLatency = (item) => (item && item.avg != null
+      ? { avg: item.avg, loss: item.loss ?? 0 }
+      : null);
     const push = (node) => {
       if (!node || seen.has(node.name)) return;
       seen.add(node.name);
-      out.push({ name: node.name, latency: this.latencies.get(node.name) || null });
+      out.push({ name: node.name, latency: slimLatency(this.latencies.get(node.name)) });
     };
     const selectedName = this.selected || (this.connected ? this.fastestNodeName() : null);
     if (selectedName) push(this.nodes.find((node) => node.name === selectedName) || { name: selectedName });
@@ -790,6 +796,9 @@ export class AcceleratorApp {
       if (needsRestart) {
         this.log("配置变更，正在重新连接内核");
         this.busy = null;
+        // 先结算当前这一段：connectOnce 会直接把 connectedAt 重置为新的连接时刻，
+        // 不结算的话「本次连接 → 改设置」这段时间既进不了 totalMs，也不会计入 sessions。
+        this.settleUsage();
         await this.connect({
           mode: this.settings.mode,
           node: this.selected || undefined,
@@ -981,6 +990,10 @@ export class AcceleratorApp {
       this.connected = false;
       this.settleUsage();
       this.stopHealthLoop();
+      this.stopAutoLoop();
+      // 和恢复次数超限一样：放弃自动恢复时要把系统代理还原，不能留个死端口给系统。
+      this.releaseSystemProxy();
+      this.proxyCache = { at: 0, value: { enabled: false, server: "" } };
       return;
     }
     this.coreRestarts.push(at);

@@ -91,6 +91,35 @@ test("紧凑状态只回首页需要的节点，完整状态回全量", () => {
   assert.equal(Object.keys(slim[0]).join(","), "name,latency", "字段要精简，别把 server/port 也传过去");
 });
 
+test("紧凑状态不把整个测速对象塞进节点：178 个节点全测过也只有几 KB", () => {
+  const app = Object.create(AcceleratorApp.prototype);
+  app.nodes = Array.from({ length: 178 }, (_, i) => ({ id: "n" + i, name: "🇭🇰 VLESS-优选-节点-" + i, type: "vless", server: "node" + i + ".example.com", port: 443 }));
+  // 模拟真实测速结果：整份对象带 name/type/server/port/samples/min/max/jitter/score/errors。
+  app.latencies = new Map(app.nodes.map((node, i) => [node.name, {
+    name: node.name, type: node.type, server: node.server, port: node.port, samples: 3,
+    entryMs: 40, min: 40 + i, avg: 50 + i, max: 90 + i, jitter: 5, loss: 0, score: 70 + i,
+    errors: [], sampledAt: "2026-12-03T14:00:00.000Z",
+  }]));
+  app.testedNodes = new Set(app.nodes.map((node) => node.name));
+  app.selected = app.nodes[0].name;
+  app.connected = true;
+  const slim = app.compactNodes();
+  assert.equal(slim.length, 178);
+  for (const node of slim) {
+    assert.equal(Object.keys(node.latency).sort().join(","), "avg,loss", "节点里的 latency 只留界面要用的 avg/loss");
+  }
+  // 每一条只该是「名字 + 两个数字」，不能被整个测速对象撑大：
+  // 以前每个节点的 latency 里还带 name/type/server/port/samples/min/max/jitter/score/errors，
+  // 178 个节点一轮要传 30KB（记录里是 1.6KB）。
+  const withFullLatency = 178 * Buffer.byteLength(JSON.stringify({
+    name: "🇭🇰 VLESS-优选-节点-0", type: "vless", server: "node0.example.com", port: 443,
+    samples: 3, entryMs: 40, min: 40, avg: 50, max: 90, jitter: 5, loss: 0, score: 70,
+    errors: [], sampledAt: "2026-12-03T14:00:00.000Z",
+  }));
+  const bytes = Buffer.byteLength(JSON.stringify({ nodes: slim }));
+  assert.ok(bytes < withFullLatency * 0.6, "紧凑节点体积应远小于带完整测速对象时，实际 " + bytes + "B vs " + withFullLatency + "B");
+});
+
 test("同一条连接里重复调用 startAutoLoop 不会重复排首轮探测", () => {
   const app = Object.create(AcceleratorApp.prototype);
   // 模拟真实对象的状态：连接成功时 constructor/connect 会把 probedOnce 清成 false。

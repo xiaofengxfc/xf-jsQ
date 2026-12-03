@@ -40,6 +40,13 @@ class MihomoTileService : TileService() {
     /** 每次操作递增，用来丢弃上一次操作遗留的超时回调。 */
     private var attempt = 0
 
+    /**
+     * 最近一次由磁贴发起的操作（connect / stop）。
+     * pending 只用来显示转圈，3 秒即清；结果广播可能几十秒后才到，
+     * 所以是否提示结果要看这个字段，不看 pending。
+     */
+    private var lastAction: String? = null
+
     private val handler = Handler(Looper.getMainLooper())
 
     private val stateReceiver = object : BroadcastReceiver() {
@@ -50,15 +57,17 @@ class MihomoTileService : TileService() {
                 MihomoVpnService.ACTION_STATE -> {
                     val state = intent.getStringExtra(MihomoVpnService.EXTRA_STATE)
                     val message = intent.getStringExtra(MihomoVpnService.EXTRA_MESSAGE)
-                    val wasPending = pending
+                    // 磁贴自己发起的操作才提示结果；后台/界面发起的广播不该刷屏。
+                    // 用 lastAction 而不是 pending：慢连接的结果要在转圈停掉之后才到。
+                    val action = lastAction
+                    lastAction = null
                     pending = null
                     attempt++
                     render()
-                    // 只有磁贴自己发起的操作才提示结果，别被后台的状态广播刷屏。
                     when (state) {
-                        "connected" -> if (wasPending == "connect") toast("加速已开启")
-                        "disconnected" -> if (wasPending == "stop") toast("已停止加速")
-                        "error" -> if (wasPending == "connect") {
+                        "connected" -> if (action == "connect") toast("加速已开启")
+                        "disconnected" -> if (action == "stop") toast("已停止加速")
+                        "error" -> if (action == "connect") {
                             toast("连接失败：" + (message ?: "未知原因").replace('\n', ' ').take(30))
                         }
                     }
@@ -171,6 +180,10 @@ class MihomoTileService : TileService() {
 
     private fun beginPending(kind: String) {
         pending = kind
+        // 记下「这次操作是磁贴发起的」：pending 只负责磁贴上的转圈状态，
+        // 3 秒后会为了不一直转圈而清掉；但内核慢的时候连接要几十秒，
+        // 结果广播到达时 pending 早已为 null，失败提示就被吞掉了。
+        lastAction = kind
         attempt++
         val mine = attempt
         render()
