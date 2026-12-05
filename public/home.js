@@ -21,6 +21,7 @@ const state = {
   category: "全部",
   busy: null,
   pendingAction: null,
+  pendingGameId: null,
   accelOpen: false,
   stopping: false,
   accelDismissed: false,
@@ -204,6 +205,12 @@ function updateAccelClock() {
   }
 }
 
+/** 加速页显隐统一走这里：顺便锁住底层页面的滚动。 */
+function setAccelScreen(open) {
+  $("#accelScreen").hidden = !open;
+  document.documentElement.classList.toggle("accel-open", Boolean(open));
+}
+
 function renderAccelScreen(status) {
   const screen = $("#accelScreen");
   if (!screen) return;
@@ -217,7 +224,7 @@ function renderAccelScreen(status) {
   state.wasConnected = connectedNow;
   const pill = $("#accelPill");
   if (!connectedNow) {
-    screen.hidden = true;
+    setAccelScreen(false);
     state.accelOpen = false;
     state.connectedSince = 0;
     // 断开就把计时归零：下次加速从新的连接时刻开始，不会先把上一轮的读数闪一下。
@@ -269,10 +276,10 @@ function renderAccelScreen(status) {
   updateAccelClock();
   if (state.stopping || state.accelDismissed) {
     state.accelOpen = false;
-    screen.hidden = true;
+    setAccelScreen(false);
   } else {
     state.accelOpen = true;
-    screen.hidden = false;
+    setAccelScreen(true);
   }
   if (pill) {
     pill.hidden = false;
@@ -333,6 +340,9 @@ function selectGameById(id) {
 
 function openPathModal(game, action) {
   state.pendingAction = action;
+  // 记住弹窗是为哪个游戏打开的：保存路径后要接着对同一个游戏加速/启动，
+  // 不能用左栏当时的高亮项（用户可能只是先点了别处）。
+  state.pendingGameId = game?.id || null;
   $("#pathTitle").textContent = "选择「" + game.name + "」的安装路径";
   $("#pathText").textContent = "没有找到游戏的可执行文件，请选择 .exe 文件后继续。";
   $("#gamePathInput").value = game.detectedPath || "";
@@ -343,6 +353,7 @@ function openPathModal(game, action) {
 function closePathModal() {
   $("#pathModal").hidden = true;
   state.pendingAction = null;
+  state.pendingGameId = null;
 }
 
 function applyPathResult(result) {
@@ -399,7 +410,7 @@ async function accelerate() {
     toast(game.name + " 加速已开启", true);
   });
   if (state.status?.connected) {
-    $("#accelScreen").hidden = false;
+    setAccelScreen(true);
     renderAccelScreen(state.status);
   }
 }
@@ -407,9 +418,11 @@ async function accelerate() {
 /**
  * 「开始游戏 / 打开游戏」：没加速时先按这个游戏建连（顺带把本地代理带起来），再启动游戏；
  * 已经加速（游戏分流或全局代理）就只启动游戏，不改当前加速范围（F2/F3）。
+ * targetId 用来指定要启动的游戏：加速页上的按钮必须启动「正在加速的那个」，
+ * 而不是左栏当前高亮的那一行（两者可以不一样）。
  */
-async function play() {
-  const game = selectedGame();
+async function play(targetId) {
+  const game = gameById(state.games, targetId) || selectedGame();
   if (!game) return;
   if (!game.installed || !game.detectedPath) {
     openPathModal(game, "play");
@@ -453,10 +466,11 @@ async function savePath() {
     const result = await api("/api/games/path", { id: game.id, path: value });
     applyPathResult(result);
     const action = state.pendingAction;
+    const targetId = state.pendingGameId || game.id;
     closePathModal();
     toast("游戏路径已保存", true);
     if (action === "accelerate") await accelerate();
-    if (action === "play") await play();
+    if (action === "play") await play(targetId);
   } catch (error) {
     toast(error.message || String(error));
   }
@@ -470,10 +484,11 @@ async function browsePath() {
     if (result.cancelled) return;
     applyPathResult(result);
     const action = state.pendingAction;
+    const targetId = state.pendingGameId || game.id;
     closePathModal();
     toast("游戏路径已保存", true);
     if (action === "accelerate") await accelerate();
-    if (action === "play") await play();
+    if (action === "play") await play(targetId);
   } catch (error) {
     toast(error.message || String(error));
   }
@@ -506,7 +521,7 @@ async function setMode(mode) {
 
 function bind() {
   const closeAccelScreen = () => {
-    $("#accelScreen").hidden = true;
+    setAccelScreen(false);
     state.accelOpen = false;
     state.accelDismissed = true;
   };
@@ -518,7 +533,7 @@ function bind() {
   $("#accelStop").addEventListener("click", async () => {
     state.stopping = true;
     state.accelOpen = false;
-    $("#accelScreen").hidden = true;
+    setAccelScreen(false);
     try {
       await api("/api/disconnect", {});
       toast("已结束加速", true);
@@ -527,20 +542,21 @@ function bind() {
     } finally {
       state.stopping = false;
       await refreshStatus();
-      $("#accelScreen").hidden = true;
+      setAccelScreen(false);
     }
   });
   $("#accelStartGame").addEventListener("click", async () => {
-    await play();
+    // 加速页显示的是「正在加速的游戏」，按钮必须启动它，不能跟着左栏选择走。
+    await play(acceleratingGameId(state.status));
     state.accelOpen = true;
-    $("#accelScreen").hidden = false;
+    setAccelScreen(true);
     renderAccelScreen(state.status);
   });
   $("#accelPill").addEventListener("click", () => {
     if (accelerateScope(state.status) !== "game") return;
     state.accelOpen = true;
     state.accelDismissed = false;
-    $("#accelScreen").hidden = false;
+    setAccelScreen(true);
     renderAccelScreen(state.status);
   });
   /**

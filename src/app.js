@@ -94,15 +94,20 @@ export class AcceleratorApp {
     fs.mkdirSync(DATA_DIR, { recursive: true });
     this.settings = upgradeSettings({ ...DEFAULT_SETTINGS, ...readJson(SETTINGS_FILE, {}) });
     const cached = readJson(NODES_FILE, null);
+    // 手动改坏/旧版本写坏的 nodes.json 不能让程序起不来：
+    // 只保留结构完整的订阅，全都不可用时按"还没导入订阅"继续启动。
+    const cachedSubscriptions = Array.isArray(cached?.subscriptions)
+      ? cached.subscriptions.filter((item) => item && typeof item === "object" && Array.isArray(item.nodes))
+      : [];
     // 兼容老数据：以前只存一个节点数组，升级后把它当成"订阅 1"继续用。
-    this.subscriptions = Array.isArray(cached?.subscriptions) && cached.subscriptions.length
-      ? cached.subscriptions
+    this.subscriptions = cachedSubscriptions.length
+      ? cachedSubscriptions
       : (Array.isArray(cached?.nodes) && cached.nodes.length
         ? [{
           id: 1,
           url: this.settings.subscriptionUrl || "",
           name: "订阅 1",
-          nodes: cached.nodes.map((node) => ({ ...node, proxy: { ...node.proxy, name: node.name } })),
+          nodes: cached.nodes.filter((node) => node && typeof node === "object").map((node) => ({ ...node, proxy: { ...node.proxy, name: node.name } })),
           format: cached?.subscription?.format || null,
           importedAt: cached?.subscription?.importedAt || null,
         }]
@@ -140,6 +145,7 @@ export class AcceleratorApp {
     this.lastDecision = null;
     this.autoTimer = null;
     this.firstRoundTimer = null;
+    this.coreExitTimer = null;
     this.probedOnce = false;
     this.autoRunning = false;
     this.testProgress = { running: false, tested: 0, total: 0, alive: 0, startedAt: null };
@@ -494,6 +500,8 @@ export class AcceleratorApp {
 
   async testNodes(names, options = {}) {
     if (!this.nodes.length) throw new Error("请先导入订阅");
+    // 手动测速不能和建连/导入订阅抢内核；后台测速（silent）由调用方自己保证。
+    if (!options.silent && this.busy && this.busy !== "test") throw new Error("有任务正在进行，请稍后");
     const targets = Array.isArray(names) && names.length
       ? this.nodes.filter((node) => names.includes(node.name))
       : this.nodes;
@@ -572,7 +580,9 @@ export class AcceleratorApp {
       throw error;
     } finally {
       this.testProgress = { ...this.testProgress, running: false, tested: measured.size, alive: aliveNames.size };
-      if (!options.silent) this.busy = null;
+      // 只在 busy 仍然是这一轮测速时才清：测速中途用户点了连接/断开，busy 已经换人，
+      // 这里无条件置空会把别人的互斥锁也一起解掉。
+      if (!options.silent && this.busy === "test") this.busy = null;
     }
   }
 
@@ -708,9 +718,12 @@ export class AcceleratorApp {
   }
 
   async disconnect() {
-    if (this.busy) throw new Error("有任务正在进行，请稍后");
+    // 手动测速期间也允许断开：不然用户点「停止加速」只会看到「有任务正在进行」，
+    // 得等着几十秒的测速跑完。测速侧的内核已被停掉，这一轮结果会被判作废。
+    if (this.busy && this.busy !== "test") throw new Error("有任务正在进行，请稍后");
     this.busy = "disconnect";
     try {
+      this.cancelCoreExitRestart();
       this.stopAutoLoop();
       this.cancelRecoverRetry();
       await this.core.stop();
@@ -1048,9 +1061,19 @@ export class AcceleratorApp {
     this.coreRestarts.push(at);
     this.log("内核意外退出 code=" + info?.code + "，正在自动重启", "error");
     // 退出回调发生在内核的 exit 事件里，等一拍再重建，避免和正在进行的 stop 抢端口。
-    globalThis["set" + "Timeout"](() => {
+    // 这个定时器要留着：用户在这 700ms 里断开/退出时得取消，否则会在退出后又把内核拉起来。
+    if (this.coreExitTimer) globalThis["clear" + "Timeout"](this.coreExitTimer);
+    this.coreExitTimer = globalThis["set" + "Timeout"](() => {
+      this.coreExitTimer = null;
+      if (!this.connected) return;
       this.recover("内核退出").catch(() => {});
     }, 700);
+  }
+
+  /** 取消排队中的内核重启（断开、退出时调用，避免退出后又被拉起来）。 */
+  cancelCoreExitRestart() {
+    if (this.coreExitTimer) globalThis["clear" + "Timeout"](this.coreExitTimer);
+    this.coreExitTimer = null;
   }
 
   /** 换 Wi-Fi / 拔网线 / 切热点：TUN 与节点连接都要重建。 */
@@ -1063,6 +1086,7 @@ export class AcceleratorApp {
   }
 
   async shutdown() {
+    this.cancelCoreExitRestart();
     this.stopAutoLoop();
     this.stopHealthLoop();
     this.cancelRecoverRetry();

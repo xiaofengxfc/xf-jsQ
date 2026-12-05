@@ -225,6 +225,14 @@ function updateAccelClock() {
   if (node.textContent !== text) node.textContent = text;
 }
 
+/** 加速页显隐统一走这里：顺便锁住底层页面的滚动（否则右缘会露出滚动条、滚轮穿透）。 */
+function setAccelScreen(open) {
+  const screen = $("#accelScreen");
+  if (!screen) return;
+  screen.hidden = !open;
+  document.documentElement.classList.toggle("accel-open", Boolean(open));
+}
+
 function renderAccelScreen(status) {
   const screen = $("#accelScreen");
   if (!screen) return;
@@ -237,7 +245,7 @@ function renderAccelScreen(status) {
   }
   state.wasConnected = connected;
   if (!connected) {
-    screen.hidden = true;
+    setAccelScreen(false);
     state.connectedSince = 0;
     // 断开就把计时归零：下次加速从新的连接时刻开始。
     const clock = $("#accelUptime");
@@ -253,9 +261,19 @@ function renderAccelScreen(status) {
   if (state.games.length === 0 && !state.scanning) scanGames();
   const game = pickedGameEntry();
   if (game) {
-    $("#accelIcon").innerHTML = game.icon
-      ? '<img src="' + escapeHtml(game.icon) + '" alt="" />'
-      : escapeHtml(game.short || game.name.slice(0, 1));
+    // 没有应用图标时用首字母色块：以前直接把 short（"原神"这种两个字）塞进 34px 的方框，
+    // 会被挤成两行；这里只取一个字，并补上颜色，跟列表里的占位块保持一套观感。
+    const icon = String(game.icon || "").trim();
+    if (icon) {
+      $("#accelIcon").className = "accel-head-icon";
+      $("#accelIcon").style.removeProperty("--tone");
+      $("#accelIcon").innerHTML = '<img src="' + escapeHtml(icon) + '" alt="" />';
+    } else {
+      const tone = /^#[0-9a-fA-F]{3,8}$/.test(String(game.tone || "")) ? game.tone : "#5b7cfa";
+      $("#accelIcon").className = "accel-head-icon letter";
+      $("#accelIcon").style.setProperty("--tone", tone);
+      $("#accelIcon").textContent = String(game.short || game.name || "?").trim().slice(0, 1);
+    }
     $("#accelGameName").textContent = game.name;
   }
   // 实时延迟 + 走势：每轮刷新记一个采样，折线只在有两点以上时才画。
@@ -282,9 +300,9 @@ function renderAccelScreen(status) {
   // 只有"还没展示过"时才自动打开；用户手动收起后保持关闭，避免反复横跳。
   if (!connected || state.stopping || state.accelDismissed) {
     state.accelScreenOpen = false;
-    screen.hidden = true;
+    setAccelScreen(false);
   } else if (!state.accelScreenOpen) {
-    screen.hidden = false;
+    setAccelScreen(true);
     state.accelScreenOpen = true;
   }
   if (state.nodeSheetOpen) renderNodeSheet(status);
@@ -486,7 +504,7 @@ function bind() {
   $("#openGithub").addEventListener("click", () => nativeAction("open:https://github.com/xiaofengxfc/xf-jsQ"));
   $$("#scanGames").forEach((button) => button.addEventListener("click", scanGames));
   $("#accelClose").addEventListener("click", () => {
-    $("#accelScreen").hidden = true;
+    setAccelScreen(false);
     state.accelScreenOpen = false;
     // 记住用户主动收起，轮询刷新时不要再自动弹出来。
     state.accelDismissed = true;
@@ -494,7 +512,7 @@ function bind() {
   $("#accelStop").addEventListener("click", () => {
     // 立即收起界面并进入"结束中"，避免断开过程中被状态轮询重新弹出来。
     state.stopping = true;
-    $("#accelScreen").hidden = true;
+    setAccelScreen(false);
     state.accelScreenOpen = false;
     nativeAction("disconnect");
     toast("正在结束加速…");

@@ -43,7 +43,10 @@ async function waitForHttp(port, timeoutMs) {
   while (Date.now() < deadline) {
     try {
       const response = await fetch("http://127.0.0.1:" + port + "/api/status", { signal: AbortSignal.timeout(1200) });
-      if (response.ok) return true;
+      // 端口通了不等于它就是我们的后端：/api/status 必须带上版本号才算认领，
+      // 否则别人占着这个端口时窗口会加载到一个陌生的服务上。
+      const payload = response.ok ? await response.json().catch(() => null) : null;
+      if (payload?.ok && payload?.data?.version) return true;
     } catch {}
     await new Promise((resolve) => setTimeout(resolve, 500));
   }
@@ -60,9 +63,7 @@ async function startBackend() {
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
     });
-    let exited = false;
     let stderr = "";
-    child.on("exit", () => { exited = true; });
     child.stderr.on("data", (chunk) => { stderr += String(chunk); });
     const ready = await waitForHttp(port, 6000);
     if (ready) {
@@ -71,9 +72,9 @@ async function startBackend() {
       child.stdout.on("data", () => {});
       return;
     }
-    exited = true;
     try { child.kill(); } catch {}
-    if (!exited && stderr) console.error("[backend]", stderr.slice(0, 500));
+    // 后端没起来时把它的报错打出来，否则用户只看到「启动失败」，日志里什么都没有。
+    if (stderr.trim()) console.error("[backend:" + port + "]", stderr.trim().slice(0, 500));
   }
   throw new Error("本地后端启动失败（8788-8790 端口均不可用）");
 }

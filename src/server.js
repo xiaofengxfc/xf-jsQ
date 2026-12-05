@@ -22,6 +22,29 @@ const MIME = {
   ".ico": "image/x-icon",
 };
 
+// 只监听本机不等于安全：浏览器里任意网页都能往 127.0.0.1 发请求（CSRF），
+// DNS rebinding 还能让攻击者域名解析到本机后读到 /api/status。两道闸：
+// 1) Host 必须是 IP 字面量或 localhost——rebinding 请求带的永远是攻击者域名；
+// 2) 带了 Origin 的请求，来源必须和 Host 同源（或本机）。
+function isLoopbackName(hostname) {
+  return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "::1" || hostname === "[::1]";
+}
+
+function isIpLiteral(hostname) {
+  return /^\d{1,3}(\.\d{1,3}){3}$/.test(hostname) || hostname.includes(":") || /^\[[0-9a-f:]+\]$/i.test(hostname);
+}
+
+export function rejectForeignRequest(request) {
+  const hostname = String(request.headers.host || "").replace(/:\d+$/, "").toLowerCase();
+  if (!hostname || (!isIpLiteral(hostname) && !isLoopbackName(hostname))) return "Host 不被允许";
+  const origin = request.headers.origin;
+  if (!origin) return null;
+  let parsed;
+  try { parsed = new URL(origin); } catch { return "Origin 不被允许"; }
+  const originHost = parsed.hostname.toLowerCase();
+  return originHost === hostname || isLoopbackName(originHost) ? null : "Origin 不被允许";
+}
+
 async function readBody(request) {
   const chunks = [];
   let size = 0;
@@ -92,6 +115,11 @@ export function createServer(app) {
     const pathname = url.pathname;
     if (!pathname.startsWith("/api/")) {
       serveStatic(request, response, pathname);
+      return;
+    }
+    const blocked = rejectForeignRequest(request);
+    if (blocked) {
+      sendJson(response, 403, { ok: false, error: blocked });
       return;
     }
     try {

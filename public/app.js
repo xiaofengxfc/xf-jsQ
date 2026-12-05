@@ -8,6 +8,8 @@ const state = {
   logsClearedAt: 0,
   logsKey: "",
   pendingMode: null,
+  // 用户动过订阅输入框之后，轮询不再拿已保存的链接覆盖它。
+  subUrlDirty: false,
 };
 
 function escapeHtml(value) {
@@ -134,8 +136,6 @@ function renderChrome() {
 
   // 设置页不再提供连接按钮：加速入口只有游戏页和代理页。
 
-  // 订阅链接是多条了，只有在输入框为空时才回填，避免不断覆盖用户正在输入的内容。
-  if (!$("#subUrl").value) $("#subUrl").value = status.settings.subscriptionUrl || "";
   const subMeta = $("#subMeta");
   if (status.subscription?.count) {
     subMeta.innerHTML = "已导入 <strong>" + status.subscription.count + "</strong> 个节点 · " + escapeHtml(status.subscription.format || "uri") + "<br>" + (status.subscription.importedAt ? formatTime(status.subscription.importedAt) + " 更新" : "");
@@ -170,7 +170,11 @@ function renderChrome() {
   if (document.activeElement !== $("#fullTestInterval")) $("#fullTestInterval").value = status.settings.fullTestInterval || 300;
   if (document.activeElement !== $("#switchMargin")) $("#switchMargin").value = status.settings.switchMargin;
   if (document.activeElement !== $("#testUrl")) $("#testUrl").value = status.settings.testUrl;
-  if (document.activeElement !== $("#subUrl")) $("#subUrl").value = status.settings.subscriptionUrl || "";
+  // 订阅链接输入框是「新增订阅」的入口，不是回显栏：2 秒一次的轮询只在用户没动过它时才回填，
+  // 否则粘贴进去的链接一失焦就被轮询按旧值覆盖掉（再点「添加订阅」就变成空值）。
+  if (!state.subUrlDirty && document.activeElement !== $("#subUrl")) {
+    $("#subUrl").value = status.settings.subscriptionUrl || "";
+  }
   if (document.activeElement !== $("#mixedPortInput")) $("#mixedPortInput").value = status.settings.mixedPort;
 
   const coreInfo = $("#coreInfo");
@@ -204,7 +208,14 @@ function renderNodes() {
   const body = $("#nodeBody");
   const empty = $("#emptyState");
   const hasAny = status.nodes.length > 0;
-  empty.classList.toggle("show", !hasAny);
+  // 有节点但搜索没命中时也要给提示：只留一个空表头，用户会以为节点全丢了。
+  const noMatch = hasAny && nodes.length === 0;
+  empty.classList.toggle("show", nodes.length === 0);
+  $("#emptyTitle").textContent = noMatch ? "没有匹配的节点" : "还没有节点";
+  $("#emptyText").textContent = noMatch
+    ? "换个关键词再搜，清空搜索框可以看全部 " + status.nodes.length + " 个节点。"
+    : "在左侧粘贴订阅链接，导入后即可测速并自动选择最快线路。";
+  $("#emptyImport").hidden = noMatch;
   body.innerHTML = "";
   const test = status.test || null;
   $("#nodeCount").textContent = status.nodes.length + " 个节点"
@@ -317,12 +328,15 @@ function bind() {
     if (!url) return toast("请先填写订阅链接");
     await withBusy("subscription", async () => {
       const sub = await api("/api/subscription", { url });
+      // 导入成功后清空输入框，并保持"用户已编辑"状态，免得下一次轮询把链接又填回来。
+      state.subUrlDirty = true;
       $("#subUrl").value = "";
       toast("订阅已添加，当前共 " + sub.count + " 个节点", true);
     });
     await refresh();
     await runTest(false);
   });
+  $("#subUrl").addEventListener("input", () => { state.subUrlDirty = true; });
 
   $("#testBtn").addEventListener("click", () => runTest(true));
 

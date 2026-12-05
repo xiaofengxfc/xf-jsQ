@@ -265,6 +265,8 @@ button { border: 0; }
 .accel-screen { position: fixed; inset: 0; z-index: 60; display: flex; flex-direction: column; gap: 10px; overflow: hidden;
   padding: calc(env(safe-area-inset-top, 0px) + 14px) 18px calc(env(safe-area-inset-bottom, 0px) + 14px);
   background: var(--bg); }
+/* 加速页盖满时锁住底层滚动，右缘不再露出页面滚动条。 */
+html.accel-open, html.accel-open body { overflow: hidden; }
 .accel-main { flex: 1; min-height: 0; display: flex; flex-direction: column; justify-content: center; gap: 10px; overflow-y: auto; }
 .accel-top { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; }
 .accel-back { width: 38px; height: 38px; flex: none; border: 1px solid var(--line); border-radius: 50%;
@@ -273,6 +275,7 @@ button { border: 0; }
 .accel-head-icon { display: grid; place-items: center; width: 34px; height: 34px; flex: none; overflow: hidden; border-radius: 10px;
   background: #fff; box-shadow: 0 4px 10px rgba(16,24,40,.14); }
 .accel-head-icon img { width: 100%; height: 100%; object-fit: cover; }
+.accel-head-icon.letter { background: var(--tone, #5b7cfa); color: #fff; font-size: 15px; font-weight: 750; }
 .accel-head strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 16px; font-weight: 700; }
 .accel-pill { display: inline-flex; align-items: center; gap: 6px; flex: none; padding: 6px 12px; border-radius: 999px;
   background: var(--green-soft); color: var(--green); font-size: 11.5px; font-weight: 600; }
@@ -284,6 +287,10 @@ button { border: 0; }
 .accel-engine i { font-style: normal; color: var(--accent); }
 .accel-meta { display: flex; justify-content: center; gap: 6px; color: var(--muted); font-size: 11.5px; }
 .accel-meta em { font-style: normal; opacity: .6; }
+/* 「累计加速」这一行以前没有样式：标签和数字挤在一起显示成「累计加速4 分钟」。 */
+.accel-total { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; padding: 0 2px; }
+.accel-total span { color: var(--muted); font-size: 11px; }
+.accel-total strong { font-size: 13px; font-weight: 650; }
 .accel-metrics { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; padding: 8px 0 2px; text-align: center; }
 .metric { display: flex; flex-direction: column; align-items: center; gap: 4px; min-width: 0; }
 .metric > span { color: var(--muted); font-size: 11px; }

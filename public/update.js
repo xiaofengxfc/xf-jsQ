@@ -84,7 +84,9 @@ function render() {
   progressWrap.hidden = true;
   downloadBtn.hidden = true;
   installBtn.hidden = true;
-  checkBtn.disabled = state.busy || stage === "checking" || stage === "downloading";
+  // 浏览器里没有 IPC，检查按钮只能是灰的：每次 render 都按同一规则算，
+  // 不然 boot 里禁用的按钮会被这里重新启用，看着能点、点了只弹一句提示。
+  checkBtn.disabled = !bridge || state.busy || stage === "checking" || stage === "downloading";
   $("#statusError").hidden = true;
 
   const statusText = $("#statusText");
