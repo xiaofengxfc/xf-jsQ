@@ -1,11 +1,11 @@
-<!-- deep-ptc:project-cards v1 next=R1,F47,Q1,T13 -->
+<!-- deep-ptc:project-cards v1 next=R1,F51,Q1,T14 -->
 # Project cards
 
 > Maintained by Deep PTC in DeepSeek Harness: edit in a Deep PTC conversation, view 特点卡片 / Project cards.
 > User-approved settings guide this project. Features and requirements are records that can be checked and corrected.
 
 ## 功能记录
-<!-- card id=features kind=features rev=27 updated=2026-12-03T16:03:35.690Z -->
+<!-- card id=features kind=features rev=28 updated=2026-12-05T10:10:00.000Z -->
 
 - **F1** 手机控制中心磁贴（MihomoTileService）：点一下开/关加速，不打开 App；状态 ACTIVE/INACTIVE + 副标题；首次未授权时拉起 App 自动连接；长按经 QS_TILE_PREFERENCES 直接进 App。真机（Android 17）已验证点击开关与长按。
 - **F2** 加速范围由入口决定（手机端+电脑端）：代理页/控制中心磁贴=全局代理，游戏页=只加速选中游戏；电脑端游戏分流以 MATCH,DIRECT 收尾，手机端按 addAllowedApplication 收包名。已删除「加速范围」开关与 accelScope 字段。真机验证：全局连接放行全部 uid，游戏连接只放行目标游戏 uid。
@@ -53,10 +53,14 @@
 - **F44** 修复内核退出后留下僵尸进程：NativeProcess.reap 只调一次 waitpid(WNOHANG)，刚发过 SIGTERM/SIGKILL 时子进程尚未退出，返回 0 就放弃，进程留成 Z 状态。改为返回 0 时短暂轮询直到真正回收；强杀路径补一轮等待；killOrphanCores 发 SIGTERM 后也逐个 reap。验证：真机 23049RAD8C 连续三轮连接/断开与磁贴停止，ps 均无 Z 状态进程、核心进程全部退出。
 - **F45** 真机验证 0.7.1（小米 23049RAD8C）：覆盖安装保留订阅与节点；首页连接后 tun0 建立、出口 IP 142.91.109.37 与界面节点一致、通知栏前台服务正常；连续 3 轮连接/断开无残留；磁贴点击写 XFTile 日志并提示「正在启动加速服务…」，连接 scope=global 生效、出口 IP 162.141.136.70；点磁贴停止时「正在停止加速服务…」「已停止加速」两条提示均出现（lastAction 独立于 3 秒 pending 生效）。
 - **F46** 版本升到 0.7.2：0.7.1 发版后在真机发现内核僵尸进程残留，修复后重新出包。
+- **F47** 修复电脑端打开全局代理后自己关闭：连接自愈的「网络指纹」把本机所有非回环 IPv4 都算进去，而 mihomo 的 TUN 网卡（名字默认是 Meta，地址落在 fake-ip 段 198.18.0.0/15）正好在连上加速时出现——于是每次连接都被判定成「换网」，自愈反复重建（每轮都重排一遍全量测速），十分钟内耗光 5 次额度后判定「多次自动恢复失败」，界面直接变成未连接、系统代理被还原，用户看到的就是打开全局代理后自己关掉。src/network.js 增加 isTunnelInterface/isTunnelAddress，网络指纹只认真实网卡的 IPv4（排除隧道网卡名 Meta/Meta N/mihomo/tun/utun、198.18.0.0/15 与 169.254.0.0/16），PowerShell 不可用时的网卡名兜底也排除隧道网卡。同时补两处：自愈重建失败不再把加速永久停在「已断开」（8 秒后按同一份参数重试一次，仍受自愈次数上限约束，断开/退出时清掉），连接稳定跑过两分钟把自愈额度还回去；代理页的圆圈在「已连接但不是全局」（游戏分流）时以前直接断开连接，现在改为切换为全局代理，按钮与说明文案同步标明「切换为全局」。验证：单元测试（隧道网卡上线/APIPA 地址不改变指纹、真实换网仍能识别、恢复失败排重试、成功不留定时器）；本机 Electron 启动真实后端无异常。真机 TUN 全局代理长时间连接待用户复核。
+- **F48** 修复打开加速/代理后网络卡顿、缓慢三处：① 刚连上就把 178 个节点的全量测速排上（连接前的 lastFullTestAt 可能已经过去十几分钟），用户点完加速的十几秒里网络被 12 路并发探测占满——connectOnce 记 fullTestNotBefore（连上后 90 秒静默期），shouldRunFullTest 新增 notBefore 判定；② 代理上正跑着下载/视频时后台全量测速照旧启动——新增 networkBusy（读内核 /connections 的 downloadTotal/uploadTotal，两次采样 700ms 算速率，≥300KB/s 视为忙，读不到按空闲处理），忙时跳过这一轮；③ TUN 网卡 MTU 写死 1500（mihomo 默认 9000），大包还要被代理协议再包一层导致二次分片——默认值与 config 兜底都改为 9000，老配置里的 1500（设置页没有 MTU 开关，只可能是旧默认值）用 upgradeSettings 升级。验证：调度单测（静默期内只探当前线路、有流量时不做全量、忙后仍会补测）、MTU 升级单测、真实后端启动无异常。
+- **F49** 电脑端「更新」页：新增 public/update.html + update.js 与导航「更新」（加速/代理/设置三页都加入口，src/server.js 支持 /update），页面显示当前版本、最新版本、上次检查时间、下载进度与更新日志；electron/main.mjs 增加 updateState 单一状态机（idle/checking/current/available/downloading/downloaded/error/unsupported）与 IPC 桥（xf:update-state/check/download/install/open-release/app-version），preload 暴露 window.xfDesktop.update；下载进度、检查结果由主进程主动推给页面，不靠轮询。浏览器里打开时降级为「只能看版本与发布页」。手动检查不再弹原生弹窗（结果就在页面上），自动检查仍弹窗且同版本不重复打扰；下载完成后的安装由用户点「退出并安装」触发。验证：Electron 真实 preload 渲染三种状态截图（available/downloading/downloaded）、代理页与首页导航回归截图、真实后端 /update 200。
+- **F50** 检测到新版本时的弹窗写明这个版本的更新日志：electron/update-notes.mjs（不依赖 electron 的纯模块）把 release notes 清洗成纯文本——去掉 markdown 标记、内嵌链接与 GitHub 自动生成行的「by @user in https://…/pull/N」附注、丢掉只剩链接的模板页脚，再按行拆成「小标题 + 条目」；弹窗正文改为「新版本 vX（发布于 Y）／安装包约 Z MB／更新日志 + 逐条」，标题写「发现新版本 vX」、正文写「v旧 → v新」。安装完成后重启的「更新完成」弹窗复用同一份清洗结果。验证：6 项单测（清洗、条目拆分、数组形态 releaseNotes、弹窗正文要素、空日志兜底、字节与日期格式化）。
 
 
 ## Completed tasks / 已完成任务
-<!-- card id=tasks kind=tasks rev=17 updated=2026-12-03T13:05:29.241Z -->
+<!-- card id=tasks kind=tasks rev=18 updated=2026-12-05T10:10:00.000Z -->
 - **T1** [done] 修复电脑端打开程序不能直接加速的问题 — 修复电脑端打开程序不能直接加速、手机端后台不自动选路、通知栏不更新节点三项，预览与真机验证通过 (12/01)
 - **T2** [done] 修复电脑端不能选择节点的 bug — 修复电脑端测速未完成（预热）时无法选择节点：节点按钮不再被 warming 禁用，游戏页/加速页/代理页均可选，锁定与解锁规则不变 (12/01)
 - **T3** [done] 打包新的电脑端与手机端客户端，更新版本号并推送 release — 发布 v0.4.2：版本号升至 0.4.2，Windows 安装包与 Android APK 本地构建通过，tag 推送后 CI 构建并发布 GitHub Release（5 个产物全部上传） (12/01)
@@ -69,3 +73,4 @@
 - **T10** [done] 优化连接的稳定性（电脑端与手机端加速连接） — 三项优化已提交并发布 v0.6.0，CI 构建成功、Release 产物齐全，APK 已装真机验证 (12/03)
 - **T11** [done] 优化 xf-jsQ 项目：优先解决「加载慢」，再依次推进稳定性与性能、代码结构、工程交付、界面体验四个方向。 — 加载提速、代码结构拆分、CI 质量门禁与稳定性收尾全部完成：124 项单测通过，已提交 6 次并推送远端 efa31e7。 (12/03)
 - **T12** [done] 发版：把上一轮优化打包成 0.6.1 并发布 GitHub Release，电脑端与手机端都出包。 — v0.6.1 已发布：首屏加载骨架与失败重试、跨平台路径修复；CI 四任务全绿，Release 五个产物齐全，127 项单测通过。 (12/03)
+- **T13** [done] 修复电脑端四个问题：打开全局代理会自己关闭、打开加速/代理后网络卡顿缓慢、没有检查更新页面、检测到更新后的弹窗要写下个版本的更新日志。 — 已全部完成：网络指纹不再把 TUN 网卡算成换网（修「全局代理自己关闭」）、连接后 90 秒静默期 + 有流量时不做后台全量测速 + TUN MTU 改回 mihomo 默认 9000（修卡顿缓慢）、新增电脑端「更新」页与 IPC 桥、更新弹窗按版本逐条列出更新日志；161 项单测与代码规范检查通过，Electron 真实 preload 渲染三种更新状态与代理页/首页导航回归截图通过。 (12/05)
