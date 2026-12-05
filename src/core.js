@@ -8,6 +8,29 @@ import { appendWithRotation } from "./log-rotate.js";
 export const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const CORE_VERSION = "1.19.34";
 
+/**
+ * 内核只在规则里出现 GEOIP 时才需要 geoip.metadb，但缺了/坏了它会直接 fatal 退出
+ * （Parse config error: can't download MMDB），测速和加速就一起用不了。
+ * 所以这里既要尽量下到，也要保证下不到时能降级继续。
+ */
+const GEOIP_FILE = "geoip.metadb";
+const GEOIP_MIN_BYTES = 1000000;
+const GEOIP_TIMEOUT_MS = 15000;
+const GEOIP_STAGGER_MS = 1500;
+const GEOIP_RETRY_MS = 5 * 60 * 1000;
+// 加速器自己的出口还没建立，GitHub 在国内基本连不上：国内能直连的镜像排在前面。
+const GEOIP_URLS = [
+  "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.metadb",
+  "https://gh-proxy.com/https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.metadb",
+  "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.metadb",
+  "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.metadb",
+];
+const MMDB_MARKER = Buffer.from("MaxMind.com", "latin1");
+
+export function isGeoRule(rule) {
+  return /^GEOIP,/i.test(String(rule || "").trim());
+}
+
 let adminCache = null;
 
 export function isAdmin() {
@@ -94,29 +117,117 @@ export async function ensureCore(log = () => {}) {
   return target;
 }
 
-export async function ensureGeoData(dataDir = path.join(PROJECT_ROOT, "data"), log = () => {}) {
-  const target = path.join(dataDir, "geoip.metadb");
+/** metadb/mmdb 的元数据标记在文件尾部：用它确认下来的是数据库，而不是镜像返回的错误页。 */
+function isGeoDatabase(buffer) {
+  if (!buffer || buffer.length < GEOIP_MIN_BYTES) return false;
+  const tail = buffer.length > 512 ? buffer.subarray(buffer.length - 512) : buffer;
+  return tail.includes(MMDB_MARKER);
+}
+
+/** 只读尾部 512 字节就能判断已有文件是不是好的，不必每次启动都把 8MB 读进内存。 */
+function geoFileLooksValid(file) {
   try {
-    if (fs.existsSync(target) && fs.statSync(target).size > 1000000) return target;
-  } catch {}
-  fs.mkdirSync(dataDir, { recursive: true });
-  const urls = [
-    "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.metadb",
-    "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.metadb",
-  ];
-  for (const url of urls) {
+    const size = fs.statSync(file).size;
+    if (size < GEOIP_MIN_BYTES) return false;
+    const length = Math.min(512, size);
+    const tail = Buffer.alloc(length);
+    const fd = fs.openSync(file, "r");
     try {
-      log("下载 GeoIP 数据库: " + url);
-      const response = await fetch(url, { signal: AbortSignal.timeout(180000) });
-      if (!response.ok) throw new Error("HTTP " + response.status);
-      fs.writeFileSync(target, Buffer.from(await response.arrayBuffer()));
-      log("GeoIP 数据库就绪");
-      return target;
-    } catch (error) {
-      log("GeoIP 下载失败: " + error.message);
+      fs.readSync(fd, tail, 0, length, size - length);
+    } finally {
+      fs.closeSync(fd);
     }
+    return tail.includes(MMDB_MARKER);
+  } catch {
+    return false;
   }
-  throw new Error("GeoIP 数据库下载失败，请手动下载 geoip.metadb 放到 data 目录");
+}
+
+async function fetchGeoDatabase(url, signal) {
+  const response = await fetch(url, { signal });
+  if (!response.ok) throw new Error("HTTP " + response.status);
+  const buffer = Buffer.from(await response.arrayBuffer());
+  if (!isGeoDatabase(buffer)) throw new Error("下载内容不是有效的 GeoIP 数据库");
+  return { url, buffer };
+}
+
+/**
+ * 错开启动镜像，谁先拿到有效文件用谁。
+ * 全部并发会让 4 个连接互相抢带宽（实测从 1.4 秒变成 11 秒）；
+ * 纯串行又会在被墙的镜像上白等。这里给每个镜像一个错开时间，前一个失败立刻补下一个。
+ */
+function downloadFirstGeo(urls, signal, onError) {
+  return new Promise((resolve, reject) => {
+    let launched = 0;
+    let failed = 0;
+    let done = false;
+    let timer = null;
+    const finish = (error, result) => {
+      if (done) return;
+      done = true;
+      if (timer) clearInterval(timer);
+      if (error) reject(error);
+      else resolve(result);
+    };
+    const launch = () => {
+      if (done || launched >= urls.length) return;
+      const url = urls[launched++];
+      fetchGeoDatabase(url, signal).then(
+        (result) => finish(null, result),
+        (error) => {
+          if (done) return;
+          onError(url, error);
+          failed += 1;
+          if (failed >= urls.length) finish(new Error("所有镜像都下载失败"));
+          else launch();
+        }
+      );
+    };
+    timer = setInterval(launch, GEOIP_STAGGER_MS);
+    launch();
+  });
+}
+/**
+ * 下载 GeoIP 数据库。失败会抛错，由调用方决定降级（见 MihomoCore.prepareGeoRules）。
+ * 以前这里串行试两个境外地址、各自等 3 分钟，一个慢镜像就能把"点加速"卡上几分钟，
+ * 最后还整体失败。
+ */
+export async function ensureGeoData(dataDir = path.join(PROJECT_ROOT, "data"), log = () => {}) {
+  const target = path.join(dataDir, GEOIP_FILE);
+  if (geoFileLooksValid(target)) return target;
+  if (fs.existsSync(target)) log("GeoIP 数据库文件不完整，重新下载");
+  fs.mkdirSync(dataDir, { recursive: true });
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), GEOIP_TIMEOUT_MS);
+  let picked = null;
+  try {
+    picked = await downloadFirstGeo(GEOIP_URLS, controller.signal, (url, error) => {
+      log("GeoIP 镜像不可用: " + url + "（" + (error.message || error.name) + "）");
+    });
+    log("下载 GeoIP 数据库: " + picked.url);
+  } catch {
+    throw new Error(controller.signal.aborted ? "镜像 " + Math.round(GEOIP_TIMEOUT_MS / 1000) + " 秒内都没有响应" : "所有镜像都下载失败");
+  } finally {
+    clearTimeout(timer);
+    controller.abort();
+  }
+  const part = target + ".part";
+  try {
+    // 先写 .part 再改名：直接写目标文件时，写一半失败会留下半个库，内核读它直接起不来。
+    fs.writeFileSync(part, picked.buffer);
+    try {
+      fs.renameSync(part, target);
+    } catch {
+      // Windows 上覆盖被内核占着的旧文件会失败，先删再改名。
+      fs.rmSync(target, { force: true });
+      fs.renameSync(part, target);
+    }
+  } catch (error) {
+    fs.rmSync(part, { force: true });
+    throw error;
+  }
+  log("GeoIP 数据库就绪");
+  return target;
 }
 
 export async function ensureWintun(log = () => {}) {
@@ -154,6 +265,8 @@ export class MihomoCore {
     this.configPath = null;
     /** 主动停止中：退出事件不能当成"内核崩溃"。 */
     this.stopping = false;
+    /** GeoIP 数据库下载失败后的冷却截止时间：期间直接按"不带国内直连分流"启动。 */
+    this.geoRetryAt = 0;
     /** 内核意外退出回调（上层据此自动重启）。 */
     this.onExit = null;
     fs.mkdirSync(this.dataDir, { recursive: true });
@@ -181,6 +294,35 @@ export class MihomoCore {
     appendWithRotation(path.join(this.dataDir, "core.log"), "[" + entry.time + "] " + entry.line + "\n");
   }
 
+  /**
+   * GEOIP 规则要不要留，取决于库到底拿不拿得到。
+   * 以前这里直接抛错，于是下载失败就整个连不上——用户看到的是"测速和加速都不能用"，
+   * 而实际上只有"国内直连分流"这一条规则依赖它。
+   */
+  async prepareGeoRules(config, options = {}) {
+    if (!Array.isArray(config.rules) || !config.rules.some(isGeoRule)) return;
+    if (options.geoDropped) {
+      this.dropGeoRules(config, "内核无法加载 GeoIP 数据库");
+      return;
+    }
+    if (this.geoRetryAt && Date.now() < this.geoRetryAt) {
+      this.dropGeoRules(config, "上次下载 GeoIP 数据库失败");
+      return;
+    }
+    try {
+      await ensureGeoData(this.dataDir, (line) => this.pushLog(line, "info"));
+      this.geoRetryAt = 0;
+    } catch (error) {
+      this.geoRetryAt = Date.now() + GEOIP_RETRY_MS;
+      this.dropGeoRules(config, "下载 GeoIP 数据库失败: " + error.message);
+    }
+  }
+
+  dropGeoRules(config, reason) {
+    config.rules = config.rules.filter((rule) => !isGeoRule(rule));
+    this.pushLog(reason + "，本次先不开国内直连分流，其余规则照常生效", "info");
+  }
+
   async start(config, options = {}) {
     if (!this.exe || !fs.existsSync(this.exe)) {
       this.exe = await ensureCore((line) => this.pushLog(line, "info"));
@@ -190,7 +332,7 @@ export class MihomoCore {
       error.code = "ELEVATION_REQUIRED";
       throw error;
     }
-    await ensureGeoData(this.dataDir, (line) => this.pushLog(line, "info"));
+    await this.prepareGeoRules(config, options);
     if (options.mode === "tun") await ensureWintun((line) => this.pushLog(line, "info"));
     await this.stop();
     // 上一次异常退出可能留下没被回收的内核进程：它占着端口，新内核就会绑定失败，
@@ -256,6 +398,16 @@ export class MihomoCore {
     } catch (error) {
       const tail = this.logs.slice(-8).map((item) => item.line).join(" | ");
       await this.stop();
+      // 库文件在、内核却说加载不了：说明这个文件本身是坏的（换过机器/下到一半）。
+      // 删掉它并按不带国内直连分流重来一次，否则这台机器会一直卡在"内核启动失败"。
+      const geoBroken = !options.geoDropped && Array.isArray(config.rules) && config.rules.some(isGeoRule)
+        && /geoip|mmdb/i.test(error.message + " " + tail);
+      if (geoBroken) {
+        fs.rmSync(path.join(this.dataDir, GEOIP_FILE), { force: true });
+        this.geoRetryAt = Date.now() + GEOIP_RETRY_MS;
+        this.pushLog("GeoIP 数据库无法被内核加载，已删除，重试一次", "info");
+        return this.start(config, { ...options, geoDropped: true });
+      }
       throw new Error("内核启动失败: " + error.message + (tail ? "（" + tail + "）" : ""));
     }
     this.pushLog("内核就绪，控制端口 127.0.0.1:" + this.port);
