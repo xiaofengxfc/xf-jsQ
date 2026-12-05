@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { rejectForeignRequest } from "../src/server.js";
+import { rejectForeignRequest, createServer } from "../src/server.js";
 
 const request = (headers) => ({ headers });
 
@@ -73,6 +73,27 @@ test("nodes.json 里结构完整的订阅照常加载", () => {
     assert.equal(app.nodes.length, 1);
     assert.equal(app.nodes[0].name, "HK-01");
   } finally {
+    app.network.stop();
+  }
+});
+
+test("还没导入订阅时打开 /api/config 只回 400，不会把服务打崩", async () => {
+  // 以前先写 200 响应头再生成配置，生成抛错后 catch 再写一次头，
+  // ERR_HTTP_HEADERS_SENT 会直接把整个进程带走（界面顺手点一下就能把加速器关掉）。
+  const app = startWith({ subscriptions: [] });
+  const server = createServer(app);
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+  try {
+    const first = await fetch("http://127.0.0.1:" + port + "/api/config");
+    assert.equal(first.status, 400, "没有节点时应该回 400 而不是崩溃");
+    const payload = await first.json();
+    assert.match(String(payload.error), /没有可用节点/);
+    // 服务还活着：再请求一次照常响应。
+    const second = await fetch("http://127.0.0.1:" + port + "/api/status");
+    assert.equal(second.status, 200);
+  } finally {
+    server.close();
     app.network.stop();
   }
 });

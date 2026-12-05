@@ -132,8 +132,11 @@ export function createServer(app) {
         return sendJson(response, 200, { ok: true, data: app.logs(Number(url.searchParams.get("limit")) || 300) });
       }
       if (request.method === "GET" && pathname === "/api/config") {
+        // 先把 YAML 生成出来再写响应头：还没导入订阅时 configPreview 会抛错，
+        // 先写 200 头再进 catch 就会二次写头，ERR_HTTP_HEADERS_SENT 直接把进程带走。
+        const yaml = app.configPreview();
         response.writeHead(200, { "Content-Type": "text/yaml; charset=utf-8", "Cache-Control": "no-store" });
-        return response.end(app.configPreview());
+        return response.end(yaml);
       }
       if (request.method === "GET" && pathname === "/api/subscriptions") {
         return sendJson(response, 200, { ok: true, data: app.subscriptionsInfo() });
@@ -160,11 +163,15 @@ export function createServer(app) {
         // 导致代理页其实按"游戏分流"建连，只是规则兜底成了全量代理。
         return sendJson(response, 200, {
           ok: true,
-          data: await app.connect({ mode: body.mode, node: body.node, gameId: body.gameId, profile: body.profile, global: body.global === true }),
+          data: await app.connect({ mode: body.mode, node: body.node, gameId: body.gameId, profile: body.profile, global: body.global === true, region: body.region }),
         });
       }
       if (request.method === "GET" && pathname === "/api/games") {
         return sendJson(response, 200, { ok: true, data: app.getGames() });
+      }
+      if (request.method === "GET" && pathname === "/api/games/regions") {
+        // 区服胶囊的数据：每个区服眼下有几条区内线路、哪个区服是直连。
+        return sendJson(response, 200, { ok: true, data: app.gameRegionOptions(url.searchParams.get("id") || "") });
       }
       if (request.method === "POST" && pathname === "/api/games/path") {
         const body = await readBody(request);
