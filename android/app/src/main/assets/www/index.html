@@ -106,6 +106,12 @@
         <div class="cat-bar" id="catBar"></div>
         <p class="biu-hint" id="scopeHint">在这里加速只影响选中的那个游戏，其它应用保持直连；需要整机加速请去「代理」页。</p>
 
+        <div class="region-bar" id="regionBar" hidden>
+          <span class="region-bar-label">区服</span>
+          <div class="region-chips" id="regionChips"></div>
+        </div>
+        <p class="region-hint" id="regionHint" hidden></p>
+
         <div class="game-list" id="gameList"></div>
         <div class="empty" id="gameEmpty">正在读取游戏库…</div>
       </section>
@@ -143,6 +149,7 @@
           </div>
           <div class="row"><span>mihomo 内核</span><strong id="coreText">--</strong></div>
           <div class="row"><span>本地端口</span><strong id="portText">7890</strong></div>
+          <div class="row"><span>游戏区服</span><strong id="settingsRegion">--</strong></div>
           <div class="row"><span>加速范围</span><strong id="scopeMode">未连接</strong></div>
           <div class="row"><span>延迟刷新</span><strong id="testedText">尚未测速</strong></div>
         </div>
@@ -190,6 +197,7 @@
     <div class="accel-main">
     <div class="accel-card">
       <div class="accel-engine"><i>⚡</i>XF 内核 · mihomo</div>
+      <div class="accel-region"><span>游戏区服</span><strong id="accelRegion">--</strong></div>
       <div class="accel-meta"><span id="accelNetwork">--</span><em>/</em><span id="accelUptime">00:00:00</span></div>
           <div class="accel-total"><span>累计加速</span><strong id="accelTotal">0 分钟</strong></div>
       <div class="accel-metrics">

@@ -15,6 +15,7 @@ import { GAMES, catalogEntry, detectGame, detectInstalled, gameBrowseFilter, gam
 import { NetworkMonitor } from "./network.js";
 import { appendWithRotation } from "./log-rotate.js";
 import { snapshotProcesses, findGameProcess } from "./processes.js";
+import { nodeRegion, gameRegionsFor, pickRegion, regionPlan } from "../shared/server-regions.js";
 import { baseNameOf } from "./path-utils.js";
 import { markSessionStart, readUsage, recoverDanglingSegment, settleSegment } from "./usage.js";
 
@@ -49,6 +50,8 @@ export const DEFAULT_SETTINGS = {
   tunMtu: 9000,
   urlTestInterval: 300,
   tolerance: 30,
+  // 每款游戏上次选过的区服（游戏 id → 区服 id）：切回这款游戏还按上次的服加速。
+  gameRegions: {},
 };
 
 /** 老版本把 TUN MTU 写死成 1500（mihomo 默认 9000）；设置页没有 MTU 开关，存着的 1500 就是旧默认值。 */
@@ -125,6 +128,11 @@ export class AcceleratorApp {
       : null;
     this.warming = false;
     this.activeGame = null;
+    // 本次连接的区服（{id,name,target}）与方案：node=只用区内节点，fallback=区内没节点，
+    // 只能借用现有节点（界面要提示），auto=没有区服概念的游戏，沿用全局测速。
+    this.activeRegion = null;
+    this.activeRegionMode = "";
+    this.activeRegionNodes = [];
     this.globalProxy = false;
     this.steamCache = null;
     this.gamesCache = null;
@@ -190,13 +198,13 @@ export class AcceleratorApp {
     try { appendWithRotation(APP_LOG, "[" + entry.time + "] [" + level + "] " + entry.line + "\n"); } catch {}
   }
 
-  buildConfig(mode = this.settings.mode, extraProcesses = [], profile = null, globalProxy = false) {
+  buildConfig(mode = this.settings.mode, extraProcesses = [], profile = null, globalProxy = false, regionNodes = []) {
     const gameProcesses = [...new Set([...(this.settings.gameProcesses || []), ...extraProcesses])];
     return buildMihomoConfig({
       nodes: this.nodes,
       mode,
       testUrl: this.settings.testUrl,
-      settings: { ...this.settings, gameProcesses, profile, globalProxy, secret: this.secret },
+      settings: { ...this.settings, gameProcesses, profile, globalProxy, regionNodes, secret: this.secret },
     });
   }
 
@@ -205,7 +213,7 @@ export class AcceleratorApp {
       nodes: this.nodes,
       mode: this.settings.mode,
       testUrl: this.settings.testUrl,
-      settings: { ...this.settings, secret: "***" },
+      settings: { ...this.settings, regionNodes: this.activeRegionNodes, secret: "***" },
     });
   }
 
@@ -261,6 +269,16 @@ export class AcceleratorApp {
       network: this.network.current(),
       selected: this.selected || (this.connected ? this.fastestNodeName() : null),
       activeGame: this.activeGame,
+      // 区服：界面据此显示「亚服 · 12 条区内线路」，区内没节点时提示不是本区线路。
+      region: this.activeRegion
+        ? {
+          id: this.activeRegion.id,
+          name: this.activeRegion.name,
+          target: this.activeRegion.target,
+          mode: this.activeRegionMode,
+          nodes: this.activeRegionNodes.length,
+        }
+        : null,
       globalProxy: this.globalProxy,
       mode: this.settings.mode,
       subscription: this.subscription,
@@ -271,6 +289,8 @@ export class AcceleratorApp {
         id: node.id, name: node.name, type: node.type, server: node.server, port: node.port,
         latency: this.latencies.get(node.name) || null,
         tested: this.testedNodes.has(node.name),
+        // 节点出口区域：节点选择弹窗按区服标注/排序，跨区节点不当成本区线路。
+        region: nodeRegion(node),
       })),
       nodeCount: this.nodes.length,
       test: {
@@ -352,18 +372,27 @@ export class AcceleratorApp {
     }
   }
 
+  /** 当前区服的候选节点名集合；没有区服约束（或区内没节点）时返回 null，表示全表可选。 */
+  regionPool() {
+    if (!this.activeRegion || this.activeRegionMode !== "node" || !this.activeRegionNodes.length) return null;
+    return new Set(this.activeRegionNodes);
+  }
+
   /** 恢复时优先选没被判定失效过的节点；全都失效就退回原本的顺序。 */
-  pickRecoveryNode(exclude = this.selected) {
-    const fresh = this.nodes
+  pickRecoveryNode(exclude = this.selected, pool = null) {
+    const nodes = pool && pool.length ? pool : this.nodes;
+    const fresh = nodes
       .map((node) => node.name)
       .filter((name) => name !== exclude && !this.deadNodes.has(name));
     if (fresh.length) return fresh[0];
-    return this.nodes.map((node) => node.name).find((name) => name !== exclude) || null;
+    return nodes.map((node) => node.name).find((name) => name !== exclude) || null;
   }
 
-  fastestNodeName() {
+  fastestNodeName(pool = null) {
+    const allowed = pool && pool.length ? new Set(pool.map((node) => node.name)) : null;
     let best = null;
     for (const [name, item] of this.latencies) {
+      if (allowed && !allowed.has(name)) continue;
       if (item?.avg == null) continue;
       if (!best || item.avg < best.avg) best = { name, avg: item.avg };
     }
@@ -587,8 +616,11 @@ export class AcceleratorApp {
   }
 
   async applyDecision(results) {
-    const decision = this.selector.update(results);
-    this.lastDecision = { ...decision, at: new Date().toISOString() };
+    // 按区服加速时只在区内节点里自动切换：跨区节点哪怕更快，也是把玩家送去了另一个洲。
+    const pool = this.regionPool();
+    const usable = pool ? results.filter((item) => pool.has(item.name)) : results;
+    const decision = this.selector.update(usable);
+    this.lastDecision = { ...decision, at: new Date().toISOString(), region: this.activeRegion?.id || null };
     if (decision.changed) {
       await this.core.select("GAME", decision.name);
       this.selected = decision.name;
@@ -614,7 +646,8 @@ export class AcceleratorApp {
         return await this.connectOnce(options);
       } catch (error) {
         lastError = error;
-        const fatal = error?.code === "ELEVATION_REQUIRED" || /请先导入订阅|没有可用节点|全部被内核拒绝/.test(String(error?.message || ""));
+        const fatal = error?.code === "ELEVATION_REQUIRED" || error?.code === "REGION_DIRECT"
+          || /请先导入订阅|没有可用节点|全部被内核拒绝/.test(String(error?.message || ""));
         if (fatal || attempt >= attempts - 1) break;
         this.log("连接失败，正在重试: " + error.message, "error");
         await new Promise((resolve) => globalThis["set" + "Timeout"](resolve, 900 * (attempt + 1)));
@@ -634,16 +667,35 @@ export class AcceleratorApp {
     const game = options.gameId ? getGame(options.gameId, this.settings.steamPath) : options.profile === "steam" ? getGame("steam", this.settings.steamPath) : null;
     const savedPaths = { ...(this.settings.gamePaths || {}) };
     if (this.settings.steamPath) savedPaths.steam = this.settings.gamePaths?.steam || this.settings.steamPath;
-    const profile = game ? gameProfile(game.id, this.settings.steamPath, savedPaths) : null;
+    // 区服必须先定下来：它既决定分流域名，也决定哪些节点算「本区线路」。
+    const regions = game ? gameRegionsFor(game.id, game) : [];
+    const savedRegionId = game ? this.settings.gameRegions?.[game.id] : "";
+    const region = pickRegion(regions, options.region || savedRegionId);
+    const plan = region ? regionPlan(region, this.nodes) : null;
+    // 国内区服 + 订阅里没有国内节点 = 直连最快。这不是连接失败：把国服流量绕去境外节点
+    // 才是梯子行为（ping 反而更高），所以直接告诉用户不需要加速，不要假装连上。
+    if (plan?.mode === "direct") {
+      this.busy = null;
+      this.log("区服「" + region.name + "」没有可用的国内节点，直连即可，本次不启用加速", "switch");
+      throw Object.assign(new Error("国服游戏直连最快：订阅里没有国内节点，无需加速"), { code: "REGION_DIRECT" });
+    }
+    const profile = game ? gameProfile(game.id, this.settings.steamPath, savedPaths, region) : null;
     const globalProxy = options.global === true;
     const previousGame = this.activeGame;
     const previousGlobal = this.globalProxy;
+    const previousRegion = this.activeRegion;
+    const previousRegionMode = this.activeRegionMode;
+    const previousRegionNodes = this.activeRegionNodes;
     this.activeGame = game ? { id: game.id, name: game.name } : null;
     this.globalProxy = globalProxy;
+    this.activeRegion = region ? { id: region.id, name: region.name, target: region.target } : null;
+    this.activeRegionMode = plan?.mode || "";
+    // 区内没节点时（fallback）不限制候选：区服照旧显示，但不能把节点池清空。
+    this.activeRegionNodes = plan?.mode === "node" ? plan.candidates : [];
     this.busy = "connect";
     this.lastError = null;
     try {
-      const config = this.buildConfig(mode, [], profile, globalProxy);
+      const config = this.buildConfig(mode, [], profile, globalProxy, this.activeRegionNodes);
       // 记住这次连接的配置：内核崩溃后要按同一份配置重建，而不是退回默认。
       this.lastConfig = config;
       this.lastMode = mode;
@@ -652,10 +704,14 @@ export class AcceleratorApp {
       await this.core.start(config, { mode });
       // 不要选 AUTO：内核的 url-test 组会对全部节点做健康检查，刚连上就和应用侧测速
       // 互抢连接（日志里表现为只测出 10 来個节点）。直接选一条具体线路，之后由应用测速切换。
-      const requested = options.node && this.nodes.some((node) => node.name === options.node) ? options.node : null;
-      const remembered = this.selected && this.nodes.some((node) => node.name === this.selected) ? this.selected : null;
+      // 按区服加速时候选池只有区内节点：区外节点再快也是绕路。
+      const pool = this.activeRegionNodes.length
+        ? this.nodes.filter((node) => this.activeRegionNodes.includes(node.name))
+        : this.nodes;
+      const requested = options.node && pool.some((node) => node.name === options.node) ? options.node : null;
+      const remembered = this.selected && pool.some((node) => node.name === this.selected) ? this.selected : null;
       // 没有指定节点时：先看实测最快的，再避开最近失效过的节点。
-      const target = requested || remembered || this.fastestNodeName() || this.pickRecoveryNode(null) || this.nodes[0].name;
+      const target = requested || remembered || this.fastestNodeName(pool) || this.pickRecoveryNode(null, pool) || pool[0]?.name || this.nodes[0].name;
       await this.core.select("GAME", target);
       // 内核可能因为端口占用换了端口，系统代理必须指向实际在用的那个。
       const actualMixedPort = this.core.mixedPort || Number(this.settings.mixedPort) || 7890;
@@ -678,16 +734,26 @@ export class AcceleratorApp {
       this.selected = target;
       this.settings.mode = mode;
       this.settings.selectedNode = target;
+      // 记住这款游戏用的是哪个区服：下次点加速不用再选。
+      if (region && this.activeGame) {
+        this.settings.gameRegions = { ...(this.settings.gameRegions || {}), [this.activeGame.id]: region.id };
+      }
       this.selector.reset();
       this.selector.current = target;
       writeJson(SETTINGS_FILE, this.settings);
       this.proxyCache = { at: 0, value: { enabled: false, server: "" } };
       this.log("已连接: 模式=" + mode + " 节点=" + target + "，本地端口 " + this.settings.mixedPort);
+      if (region) {
+        this.log(this.activeRegionMode === "fallback"
+          ? "区服「" + region.name + "」订阅里没有匹配节点，暂用 " + target + "（不是本区线路）"
+          : "区服「" + region.name + "」，区内节点 " + this.activeRegionNodes.length + " 条，当前 " + target, "switch");
+      }
       this.lastConnectOptions = {
         mode,
         node: target,
         gameId: this.activeGame?.id,
         global: globalProxy,
+        region: region?.id || "",
       };
       this.healthFailures = 0;
       this.nodeFailures = 0;
@@ -700,6 +766,9 @@ export class AcceleratorApp {
     } catch (error) {
       this.activeGame = previousGame;
       this.globalProxy = previousGlobal;
+      this.activeRegion = previousRegion;
+      this.activeRegionMode = previousRegionMode;
+      this.activeRegionNodes = previousRegionNodes;
       this.lastError = error.message;
       this.log("连接失败: " + error.message, "error");
       try { await this.core.stop(); } catch {}
@@ -734,6 +803,9 @@ export class AcceleratorApp {
       this.selected = null;
       this.activeGame = null;
       this.globalProxy = false;
+      this.activeRegion = null;
+      this.activeRegionMode = "";
+      this.activeRegionNodes = [];
       this.gameRunningCache = null;
       this.recovering = false;
       this.healthFailures = 0;
@@ -771,6 +843,11 @@ export class AcceleratorApp {
     this.selector.current = name;
     this.startAutoLoop();
     this.log("手动选择节点: " + name);
+    // 手动选到区外节点不拦着用户，但要说清楚代价：这条线路不经过本区服机房。
+    const pool = this.regionPool();
+    if (this.activeRegion && pool && !pool.has(name)) {
+      this.log("注意：" + name + " 不属于当前区服「" + this.activeRegion.name + "」，可能绕路", "switch");
+    }
     return this.status();
   }
 
@@ -837,6 +914,8 @@ export class AcceleratorApp {
           node: this.selected || undefined,
           gameId: this.activeGame?.id,
           global: this.globalProxy,
+          // 改设置也要保持区服：重启内核不该把亚服游戏悄悄换成别的服。
+          region: this.activeRegion?.id,
         });
       }
     }
@@ -963,7 +1042,11 @@ export class AcceleratorApp {
       return;
     }
     if (this.settings.autoSelect && !this.settings.pinnedNode) {
-      const known = this.nodes.map((node) => this.latencies.get(node.name)).filter((item) => item && item.avg !== null);
+      const pool = this.regionPool();
+      const known = this.nodes
+        .filter((node) => !pool || pool.has(node.name))
+        .map((node) => this.latencies.get(node.name))
+        .filter((item) => item && item.avg !== null);
       if (known.length) await this.applyDecision(known);
     }
   }

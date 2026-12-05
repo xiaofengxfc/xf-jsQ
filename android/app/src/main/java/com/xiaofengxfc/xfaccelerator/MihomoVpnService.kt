@@ -103,11 +103,11 @@ class MihomoVpnService : VpnService() {
     }
 
     private fun scopeLabel(scope: String): String {
-        return if (scope == "game") {
-            "仅加速 " + GameScanner.selected(this, AppController.prefs).size + " 个游戏"
-        } else {
-            "全局加速"
-        }
+        val region = AppController.activeRegion
+        if (scope != "game") return "全局加速"
+        val base = "仅加速 " + GameScanner.selected(this, AppController.prefs).size + " 个游戏"
+        // 通知栏写上区服：从控制中心就能看出现在加速的是亚服还是美服。
+        return if (region != null) base + " · " + region.name else base
     }
 
     /** 节点变化后刷新通知栏；文本没变就不打扰系统通知栏。 */

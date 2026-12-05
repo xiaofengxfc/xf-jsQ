@@ -837,6 +837,27 @@ tr.dead .lat-bar { display: none; }
 .biu-stage-path { display: flex; align-items: center; gap: 10px; margin: 14px 0 0; color: var(--dim); font-size: 11px; min-width: 0; }
 .biu-stage-path strong { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-family: var(--mono); font-size: 11.5px; font-weight: 500; }
 .biu-stage-path strong.missing { color: var(--amber); }
+/* 区服：胶囊一行放得下的就一行，放不下横向滚动 */
+.biu-regions { display: flex; align-items: center; gap: 10px; margin-top: 12px; min-width: 0; }
+.biu-regions[hidden] { display: none; }
+.biu-regions-label { flex: none; color: var(--dim); font-size: 10.5px; }
+.biu-region-chips { display: flex; align-items: center; gap: 6px; min-width: 0; padding: 2px 0; overflow-x: auto; scrollbar-width: none; }
+.biu-region-chips::-webkit-scrollbar { display: none; }
+.region-chip {
+  display: inline-flex; align-items: center; gap: 5px; flex: none; height: 28px; padding: 0 11px;
+  border: 1px solid var(--line); border-radius: 999px; background: var(--surface);
+  color: var(--muted); font-family: inherit; font-size: 11.5px; cursor: pointer;
+  transition: border-color 0.12s, color 0.12s, background 0.12s;
+}
+.region-chip:hover { border-color: #c3d3f5; color: var(--accent); }
+.region-chip em { color: var(--dim); font-style: normal; font-size: 10.5px; }
+.region-chip.active { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); font-weight: 650; }
+.region-chip.active em { color: var(--accent); opacity: 0.8; }
+/* 直连区服（国服没有国内节点）：不冒充加速，用中性色区分 */
+.region-chip.direct { border-style: dashed; }
+.region-chip.direct.active { border-color: var(--green); background: var(--green-soft); color: var(--green); }
+.region-chip.empty { opacity: 0.72; }
+.biu-region-hint { flex: 1 1 160px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--dim); font-size: 10.5px; font-style: normal; }
 .biu-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-top: 34px; }
 .biu-stats > div { display: flex; flex-direction: column; gap: 6px; padding: 14px 16px; border: 1px solid rgba(231, 235, 240, 0.9); border-radius: 16px; background: rgba(255, 255, 255, 0.78); backdrop-filter: blur(6px); }
 .biu-stats span { color: var(--dim); font-size: 10.5px; }
@@ -912,6 +933,8 @@ tr.dead .lat-bar { display: none; }
 .daccel-grid line { stroke: currentColor; stroke-width: .4; stroke-dasharray: 2 2; opacity: .22; }
 .daccel-foot { display: flex; align-items: center; gap: 12px; flex: none; height: 84px; padding: 0 26px; background: #fff; border-top: 1px solid var(--line); }
 .daccel-hint { margin: 0 auto 0 0; color: var(--dim); font-size: 11.5px; }
+/* 系统代理不转发 UDP：游戏联机时这条要显眼一点，别让用户以为"开着就是加速了" */
+.daccel-hint.warn { color: #b54708; font-weight: 600; }
 .daccel-stop { height: 46px; padding: 0 30px; border: 1px solid #c7eedf; border-radius: 999px; background: #e8fbf3; color: #0b7a55; font-size: 14px; font-weight: 650; cursor: pointer; }
 .daccel-open { height: 46px; padding: 0 34px; border: 0; border-radius: 999px; background: linear-gradient(135deg, #3b82f6, #2563eb); color: #fff; font-size: 14px; font-weight: 650; cursor: pointer; box-shadow: 0 10px 24px rgba(37, 99, 235, .28); }
 @media (max-width: 900px) {
@@ -939,6 +962,8 @@ html.accel-open body { overflow: hidden; }
 .pick-radio { position: relative; width: 18px; height: 18px; flex: none; border: 2px solid #d8dee7; border-radius: 50%; }
 .pick-row.active .pick-radio { border-color: var(--accent); }
 .pick-row.active .pick-radio::after { content: ""; position: absolute; inset: 3px; border-radius: 50%; background: var(--accent); }
+/* 区服外的节点仍然可选，但弱化：按区服加速时它不该被当成同区线路 */
+.pick-row.off-region { opacity: 0.62; }
 
 /* 节点选择弹窗里的测速进度 */
 .pick-progress {

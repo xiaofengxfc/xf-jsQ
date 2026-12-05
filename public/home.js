@@ -5,7 +5,7 @@ import {
   acceleratingGameId, accelerateScope, isAccelerating, chipHtml, railItemHtml, currentNode,
   formatDuration, formatLoss, sparklinePoints, networkText, accelUptime,
   exitNodeName, isAutoMode, pickListHtml, needsAccelerateBeforeLaunch,
-  formatTotalDuration, totalAccelMs,
+  formatTotalDuration, totalAccelMs, regionChipsHtml, regionSummary,
 } from "/shared/game-library.js";
 
 const $ = (selector) => document.querySelector(selector);
@@ -31,7 +31,28 @@ const state = {
   // 首屏状态：loading 时骨架占位，error 时给重试入口，避免接口慢/挂掉时看到一片空白。
   loading: true,
   loadError: "",
+  // 每款游戏上次选的区服（游戏 id → 区服 id），和本地记住的选中游戏一样存在浏览器里。
+  regionByGame: readRegionPrefs(),
+  // 后端给的区服明细（每个区服眼下有几条区内线路、哪个是直连）。
+  regionData: null,
+  regionLoading: false,
+  // 上次拿到区服明细时的节点数：订阅导入/删除后节点数变了，明细里的线路数就过期了。
+  regionNodeCount: null,
 };
+
+function readRegionPrefs() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem("xf.gameRegions") || "{}");
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveRegionPref(gameId, regionId) {
+  state.regionByGame = { ...state.regionByGame, [gameId]: regionId };
+  try { localStorage.setItem("xf.gameRegions", JSON.stringify(state.regionByGame)); } catch {}
+}
 
 const formatMs = (value) => formatLatency(value);
 
@@ -61,6 +82,84 @@ function toast(message, ok = false) {
 
 function selectedGame() {
   return gameById(state.games, state.selectedId) || state.games.find((game) => game.installed) || null;
+}
+
+/**
+ * 当前选中游戏的区服列表和选中的那个。
+ * 明细来自 /api/games/regions（带每条区服眼下有几条区内线路）；还没拿到时先用游戏列表
+ * 自带的 id/name，界面不用为了等一次请求先空着。
+ */
+function regionOf(game) {
+  if (!game) return { regions: [], region: null };
+  const detail = state.regionData && state.regionData.gameId === game.id ? state.regionData.regions : null;
+  const regions = (detail && detail.length ? detail : game.regions || []).slice();
+  if (!regions.length) return { regions: [], region: null };
+  const saved = state.regionByGame[game.id] || (state.regionData?.gameId === game.id ? state.regionData.selected : "");
+  return { regions, region: regions.find((item) => item.id === saved) || regions[0] };
+}
+
+async function ensureRegionData(gameId) {
+  if (!gameId || (state.regionData && state.regionData.gameId === gameId) || state.regionLoading) return;
+  state.regionLoading = true;
+  try {
+    const data = await api("/api/games/regions?id=" + encodeURIComponent(gameId));
+    state.regionData = data;
+    // 后端记着这款游戏上次用的区服：本机浏览器没存过就跟着它，两端不会各选各的。
+    if (data.selected && !state.regionByGame[gameId]) saveRegionPref(gameId, data.selected);
+    renderRegions();
+    renderSelected();
+  } catch {
+    // 区服明细拿不到不影响主流程：列表自带的区服名还能显示，只是没有线路数。
+  } finally {
+    state.regionLoading = false;
+  }
+}
+
+function regionHintText(region) {
+  if (!region) return "";
+  if (region.mode === "direct") return "国服直连最快：订阅里没有国内节点，走境外节点只会更慢";
+  if (region.mode === "fallback") return "订阅里没有该区服的节点，加速会暂用延迟最低的线路";
+  if (region.nodes) return "区内线路 " + region.nodes + " 条，自动选最低延迟";
+  return "";
+}
+
+/**
+ * 节点数变了（导入/删除订阅）就把区服明细作废重取：
+ * 不然「国服 · 直连」会一直挂在那儿，即使订阅里已经有国内节点。
+ */
+function invalidateRegionDataOnNodeChange(status) {
+  const count = Number(status?.nodeCount) || 0;
+  if (state.regionNodeCount === null) {
+    state.regionNodeCount = count;
+    return;
+  }
+  if (count !== state.regionNodeCount) {
+    state.regionNodeCount = count;
+    state.regionData = null;
+  }
+}
+
+/** 区服胶囊：没有区服数据的游戏（单机/社区服）整行不显示，维持原来的自动选路。 */
+function renderRegions() {
+  const row = $("#regionRow");
+  const chips = $("#regionChips");
+  const hint = $("#regionHint");
+  if (!row || !chips || !hint) return;
+  const game = selectedGame();
+  const { regions, region } = regionOf(game);
+  row.hidden = !regions.length;
+  if (!regions.length) {
+    chips.innerHTML = "";
+    hint.textContent = "";
+    return;
+  }
+  const signature = regions.map((item) => item.id + ":" + (item.mode || "") + ":" + (item.nodes ?? "")).join("|")
+    + "|" + (region?.id || "");
+  if (row.dataset.signature !== signature) {
+    row.dataset.signature = signature;
+    chips.innerHTML = regionChipsHtml(regions, { selectedId: region?.id || "" });
+  }
+  hint.textContent = regionHintText(region);
 }
 
 function renderHeader() {
@@ -166,6 +265,7 @@ function renderSelected() {
     label.textContent = "开始加速";
     accelerate.disabled = true;
     $("#playBtn").disabled = true;
+    renderRegions();
     return;
   }
   if (game.id !== state.selectedId) {
@@ -184,8 +284,11 @@ function renderSelected() {
   pathNode.textContent = game.detectedPath || "未找到，点击开始加速后选择";
   pathNode.classList.toggle("missing", !game.detectedPath);
   accelerate.classList.toggle("disconnect", accelerating);
+  const { region } = regionOf(game);
+  // 国服又没有国内节点：直连最快。按钮文案直接说「无需加速」，别让用户以为点了会走节点。
+  const needless = region?.mode === "direct" && !accelerating;
   // 全局代理在跑时点这里是"切换为只加速此游戏"，文案要跟行为一致。
-  label.textContent = accelerating ? "结束加速" : scope === "idle" ? "开始加速" : "切换加速";
+  label.textContent = accelerating ? "结束加速" : needless ? "无需加速" : scope === "idle" ? "开始加速" : "切换加速";
   // 启动预热只是后台测速，后端本来就允许预热期间建连（connect 会接管），
   // 之前把主按钮一并禁用，用户打开程序后要等全部节点测完才能加速（G1）。
   accelerate.disabled = Boolean(state.busy || status?.busy);
@@ -193,6 +296,9 @@ function renderSelected() {
   $$("#modeToggle button").forEach((button) => button.classList.toggle("active", button.dataset.mode === state.mode));
   const statMode = $("#statMode");
   if (statMode) statMode.textContent = state.mode === "tun" ? "TUN 模式" : "系统代理";
+  renderRegions();
+  // 有区服的才去取线路数：单机/社区服游戏没有区服，不必每换一次游戏就多发一次请求。
+  if (game.regions && game.regions.length) ensureRegionData(game.id);
 }
 
 /** 已加速时长每秒自己走：状态轮询是 2.5 秒一次，靠轮询刷新会一跳一跳。 */
@@ -249,6 +355,12 @@ function renderAccelScreen(status) {
   if (totalRow) totalRow.textContent = formatTotalDuration(totalAccelMs(status));
   const modeTag = $("#accelNodeMode");
   if (modeTag) modeTag.textContent = isAutoMode(status) ? "自动" : "已锁定";
+  // 区服展示放在连接信息里：用户随时能看到这次加速对应的是哪个服、几条区内线路。
+  const regionTag = $("#accelRegion");
+  if (regionTag) regionTag.textContent = regionSummary(status) || "—";
+  // 系统代理只转发 TCP：游戏联机的 UDP 流量根本不过内核，按区服加速在联机对局里等于没开。
+  const udpHint = $("#accelUdpHint");
+  if (udpHint) udpHint.hidden = !(state.mode === "system" && Boolean(status.region));
   const active = currentNode(status);
   const latency = active?.latency?.avg ?? null;
   if (latency != null) {
@@ -316,6 +428,7 @@ async function refreshStatus() {
   const status = await api("/api/status?compact=1");
   state.status = status;
   if (status.settings?.mode) state.mode = status.settings.mode;
+  invalidateRegionDataOnNodeChange(status);
   render();
 }
 
@@ -324,6 +437,7 @@ async function loadAll() {
   state.status = status;
   state.games = Array.isArray(games) ? games : games.games || [];
   if (status.settings?.mode) state.mode = status.settings.mode;
+  invalidateRegionDataOnNodeChange(status);
   state.selectedId = selectGame(state.games, state.selectedId);
   if (state.selectedId) localStorage.setItem("xf.selectedGame", state.selectedId);
   render();
@@ -402,12 +516,18 @@ async function accelerate() {
     openPathModal(game, "accelerate");
     return;
   }
+  const { region } = regionOf(game);
+  // 国内服 + 订阅里没有国内节点：直连就是最优解，不建连也不假装在加速。
+  if (region?.mode === "direct") {
+    toast(region.name + " 直连最快：订阅里没有国内节点，无需加速，点「开始游戏」直接启动即可。");
+    return;
+  }
   await withBusy("connect", async () => {
-    // 用哪条线路由「选择节点」记住（自动或锁定），连接本身不再传 node。
-    await api("/api/connect", { mode: state.mode, gameId: game.id });
+    // 用哪条线路由「选择节点」记住（自动或锁定），连接本身不再传 node；区服决定候选节点。
+    await api("/api/connect", { mode: state.mode, gameId: game.id, region: region?.id || "" });
     state.accelOpen = true;
     state.accelDismissed = false;
-    toast(game.name + " 加速已开启", true);
+    toast(game.name + (region ? "（" + region.name + "）" : "") + " 加速已开启", true);
   });
   if (state.status?.connected) {
     setAccelScreen(true);
@@ -428,6 +548,7 @@ async function play(targetId) {
     openPathModal(game, "play");
     return;
   }
+  const { region } = regionOf(game);
   await withBusy("launch", async () => {
     // 轮询有 2.5 秒间隔，点之前先取一次最新状态，别把"其实已经连上"当成没加速。
     let status = state.status;
@@ -440,19 +561,23 @@ async function play(targetId) {
     let warning = "";
     if (needsConnect && !status?.subscription?.count) {
       warning = "还没有导入节点订阅，本次只启动游戏，没有加速";
+    } else if (needsConnect && region?.mode === "direct") {
+      warning = region.name + " 直连最快（订阅里没有国内节点），本次只启动游戏";
     } else if (needsConnect) {
       try {
-        await api("/api/connect", { mode: state.mode, gameId: game.id });
+        await api("/api/connect", { mode: state.mode, gameId: game.id, region: region?.id || "" });
         startedAcceleration = true;
       } catch (error) {
         warning = error.code === "ELEVATION_REQUIRED"
           ? "TUN 模式需要管理员权限，加速没开起来，本次只启动游戏"
-          : "加速没开起来（" + (error.message || error) + "），本次只启动游戏";
+          : error.code === "REGION_DIRECT"
+            ? error.message + "，本次只启动游戏"
+            : "加速没开起来（" + (error.message || error) + "），本次只启动游戏";
       }
     }
     await api("/api/games/launch", { id: game.id });
     if (warning) toast(warning);
-    else if (startedAcceleration) toast("已加速，正在启动 " + game.name, true);
+    else if (startedAcceleration) toast("已加速" + (region ? "（" + region.name + "）" : "") + "，正在启动 " + game.name, true);
     else toast("正在启动 " + game.name, true);
   });
 }
@@ -596,6 +721,29 @@ function bind() {
   });
   $("#accelerateBtn").addEventListener("click", accelerate);
   $("#playBtn").addEventListener("click", play);
+  $("#regionChips").addEventListener("click", async (event) => {
+    const chip = event.target.closest("[data-region]");
+    const game = selectedGame();
+    if (!chip || !game) return;
+    saveRegionPref(game.id, chip.dataset.region);
+    renderSelected();
+    const { region } = regionOf(game);
+    if (!region) return;
+    // 正在按这款游戏加速时换区服要真的重连：配置里的分流域名和候选节点都跟着区服走，
+    // 只改界面文字等于骗人。
+    if (isAccelerating(state.status, game.id)) {
+      if (region.mode === "direct") {
+        toast(region.name + " 没有可用节点，本次不切换加速（仍按当前线路）。");
+        return;
+      }
+      await withBusy("connect", async () => {
+        await api("/api/connect", { mode: state.mode, gameId: game.id, region: region.id });
+        toast("已按「" + region.name + "」重新加速", true);
+      });
+      return;
+    }
+    toast("已选择区服：" + region.name + (regionHintText(region) ? " · " + regionHintText(region) : ""), true);
+  });
   $("#detectPathBtn").addEventListener("click", detectPath);
   $("#changePathBtn").addEventListener("click", () => {
     const game = selectedGame();

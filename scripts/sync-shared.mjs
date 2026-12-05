@@ -1,12 +1,15 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { SERVER_REGION_DATA } from "../shared/server-regions.js";
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 export const SHARED_DIR = path.join(ROOT, "shared");
 export const ANDROID_SHARED_DIR = path.join(ROOT, "android", "app", "src", "main", "assets", "www", "shared");
+export const ANDROID_WWW_DIR = path.join(ROOT, "android", "app", "src", "main", "assets", "www");
 export const CATALOG_FILE = path.join(SHARED_DIR, "games-catalog.json");
-export const ANDROID_CATALOG_FILE = path.join(ROOT, "android", "app", "src", "main", "assets", "www", "catalog.json");
+export const ANDROID_CATALOG_FILE = path.join(ANDROID_WWW_DIR, "catalog.json");
+export const ANDROID_REGIONS_FILE = path.join(ANDROID_WWW_DIR, "regions.json");
 
 /** shared/ 是唯一源；手机端只是它的构建副本。 */
 export function syncShared({ quiet = false } = {}) {
@@ -21,7 +24,18 @@ export function syncShared({ quiet = false } = {}) {
   }
   if (!quiet) console.log("shared → android assets: " + files.join(", "));
   syncCatalog({ quiet });
+  syncRegions({ quiet });
   return files;
+}
+
+/**
+ * 区服表也进 APK：手机端原生侧（ServerRegions.kt）要按同一张表识别节点区域、解析区服，
+ * 从 JS 侧复制过去的 regions.json 就是它的数据源，两边不会各写一套关键词。
+ */
+export function syncRegions({ quiet = false } = {}) {
+  fs.writeFileSync(ANDROID_REGIONS_FILE, JSON.stringify(SERVER_REGION_DATA), "utf8");
+  if (!quiet) console.log("区服表 → android assets: " + Object.keys(SERVER_REGION_DATA.games).length + " 款游戏");
+  return SERVER_REGION_DATA;
 }
 
 /**

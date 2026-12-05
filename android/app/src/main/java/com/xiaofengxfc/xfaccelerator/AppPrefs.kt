@@ -50,6 +50,46 @@ class AppPrefs(context: Context) {
         get() = prefs.getString("testUrl", "https://www.gstatic.com/generate_204") ?: "https://www.gstatic.com/generate_204"
         set(value) = prefs.edit().putString("testUrl", value).apply()
 
+    /**
+     * 每款游戏上次选的区服（游戏 id → 区服 id）。
+     * 存成一个 JSON 串而不是每款游戏一个键：游戏 id 里可能带包名，键名拼起来很容易撞。
+     */
+    private val regionLock = Any()
+
+    private fun regionMap(): MutableMap<String, String> {
+        val map = HashMap<String, String>()
+        val text = prefs.getString("gameRegions", "") ?: ""
+        if (text.isBlank()) return map
+        try {
+            val root = org.json.JSONObject(text)
+            for (key in root.keys()) {
+                val value = root.optString(key).trim()
+                if (value.isNotEmpty()) map[key] = value
+            }
+        } catch (_: Exception) {
+            // 存坏了按"没选过区服"处理，不要因为一段脏数据让连接流程崩掉。
+        }
+        return map
+    }
+
+    fun regionFor(gameId: String): String {
+        if (gameId.isBlank()) return ""
+        return synchronized(regionLock) { regionMap()[gameId] ?: "" }
+    }
+
+    fun setRegionFor(gameId: String, regionId: String) {
+        if (gameId.isBlank()) return
+        synchronized(regionLock) {
+            val map = regionMap()
+            if (regionId.isBlank()) map.remove(gameId) else map[gameId] = regionId
+            val root = org.json.JSONObject()
+            for ((key, value) in map) {
+                try { root.put(key, value) } catch (_: Exception) {}
+            }
+            prefs.edit().putString("gameRegions", root.toString()).apply()
+        }
+    }
+
     var downloadedApkPath: String
         get() = prefs.getString("downloadedApkPath", "") ?: ""
         set(value) = prefs.edit().putString("downloadedApkPath", value).apply()

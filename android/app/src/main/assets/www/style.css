@@ -211,6 +211,25 @@ button { border: 0; }
 .biu-search input { flex: 1; min-width: 0; border: 0; outline: none; background: transparent; color: var(--text); font-size: 13.5px; }
 .biu-search input::placeholder { color: var(--dim); }
 .biu-hint { margin: 2px 2px 14px; color: var(--muted); font-size: 11.5px; line-height: 1.65; }
+
+/* 区服胶囊：只有多区服游戏才出现，一行放不下就横向滚动 */
+.region-bar { display: flex; align-items: center; gap: 8px; margin: 0 0 8px; }
+.region-bar-label { flex: 0 0 auto; color: var(--dim); font-size: 11px; }
+.region-chips { display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none; }
+.region-chips::-webkit-scrollbar { display: none; }
+.region-chip {
+  display: inline-flex; align-items: center; gap: 5px; flex: 0 0 auto; height: 30px; padding: 0 12px;
+  border: 1px solid var(--line); border-radius: 999px; background: var(--surface);
+  color: var(--muted); font-size: 12px;
+}
+.region-chip em { color: var(--dim); font-style: normal; font-size: 10.5px; }
+.region-chip.active { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.region-chip.active em { color: var(--accent); opacity: .8; }
+/* 直连区服（国服没有国内节点）：不冒充加速，用绿色虚线区分 */
+.region-chip.direct { border-style: dashed; }
+.region-chip.direct.active { border-color: var(--green); background: var(--green-soft); color: var(--green); }
+.region-chip.empty { opacity: .72; }
+.region-hint { margin: 0 2px 10px; color: var(--dim); font-size: 11px; line-height: 1.6; }
 .cat-bar { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 8px; margin-bottom: 2px; scrollbar-width: none; }
 .cat-bar::-webkit-scrollbar { display: none; }
 .biu-chip { flex: 0 0 auto; padding: 7px 14px; border: 1px solid var(--line); border-radius: 999px;
@@ -285,6 +304,9 @@ html.accel-open, html.accel-open body { overflow: hidden; }
   background: rgba(255,255,255,.94); box-shadow: 0 16px 40px rgba(16,24,40,.10); }
 .accel-engine { display: flex; align-items: center; justify-content: center; gap: 7px; font-size: 14px; font-weight: 700; }
 .accel-engine i { font-style: normal; color: var(--accent); }
+.accel-region { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 9px 12px; border-radius: 14px; background: var(--bg); }
+.accel-region span { color: var(--muted); font-size: 11px; }
+.accel-region strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; font-weight: 650; }
 .accel-meta { display: flex; justify-content: center; gap: 6px; color: var(--muted); font-size: 11.5px; }
 .accel-meta em { font-style: normal; opacity: .6; }
 /* 「累计加速」这一行以前没有样式：标签和数字挤在一起显示成「累计加速4 分钟」。 */
@@ -328,6 +350,8 @@ html.accel-open, html.accel-open body { overflow: hidden; }
 .pick-radio { position: relative; width: 18px; height: 18px; flex: none; border: 2px solid var(--line-strong, #d8dee7); border-radius: 50%; }
 .pick-row.active .pick-radio { border-color: var(--accent); }
 .pick-row.active .pick-radio::after { content: ""; position: absolute; inset: 3px; border-radius: 50%; background: var(--accent); }
+/* 区服外的节点仍然可选，但弱化：按区服加速时它不该被当成同区线路 */
+.pick-row.off-region { opacity: .62; }
 .pick-info { display: flex; flex: 1; flex-direction: column; gap: 2px; min-width: 0; }
 .pick-info strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 600; }
 .pick-info small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: var(--muted); }

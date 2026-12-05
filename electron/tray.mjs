@@ -17,7 +17,9 @@ export function trayLabel(status) {
   if (!status.connected) return "未加速";
   const node = status.selected || "自动选择";
   const scope = status.globalProxy ? "全局加速" : "游戏加速";
-  return scope + " · " + node;
+  // 按区服加速时把区服也带上：托盘里一眼能看出现在加速的是"亚服"还是"美服"。
+  const region = status.region && status.region.name ? status.region.name + " · " : "";
+  return scope + " · " + region + node;
 }
 
 /**

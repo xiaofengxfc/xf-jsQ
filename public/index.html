@@ -80,6 +80,11 @@
                 <button class="link-btn" id="detectPathBtn">自动检测</button>
                 <button class="link-btn" id="changePathBtn">更改</button>
               </p>
+              <div class="biu-regions" id="regionRow" hidden>
+                <span class="biu-regions-label">区服</span>
+                <div class="biu-region-chips" id="regionChips"></div>
+                <em class="biu-region-hint" id="regionHint"></em>
+              </div>
             </div>
           </div>
           <div class="biu-stats">
@@ -139,6 +144,7 @@
         <div class="daccel-panel">
           <span class="daccel-panel-title">连接信息</span>
           <div class="daccel-row"><span>加速内核</span><strong>XF · mihomo</strong></div>
+          <div class="daccel-row"><span>游戏区服</span><strong id="accelRegion">--</strong></div>
           <div class="daccel-row"><span>网络类型</span><strong id="accelNetworkRow">--</strong></div>
           <div class="daccel-row"><span>已加速</span><strong id="accelUptimeRow">00:00:00</strong></div>
           <div class="daccel-row"><span>累计加速</span><strong id="accelTotalRow">0 分钟</strong></div>
@@ -182,6 +188,7 @@
 
     <footer class="daccel-foot">
       <p class="daccel-hint">切换节点会立即生效；「打开游戏」会直接启动已配置的游戏。</p>
+      <p class="daccel-hint warn" id="accelUdpHint" hidden>系统代理只转发 TCP，游戏联机走 UDP 时加速不生效，建议切到 TUN 模式。</p>
       <button class="daccel-stop" id="accelStop">停止加速</button>
       <button class="daccel-open" id="accelStartGame">打开游戏</button>
     </footer>

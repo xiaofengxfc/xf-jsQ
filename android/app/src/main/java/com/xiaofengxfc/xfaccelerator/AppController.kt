@@ -33,6 +33,14 @@ object AppController {
     @Volatile var activeScope: String = "global"
         private set
 
+    /** 本次连接的游戏（仅 game 范围）与区服：区服决定候选节点，区外节点不自动选。 */
+    @Volatile var activeGameId: String? = null
+        private set
+    @Volatile var activeRegion: ServerRegions.Region? = null
+        private set
+    @Volatile private var activeRegionMode: String = ""
+    @Volatile private var activeRegionNodes: List<String> = emptyList()
+
     @Volatile var connected: Boolean = false
         private set
     /** 连接成功那一刻；界面「已加速」按它算，网页重开/进程重建都不该把计时清零。 */
@@ -92,6 +100,8 @@ object AppController {
         appContext = context.applicationContext
         prefs = AppPrefs(appContext)
         MihomoManager.init(appContext)
+        // 区服表（assets/www/regions.json）在这里读一次：之后判定节点区域、解析区服都用它。
+        ServerRegions.ensure(appContext)
         subscriptions = NodeStore.loadSubscriptions(appContext).toMutableList()
         rebuildNodes()
         subscription = SubscriptionMeta(
@@ -120,6 +130,8 @@ object AppController {
 
     /** 把多条订阅的节点合并成一个列表，重名节点加后缀，避免互相覆盖。 */
     fun rebuildNodes() {
+        // 节点列表换了，节点区域缓存也就过期了（同名节点可能换了机房）。
+        ServerRegions.clearCache()
         val seen = HashMap<String, Int>()
         val merged = ArrayList<ProxyNode>()
         for (entry in subscriptions) {
@@ -198,6 +210,8 @@ object AppController {
             }
             // 区分"还没测"和"测了但不可用"：界面把后者显示成「不可用」而不是一列 "--"。
             item.put("tested", testedNodes.contains(node.name))
+            // 节点出口区域：节点抽屉按区服标注「非本区」，也不会把区外线路当成同区线路。
+            item.put("region", ServerRegions.nodeRegion(node.name))
             nodeArray.put(item)
         }
         val progress = testProgress
@@ -215,6 +229,10 @@ object AppController {
         for (entry in logTail(80)) {
             logArray.put(JSONObject().put("time", entry.time).put("level", entry.level).put("line", entry.line))
         }
+        // 界面上的区服胶囊要靠「这款游戏上次选的区服」来预选，未连接时也能读。
+        val pickedGames = GameScanner.selected(appContext, prefs)
+        val regionGameId = activeGameId ?: pickedGames.firstOrNull().orEmpty()
+        val savedRegion = if (regionGameId.isBlank()) "" else prefs.regionFor(regionGameId)
 
         return JSONObject()
             .put("version", BuildConfig.VERSION_NAME)
@@ -226,6 +244,9 @@ object AppController {
             // scope 是本次连接的运行时状态（global/game），放在顶层给界面判断用。
             .put("scope", if (connected) activeScope else "global")
             .put("selected", selected ?: JSONObject.NULL)
+            // 区服与正在加速的游戏：加速页显示「亚服 · 3 条区内线路」，节点抽屉标「非本区」。
+            .put("region", regionJson())
+            .put("activeGame", activeGameJson())
             .put("busy", busy ?: JSONObject.NULL)
             .put("lastError", lastError ?: JSONObject.NULL)
             .put("nodes", nodeArray)
@@ -252,7 +273,8 @@ object AppController {
                 JSONObject()
                     .put("autoSelect", prefs.autoSelect)
                     .put("autoInterval", prefs.autoInterval)
-                    .put("gamePackages", org.json.JSONArray(GameScanner.selected(appContext, prefs)))
+                    .put("gamePackages", org.json.JSONArray(pickedGames))
+                    .put("gameRegion", savedRegion)
                     .put("pinned", prefs.pinnedNode)
                     .put("lastTestAt", lastTestAt)
                     .put("mixedPort", MihomoManager.mixedPort())
@@ -298,11 +320,44 @@ object AppController {
         }.apply { isDaemon = true }.start()
     }
 
-    fun bestNode(): String? {
-        return nodes
+    fun bestNode(pool: List<ProxyNode> = nodes): String? {
+        return pool
             .mapNotNull { node -> latencies[node.name]?.avg?.takeIf { it > 0 }?.let { node.name to it } }
             .minByOrNull { it.second }
             ?.first
+    }
+
+    /** 本次连接的区服（没连接、或全局连接时为 JSON 空值）。 */
+    private fun regionJson(): Any {
+        val region = activeRegion ?: return JSONObject.NULL
+        return JSONObject()
+            .put("id", region.id)
+            .put("name", region.name)
+            .put("target", region.target)
+            .put("mode", activeRegionMode)
+            .put("nodes", activeRegionNodes.size)
+    }
+
+    private fun activeGameJson(): Any {
+        val id = activeGameId ?: return JSONObject.NULL
+        val name = GameLibrary.entries(appContext).firstOrNull { it.id == id }?.name ?: id
+        return JSONObject()
+            .put("id", id)
+            .put("name", name)
+            .put("regionId", activeRegion?.id ?: JSONObject.NULL)
+            .put("regionName", activeRegion?.name ?: JSONObject.NULL)
+    }
+
+    /** 当前区服的候选节点名；没有区服约束（或区内没节点）时返回 null，表示全表可选。 */
+    private fun regionPool(): Set<String>? {
+        if (activeRegionMode != "node" || activeRegionNodes.isEmpty()) return null
+        return HashSet(activeRegionNodes)
+    }
+
+    /** 可参与自动选路的节点：按区服加速时只有区内节点，区外再快也不切。 */
+    private fun poolNodes(): List<ProxyNode> {
+        val pool = regionPool() ?: return nodes
+        return nodes.filter { pool.contains(it.name) }
     }
 
     fun importSubscription(url: String): JSONObject {
@@ -450,10 +505,10 @@ object AppController {
         }
     }
 
-    /** 自动选路：未手动锁定节点时，切到当前可用的最低延迟节点。 */
+    /** 自动选路：未手动锁定节点时，切到当前可用的最低延迟节点（按区服加速时只在区内切）。 */
     private fun applyAutoSelection() {
         if (!prefs.autoSelect || prefs.pinnedNode) return
-        val best = bestNode() ?: return
+        val best = bestNode(poolNodes()) ?: return
         if (best == selected) return
         val from = selected
         selected = best
@@ -465,7 +520,11 @@ object AppController {
 
     /** 轻量轮：只重测当前线路，再用已有数据决定是否切换。 */
     private fun probeCurrentNode() {
-        val name = selected ?: bestNode() ?: nodes.firstOrNull()?.name ?: return
+        val candidates = poolNodes()
+        val name = selected?.takeIf { current -> candidates.any { it.name == current } }
+            ?: bestNode(candidates)
+            ?: candidates.firstOrNull()?.name
+            ?: return
         try {
             val delay = MihomoManager.proxyDelay(name, prefs.testUrl, 5000)
             latencies[name] = NodeLatency(delay, null)
@@ -566,8 +625,24 @@ object AppController {
         lastError = null
         try {
             if (nodes.isEmpty()) throw IllegalStateException("还没有导入节点订阅")
-            // 没测速时 bestNode() 是空的，直接退回第一个节点，连接不该依赖测速结果。
-            if (selected.isNullOrBlank()) selected = bestNode() ?: nodes.firstOrNull()?.name
+            // 范围是"游戏"时，区服由这款游戏决定：既决定候选节点，也决定要不要直连。
+            val gameId = if (activeScope == "game") GameScanner.selected(appContext, prefs).firstOrNull() else null
+            val regions = if (gameId != null) ServerRegions.regionsFor(appContext, gameId) else emptyList()
+            val region = ServerRegions.pickRegion(regions, if (gameId != null) prefs.regionFor(gameId) else "")
+            val plan = ServerRegions.plan(region, nodes)
+            // 国内区服 + 订阅里没有国内节点 = 直连最快：把国服流量绕去境外节点才是梯子行为。
+            if (plan.mode == "direct") {
+                throw IllegalStateException("国服游戏直连最快：订阅里没有国内节点，无需加速")
+            }
+            activeGameId = gameId
+            activeRegion = region
+            activeRegionMode = plan.mode
+            activeRegionNodes = plan.candidates
+            // 区内有节点就只在区内选：记住的旧节点若在区外，不能沿用。
+            val pool = poolNodes()
+            val remembered = selected?.takeIf { current -> pool.any { it.name == current } }
+            // 没测速时 bestNode() 是空的，直接退回候选里的第一条，连接不该依赖测速结果。
+            selected = remembered ?: bestNode(pool) ?: pool.firstOrNull()?.name
             if (selected.isNullOrBlank()) throw IllegalStateException("没有可用节点，请先导入订阅")
             // mihomo 只负责本地 SOCKS/HTTP 代理；TUN 转发交给 tun2socks。
             val config = MihomoConfig.build(nodes, prefs, 0, MihomoManager.newSecret(), prefs.testUrl)
@@ -580,6 +655,17 @@ object AppController {
             connecting = false
             prefs.selectedNode = selected ?: ""
             if (selected != null) runCatching { MihomoManager.select("GAME", selected!!) }
+            if (gameId != null && region != null) {
+                prefs.setRegionFor(gameId, region.id)
+                log(
+                    if (activeRegionMode == "fallback") {
+                        "区服「" + region.name + "」订阅里没有匹配节点，暂用 " + (selected ?: "") + "（不是本区线路）"
+                    } else {
+                        "区服「" + region.name + "」，区内节点 " + activeRegionNodes.size + " 条，当前 " + (selected ?: "")
+                    },
+                    "switch"
+                )
+            }
             log((if (activeScope == "game") "游戏加速已连接: " else "全局加速已连接: ") + (selected ?: "自动选择"))
             healthFailures = 0
             nodeFailures = 0
@@ -593,6 +679,11 @@ object AppController {
             connected = false
             connectedAt = 0L
             connecting = false
+            // 没连上就不能留下"正在按某区服加速"的状态，界面会照着它显示。
+            activeGameId = null
+            activeRegion = null
+            activeRegionMode = ""
+            activeRegionNodes = emptyList()
             lastError = error.message ?: error.toString()
             log("连接失败: " + lastError, "error")
             throw error
@@ -701,6 +792,10 @@ object AppController {
             connectedAt = 0L
             connecting = false
             activeScope = "global"
+            activeGameId = null
+            activeRegion = null
+            activeRegionMode = ""
+            activeRegionNodes = emptyList()
             recovering = false
             healthFailures = 0
             nodeFailures = 0
@@ -789,10 +884,12 @@ object AppController {
         }
     }
 
-    /** 切到实测延迟最低的另一条可用线路。 */
+    /** 切到实测延迟最低的另一条可用线路（按区服加速时只在区内换线）。 */
     private fun switchToHealthyNode(): Boolean {
+        val pool = regionPool()
         val next = latencies.entries
             .filter { it.key != selected && it.value.avg > 0 }
+            .filter { pool == null || pool.contains(it.key) }
             .minByOrNull { it.value.avg } ?: return false
         return try {
             MihomoManager.select("GAME", next.key)
@@ -925,6 +1022,12 @@ object AppController {
             prefs.pinnedNode = true
             if (connected) MihomoManager.select("GAME", node.name)
             log("已选择节点: " + node.name)
+            // 手动选到区外节点不拦着用户，但要说清代价：这条线路不经过本区服机房。
+            val pool = regionPool()
+            val region = activeRegion
+            if (connected && pool != null && region != null && !pool.contains(node.name)) {
+                log("注意：" + node.name + " 不属于当前区服「" + region.name + "」，可能绕路", "switch")
+            }
         }
         syncNotificationNode()
         return statusJson()
@@ -970,6 +1073,16 @@ object AppController {
         if (incomingGames != null) {
             GameScanner.saveSelection(prefs, incomingGames)
             log("已选 " + incomingGames.size + " 个游戏:" + incomingGames.joinToString(","))
+        }
+        if (body.has("gameRegion")) {
+            // 界面把「这款游戏用哪个区服」和 gamePackages 一起提交；按第一个游戏存，
+            // 下次再点这个游戏的加速就不用重新选。
+            val regionId = body.optString("gameRegion").trim()
+            val gameId = incomingGames?.firstOrNull() ?: GameScanner.selected(appContext, prefs).firstOrNull()
+            if (!gameId.isNullOrBlank()) {
+                prefs.setRegionFor(gameId, regionId)
+                log("区服已选择: " + gameId + " → " + regionId.ifBlank { "默认" })
+            }
         }
         if (body.has("autoSelect")) prefs.autoSelect = body.optBoolean("autoSelect", prefs.autoSelect)
         if (body.has("subscriptionUrl")) prefs.subscriptionUrl = body.optString("subscriptionUrl", prefs.subscriptionUrl)

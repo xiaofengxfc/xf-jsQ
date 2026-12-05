@@ -2,6 +2,8 @@
 // 唯一源在 shared/，手机端由 scripts/sync-shared.mjs 复制到 assets/www/shared/。
 // 这里只放纯函数：不读 DOM、不碰网络，方便用 node --test 直接覆盖。
 
+import { nodeInRegion, nodeRegion, nodeRegionLabel } from "./server-regions.js";
+
 const ESCAPE_MAP = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
 const FALLBACK_ICON = "/icon.svg";
 
@@ -303,19 +305,68 @@ export function chipHtml(category, active) {
     + escapeHtml(category) + '">' + escapeHtml(category) + "</button>";
 }
 
-/** 两端统一的节点选择行：单选圈 + 名称/类型 + 延迟。auto=true 时是「自动选择」入口。 */
-export function pickRowHtml(node, { active = false, auto = false, current = "" } = {}) {
+/** 区服胶囊上的副标题：几条区内线路 / 直连 / 没有该区节点。 */
+function regionSubText(region) {
+  const nodes = Number(region?.nodes) || 0;
+  if (region?.mode === "direct") return "直连";
+  if (region?.mode === "fallback") return "无区内线路";
+  return nodes ? nodes + " 条线路" : "";
+}
+
+/**
+ * 区服胶囊：一款游戏可选的服务器区。
+ * 「直连」的区服（国内服而订阅里没有国内节点）也照常显示，让用户看到"选它不会走境外节点"，
+ * 而不是点了加速才发现被悄悄绕去香港。
+ */
+export function regionChipHtml(region, { active = false } = {}) {
+  const sub = regionSubText(region);
+  const direct = region.mode === "direct";
+  const empty = !direct && !Number(region?.nodes);
+  return '<button type="button" class="region-chip' + (active ? " active" : "")
+    + (direct ? " direct" : "") + (empty ? " empty" : "") + '" data-region="' + escapeHtml(region.id)
+    + '" title="' + escapeHtml(region.name + (sub ? " · " + sub : "")) + '">'
+    + "<span>" + escapeHtml(region.name) + "</span>"
+    + (sub ? "<em>" + escapeHtml(sub) + "</em>" : "")
+    + "</button>";
+}
+
+export function regionChipsHtml(regions, { selectedId = "" } = {}) {
+  return (regions || []).map((region) => regionChipHtml(region, { active: region.id === selectedId })).join("");
+}
+
+/** 加速页/状态栏上的区服文案：亚服 · 12 条线路 / 国服 · 直连。 */
+export function regionSummary(status) {
+  const region = status?.region;
+  if (!region) return "";
+  const sub = regionSubText(region);
+  return sub ? region.name + " · " + sub : String(region.name || "");
+}
+
+/** 当前加速的区服是否走直连（界面据此说明"无需加速"和 UDP 提示）。 */
+export function regionIsDirect(status) {
+  return status?.region?.mode === "direct";
+}
+
+/**
+ * 两端统一的节点选择行：单选圈 + 名称/类型 + 延迟。auto=true 时是「自动选择」入口。
+ * 传了 region 时标注节点出口区域，区外节点写明「非本区」——按区服加速时它不该被当成同区线路。
+ */
+export function pickRowHtml(node, { active = false, auto = false, current = "", region = null } = {}) {
   const name = auto ? "自动选择" : String(node?.name || "");
+  const area = auto ? "" : nodeRegionLabel(node?.region || (node ? nodeRegion(node) : ""));
+  const offRegion = Boolean(node && region && !nodeInRegion(node, region));
   const sub = auto
     ? (current ? "当前线路 " + current + " · 自动测速选优" : "实时测速，自动切最低延迟")
-    : [String(node?.type || "").toUpperCase(), String(node?.server || "")].filter(Boolean).join(" · ");
+    : [String(node?.type || "").toUpperCase(), String(node?.server || ""), area].filter(Boolean).join(" · ")
+      + (offRegion ? " · 非本区" : "");
   const value = node?.latency?.avg ?? null;
   // 测过但拿不到延迟 = 不可用：跟"还没测"要区分开，
   // 否则用户看到一列 "--" 会以为测速根本没测到这些节点。
   const unavailable = value == null && node?.tested === true;
   const latencyText = value == null ? (unavailable ? "不可用" : "--") : Math.round(Number(value)) + " ms";
   const tone = value == null ? (unavailable ? "bad" : "none") : latencyTone(value);
-  return '<button type="button" class="pick-row' + (active ? " active" : "") + '" data-node="' + escapeHtml(auto ? "" : name) + '">'
+  return '<button type="button" class="pick-row' + (active ? " active" : "") + (offRegion ? " off-region" : "")
+    + '" data-node="' + escapeHtml(auto ? "" : name) + '">'
     + '<span class="pick-radio" aria-hidden="true"></span>'
     + '<span class="pick-info"><strong>' + escapeHtml(name) + "</strong><small>" + escapeHtml(sub) + "</small></span>"
     + (auto ? "" : '<em class="pick-lat ' + tone + '">' + latencyText + "</em>")
@@ -325,23 +376,28 @@ export function pickRowHtml(node, { active = false, auto = false, current = "" }
 /**
  * 两端共用的节点列表：「自动选择」行 + 按延迟从低到高的节点行。
  * 电脑端弹窗和手机端抽屉都只渲染这一份 HTML，选中态规则也就只有一处。
+ * 有区服时区内节点排前面、区外节点标注「非本区」：区服加速的意义就是别选到别的洲去。
  */
 export function pickListHtml(status) {
   const auto = isAutoMode(status);
   const current = exitNodeName(status);
+  const region = status?.region || null;
   const rank = (node) => {
     if (node?.latency?.avg != null) return 0;
     return node?.tested ? 2 : 1;
   };
+  const regionRank = (node) => (nodeInRegion(node, region) ? 0 : 1);
   const rows = [...(status?.nodes || [])]
     .sort((a, b) => {
+      const byRegion = regionRank(a) - regionRank(b);
+      if (byRegion !== 0) return byRegion;
       const byRank = rank(a) - rank(b);
       if (byRank !== 0) return byRank;
       const left = a.latency?.avg ?? Number.POSITIVE_INFINITY;
       const right = b.latency?.avg ?? Number.POSITIVE_INFINITY;
       return left - right;
     })
-    .map((node) => pickRowHtml(node, { active: !auto && node.name === status?.selected }));
+    .map((node) => pickRowHtml(node, { active: !auto && node.name === status?.selected, region }));
   // 「当前线路」只在自动模式下才有意义：锁定节点时那一行本身已经说明了线路。
   return pickRowHtml(null, { auto: true, active: auto, current: auto && current !== "自动选择" ? current : "" })
     + rows.join("");

@@ -7,6 +7,7 @@ import { invalidateLocalGames, localGames, pickGameExecutable } from "./local-ga
 import { STEAM_DOMAINS } from "./steam-domains.js";
 import { exeIconDataUri } from "./game-icon.js";
 import { baseNameOf } from "./path-utils.js";
+import { gameRegionsFor } from "../shared/server-regions.js";
 
 const ROOT_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 // 内置清单是 build-catalog.mjs 生成的：种子（主流网游/手游）+ Steam 热销榜。
@@ -129,18 +130,30 @@ export function resolveGameDirs(game, savedPaths = {}, detected = null) {
   return unique(dirs);
 }
 
-export function gameProfile(id, steamRoot = "", savedPaths = null) {
+/**
+ * 游戏 profile：进程、安装目录、域名。
+ * region 是当前选中区服：区服自己的域名（登录/更新/机房入口）一并并进来，
+ * 这样一个游戏的不同区服各走各的规则——国际服域名不该在国服加速时被卷进节点。
+ */
+export function gameProfile(id, steamRoot = "", savedPaths = null, region = null) {
   const game = getGame(id, steamRoot);
   if (!game) return null;
   const saved = savedPaths && typeof savedPaths === "object" ? savedPaths : { steam: steamRoot };
   const detected = game.installed ? quickDetect(game, saved) : null;
+  const regionDomains = region && Array.isArray(region.domains) ? region.domains : [];
   return {
     id: game.id,
     name: game.name,
     processes: resolveProcesses(game, saved, detected),
     dirs: resolveGameDirs(game, saved, detected),
-    domains: game.domains || [],
+    domains: unique([...(game.domains || []), ...regionDomains]),
+    region: region ? { id: region.id, name: region.name, target: region.target } : null,
   };
+}
+
+/** 列表接口只需要区服的 id/name/target：域名属于连接时的配置细节，不必传给界面。 */
+export function publicRegions(game) {
+  return gameRegionsFor(game?.id, game).map((region) => ({ id: region.id, name: region.name, target: region.target }));
 }
 
 let registryCache = null;
@@ -387,6 +400,8 @@ export function catalogEntry(game, index, detected, savedPaths) {
     source: detected?.source || null,
     steamAppId: game.steamAppId, steamFolders: game.steamFolders, pathHints: game.pathHints,
     processes: resolveProcesses(game, savedPaths, detected), steam: Boolean(game.steam),
+    // 区服列表随游戏一起回给界面：没有区服的（单机/社区服游戏）是空数组，界面就不显示选择。
+    regions: publicRegions(game),
     aliases: game.aliases, order: index,
   };
 }

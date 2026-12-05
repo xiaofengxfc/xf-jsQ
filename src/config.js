@@ -61,6 +61,17 @@ function profileProcesses(profile, settings) {
 }
 
 /**
+ * 组内顺序：本区服节点排在前面，其它节点留在后面。
+ * 顺序不是装饰——按区服加速时，内核第一次选线路和用户手动翻列表都按这个顺序看，
+ * 区服外的节点排在后面就不会被误当成同区线路（仍然可选，只是不主动选）。
+ */
+export function regionFirst(names, regionNames) {
+  const preferred = Array.isArray(regionNames) ? regionNames.filter((name) => names.includes(name)) : [];
+  const unique = [...new Set(preferred)];
+  return [...unique, ...names.filter((name) => !unique.includes(name))];
+}
+
+/**
  * 按安装目录分流：启动器（Steam / WeGame / 启动器壳）最终拉起哪个 exe，
  * 进程名往往和清单里写的不一样，只靠 PROCESS-NAME 就漏掉，游戏流量掉回 DIRECT。
  * 这里给每个游戏目录生成一条通配规则，目录下的任何可执行文件都算这个游戏。
@@ -187,7 +198,7 @@ function buildConfigWith(nodes, options) {
       {
         name: "GAME",
         type: "select",
-        proxies: ["AUTO", ...names],
+        proxies: ["AUTO", ...regionFirst(names, settings.regionNodes)],
       },
     ],
     rules: buildRules({ ...settings, mode }),

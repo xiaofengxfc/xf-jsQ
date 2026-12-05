@@ -49,8 +49,11 @@ async registerHealthFailure(reason) {
 
 /** 换到一条实测可用、延迟最低的线路（不动用户的锁定设置之外的东西）。 */
 async switchToHealthyNode() {
+  // 区服加速时只在区内换线：跨区"备用线路"等于把游戏换到另一个服务器区域。
+  const pool = this.regionPool();
   const candidates = [...this.latencies.entries()]
     .filter(([name, item]) => name !== this.selected && item && item.avg != null && !this.deadNodes.has(name))
+    .filter(([name]) => !pool || pool.has(name))
     .sort((left, right) => left[1].avg - right[1].avg);
   const next = candidates[0];
   if (!next) return false;
@@ -74,13 +77,18 @@ async switchToHealthyNode() {
  */
 async rescueByMeasuring(limit = 10) {
   if (!this.core.running) return false;
+  const regionPool = this.regionPool();
   const measured = [...this.latencies.entries()]
     .filter(([name, item]) => item && item.avg != null && name !== this.selected)
+    .filter(([name]) => !regionPool || regionPool.has(name))
     .sort((left, right) => left[1].avg - right[1].avg)
     .map(([name]) => name);
-  // 优先用已测过的、且不在此前判定失效名单里的节点；全都不行就退回整表。
+  // 优先用已测过的、且不在此前判定失效名单里的节点；全都不行就退回整表（区服内）。
   const fresh = measured.filter((name) => !this.deadNodes.has(name));
-  const pool = fresh.length ? fresh : measured.length ? measured : this.nodes.map((node) => node.name);
+  const all = this.nodes
+    .map((node) => node.name)
+    .filter((name) => !regionPool || regionPool.has(name));
+  const pool = fresh.length ? fresh : measured.length ? measured : all;
   const targets = pool.filter((name) => name !== this.selected).slice(0, limit);
   if (!targets.length) return false;
   try {

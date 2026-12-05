@@ -16,6 +16,11 @@ test("已连接时显示范围与当前节点", () => {
   assert.equal(trayLabel({ connected: true, selected: null }), "游戏加速 · 自动选择");
 });
 
+test("按区服加速时托盘带上区服名", () => {
+  const label = trayLabel({ connected: true, selected: "香港01", region: { id: "asia", name: "亚服" } });
+  assert.equal(label, "游戏加速 · 亚服 · 香港01");
+});
+
 test("未连接时菜单没有「断开加速」", () => {
   const model = trayMenuModel({ connected: false });
   const ids = model.map((item) => item.id);

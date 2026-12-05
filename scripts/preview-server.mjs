@@ -4,6 +4,7 @@ import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { gameRegionsFor, pickRegion, regionPlan } from "../shared/server-regions.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PUBLIC_DIR = path.join(ROOT, "public");
@@ -29,6 +30,8 @@ function previewGames(mode) {
     const installedCount = mode === "android" ? 5 : 12;
     return (Array.isArray(list) ? list : []).map((game, index) => ({
       ...game,
+      // 区服随游戏一起给界面：和 /api/games 的真实返回保持一致（不含区服域名）。
+      regions: gameRegionsFor(game.id, game).map((region) => ({ id: region.id, name: region.name, target: region.target })),
       installed: index < installedCount,
       detectedPath: index < installedCount ? "C:\\Games\\" + game.id + "\\" + game.id + ".exe" : null,
     }));
@@ -38,6 +41,28 @@ function previewGames(mode) {
 }
 
 let GAMES = previewGames("desktop");
+
+// 假节点：名字照真实订阅的样子写（区域靠名字判定），区服胶囊才有线路数可显示。
+const PREVIEW_NODES = [
+  { name: "HK-01 VLESS 优选", type: "vless", server: "hk01.example.com", port: 443, latency: { avg: 68, min: 61, max: 92, jitter: 4, loss: 0, score: 74 } },
+  { name: "JP-02 Hysteria2", type: "hysteria2", server: "jp02.example.com", port: 443, latency: { avg: 92, min: 84, max: 120, jitter: 7, loss: 0.01, score: 110 } },
+  { name: "SG-03 Trojan", type: "trojan", server: "sg03.example.com", port: 443, latency: { avg: 135, min: 121, max: 180, jitter: 12, loss: 0.03, score: 160 } },
+  { name: "US-04 VMess 备用", type: "vmess", server: "us04.example.com", port: 80, latency: null, tested: true },
+];
+
+/** 预览里的区服明细：和 src/app.js 的 /api/games/regions 同一个算法。 */
+function regionOptions(game, regionId = "") {
+  const regions = gameRegionsFor(game?.id, game);
+  const selected = pickRegion(regions, regionId);
+  return {
+    gameId: game?.id || "",
+    selected: selected?.id || "",
+    regions: regions.map((region) => {
+      const plan = regionPlan(region, PREVIEW_NODES);
+      return { id: region.id, name: region.name, target: region.target, mode: plan.mode, nodes: plan.candidates.length };
+    }),
+  };
+}
 
 let tick = 0;
 // 假数据里的节点选择状态：state.pinned=false 表示自动模式（后端已经把自动选中的线路写进 selected），
@@ -52,12 +77,9 @@ function status(scenario, state) {
     // 网络类型与连接时刻都照真实后端的形状给：界面只认这两个字段。
     network: { type: state.networkType || "wifi" },
     connectedSince: 0,
-    nodes: [
-      { name: "HK-01 VLESS 优选", type: "vless", server: "hk01.example.com", port: 443, latency: { avg: 68 + wave, min: 61, max: 92, jitter: 4, loss: 0, score: 74 } },
-      { name: "JP-02 Hysteria2", type: "hysteria2", server: "jp02.example.com", port: 443, latency: { avg: 92, min: 84, max: 120, jitter: 7, loss: 0.01, score: 110 } },
-      { name: "SG-03 Trojan", type: "trojan", server: "sg03.example.com", port: 443, latency: { avg: 135, min: 121, max: 180, jitter: 12, loss: 0.03, score: 160 } },
-      { name: "US-04 VMess 备用", type: "vmess", server: "us04.example.com", port: 80, latency: null, tested: true },
-    ],
+    nodes: PREVIEW_NODES.map((node, index) => (index === 0
+      ? { ...node, latency: { ...node.latency, avg: node.latency.avg + wave } }
+      : node)),
     test: { running: state.warming, tested: state.warming ? 3 : 4, total: 4, alive: 2, startedAt: Date.now() },
     selected: state.pinned ? state.selectedNode : BEST_NODE,
     subscription: { count: 12, url: "https://example.com/sub", format: "clash" },
@@ -72,7 +94,17 @@ function status(scenario, state) {
   };
   if (scenario === "game") {
     const active = GAMES.find((game) => game.id === state.activeGameId) || GAMES[0];
-    return { ...base, connected: true, connectedSince: state.connectedAt || Date.now() - 227000, scope: "game", activeGame: { id: active.id, name: active.name } };
+    // 区服照真实状态给：加速页的「游戏区服」、节点弹窗的「非本区」标记都靠它。
+    const options = regionOptions(active, state.regionId || "");
+    const region = options.regions.find((item) => item.id === options.selected) || null;
+    return {
+      ...base,
+      connected: true,
+      connectedSince: state.connectedAt || Date.now() - 227000,
+      scope: "game",
+      activeGame: { id: active.id, name: active.name, regionId: region?.id || null, regionName: region?.name || null },
+      region,
+    };
   }
   if (scenario === "global") {
     return { ...base, connected: true, connectedSince: state.connectedAt || Date.now() - 227000, scope: "global", globalProxy: true };
@@ -99,7 +131,7 @@ function serveFile(response, filePath) {
 export function startPreview({ mode = "desktop", port = 5181 } = {}) {
   GAMES = previewGames(mode);
   let currentScenario = "idle";
-  const state = { selectedNode: "", pinned: false, autoSelect: true, activeGameId: "", warming: false };
+  const state = { selectedNode: "", pinned: false, autoSelect: true, activeGameId: "", regionId: "", warming: false };
   // 验收用：按顺序记录页面真正发出的写操作，用来确认「先建连、再启动游戏」。
   const requests = [];
   const server = http.createServer(async (request, response) => {
@@ -157,11 +189,13 @@ export function startPreview({ mode = "desktop", port = 5181 } = {}) {
         // 建连后进入「按游戏加速」状态，后续轮询能拿到 connected。
         currentScenario = "game";
         state.activeGameId = String(body.gameId || "");
+        state.regionId = String(body.region || "");
         // 每次建连都是新的一次：已加速从 0 开始计时。
         state.connectedAt = Date.now();
       } else if (pathname === "/api/disconnect") {
         currentScenario = "idle";
         state.activeGameId = "";
+        state.regionId = "";
         state.connectedAt = 0;
       } else if (pathname === "/api/select") {
         // 选了具体节点就锁定；选「自动选择」（空值）就解锁，和真实后端语义一致。
@@ -193,6 +227,12 @@ export function startPreview({ mode = "desktop", port = 5181 } = {}) {
       if (pathname === "/api/games") {
         // 手机端读 data.games，电脑端读 data 本身是数组。
         const body = JSON.stringify({ ok: true, data: mode === "android" ? { games: GAMES } : GAMES });
+        response.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+        return response.end(body);
+      }
+      if (pathname === "/api/games/regions") {
+        const game = GAMES.find((item) => item.id === (url.searchParams.get("id") || ""));
+        const body = JSON.stringify({ ok: true, data: regionOptions(game, state.regionId) });
         response.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
         return response.end(body);
       }

@@ -6,6 +6,7 @@ import * as gamesWorker from "./games-client.js";
 import { GAMES, catalogEntry, detectGame, detectInstalled, gameBrowseFilter, getGame, invalidateGamesCache, launchGame, localExtras, sortGames, validateGamePath } from "./games.js";
 import { browseForExecutable, findSteamApp, launchSteam, launchSteamGame, resolveSteamRoot, steamInfo } from "./steam.js";
 import { SETTINGS_FILE, writeJson } from "./app-store.js";
+import { gameRegionsFor, pickRegion, regionPlan } from "../shared/server-regions.js";
 
 // 挂到 AcceleratorApp.prototype 上，调用方式（this.getGames() 等）完全不变。
 export const gameLibraryMethods = {
@@ -172,5 +173,26 @@ launchSteamClient() {
   const result = launchSteam(this.settings.steamPath);
   this.log("正在打开 Steam: " + result.path);
   return result;
+},
+
+/**
+ * 「这款游戏有哪些区服、每个区服眼下有几条区内线路」。
+ * 界面在选中游戏时调一次：区服胶囊带线路数，没线路的区服（比如国服没有国内节点）
+ * 直接标成「直连」，用户点加速前就知道会发生什么，不用先连一次再失败。
+ */
+gameRegionOptions(id) {
+  const game = getGame(id, this.settings.steamPath);
+  if (!game) throw new Error("未知游戏");
+  const regions = gameRegionsFor(game.id, game);
+  const saved = this.settings.gameRegions?.[game.id] || "";
+  const selected = pickRegion(regions, saved);
+  return {
+    gameId: game.id,
+    selected: selected?.id || "",
+    regions: regions.map((region) => {
+      const plan = regionPlan(region, this.nodes);
+      return { id: region.id, name: region.name, target: region.target, mode: plan.mode, nodes: plan.candidates.length };
+    }),
+  };
 }
 };

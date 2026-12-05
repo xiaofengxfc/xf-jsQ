@@ -195,8 +195,18 @@ object GameLibrary {
                     .put("tone", entry.tone)
                     .put("packages", JSONArray(packages))
                     .put("installed", row.packageName != null)
+                    // 区服列表跟着游戏一起给界面：空数组就是没有区服概念（单机/社区服）。
+                    .put("regions", regionsJson(context, entry.id))
                     .put("icon", row.icon ?: JSONObject.NULL)
             )
+        }
+        return array
+    }
+
+    private fun regionsJson(context: Context, gameId: String): JSONArray {
+        val array = JSONArray()
+        for (region in ServerRegions.regionsFor(context, gameId)) {
+            array.put(JSONObject().put("id", region.id).put("name", region.name).put("target", region.target))
         }
         return array
     }
