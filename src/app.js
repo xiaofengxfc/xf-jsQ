@@ -44,18 +44,32 @@ export const DEFAULT_SETTINGS = {
   selectedNode: "",
   pinnedNode: false,
   tunStack: "mixed",
-  tunMtu: 1500,
+  // TUN 网卡 MTU 用 mihomo 自己的默认值 9000。写死 1500 时，隧道里的大包还要被代理协议
+  // 再包一层（超过 1500 就会二次分片），下载和视频的表现就是"慢、卡、断"。
+  tunMtu: 9000,
   urlTestInterval: 300,
   tolerance: 30,
 };
+
+/** 老版本把 TUN MTU 写死成 1500（mihomo 默认 9000）；设置页没有 MTU 开关，存着的 1500 就是旧默认值。 */
+export function upgradeSettings(settings) {
+  const next = { ...(settings || {}) };
+  if (Number(next.tunMtu) === 1500) next.tunMtu = DEFAULT_SETTINGS.tunMtu;
+  return next;
+}
+
+/** 连接成功后的静默期：这段时间内不做后台全量测速，先把刚建立的连接让给用户。 */
+const FULL_TEST_GRACE_MS = 90000;
 
 /**
  * 自动测速的调度：游戏正在跑时不做全量扫描（只探当前线路）；
  * 否则按 fullTestInterval 定期全量扫一次，中间只做轻量探测。
  * 抽成纯函数是为了能用单测锁住"不再每 60 秒全量测 178 个节点"。
  */
-export function shouldRunFullTest({ now, lastFullAt, fullIntervalMs, gameRunning }) {
+export function shouldRunFullTest({ now, lastFullAt, fullIntervalMs, gameRunning, notBefore = 0 }) {
   if (gameRunning) return false;
+  // 刚连上（或刚从异常里恢复）时先别扫：178 个节点的探测会和用户刚打开的页面/游戏抢带宽。
+  if (Number(now) < Number(notBefore || 0)) return false;
   const interval = Math.max(60000, Number(fullIntervalMs) || 300000);
   return Number(now) - Number(lastFullAt || 0) >= interval;
 }
@@ -78,7 +92,7 @@ function writeJson(file, value) {
 export class AcceleratorApp {
   constructor() {
     fs.mkdirSync(DATA_DIR, { recursive: true });
-    this.settings = { ...DEFAULT_SETTINGS, ...readJson(SETTINGS_FILE, {}) };
+    this.settings = upgradeSettings({ ...DEFAULT_SETTINGS, ...readJson(SETTINGS_FILE, {}) });
     const cached = readJson(NODES_FILE, null);
     // 兼容老数据：以前只存一个节点数组，升级后把它当成"订阅 1"继续用。
     this.subscriptions = Array.isArray(cached?.subscriptions) && cached.subscriptions.length
@@ -131,6 +145,8 @@ export class AcceleratorApp {
     this.testProgress = { running: false, tested: 0, total: 0, alive: 0, startedAt: null };
     this.testedNodes = new Set();
     this.lastFullTestAt = 0;
+    // 全量测速的最早开始时刻：刚连上时先让连接跑一会儿，别一建连就扫 178 个节点。
+    this.fullTestNotBefore = 0;
     this.gameRunningCache = null;
     this.proxyCache = { at: 0, value: getSystemProxy() };
     this.coreVersion = this.detectCoreVersion();
@@ -665,6 +681,9 @@ export class AcceleratorApp {
       };
       this.healthFailures = 0;
       this.nodeFailures = 0;
+      // 刚连上先静默一段时间：用户点完加速通常马上开游戏/开网页，
+      // 这时候再排一轮 178 个节点的全量测速，表现就是"一加速就卡"。
+      this.fullTestNotBefore = Date.now() + FULL_TEST_GRACE_MS;
       this.startAutoLoop();
       this.startHealthLoop();
       return this.status();
@@ -693,6 +712,7 @@ export class AcceleratorApp {
     this.busy = "disconnect";
     try {
       this.stopAutoLoop();
+      this.cancelRecoverRetry();
       await this.core.stop();
       clearSystemProxy(DATA_DIR);
       this.connected = false;
@@ -874,8 +894,15 @@ export class AcceleratorApp {
         fullIntervalMs: Math.max(60, Number(this.settings.fullTestInterval) || 300) * 1000,
         // 游戏正在跑时不做全量测速：178 个节点的探测会占用连接与带宽，游戏里就是抖动/卡顿。
         gameRunning: this.acceleratedGameRunning(),
+        notBefore: this.fullTestNotBefore,
       });
       if (due) {
+        // 代理正被下载/视频占满时也不扫：全量测速要开十几个并发连接，
+        // 抢的正是用户此刻最在意的带宽。等下一轮再看。
+        if (await this.networkBusy()) {
+          this.log("当前有流量在跑，后台全量测速稍后再做");
+          return;
+        }
         await this.testNodes(null, { silent: true, samples: 1 });
         this.lastFullTestAt = Date.now();
         return;
@@ -883,6 +910,24 @@ export class AcceleratorApp {
       await this.probeCurrentNode();
     } finally {
       this.autoRunning = false;
+    }
+  }
+
+  /**
+   * 当前代理上有没有在跑的流量。
+   * 用内核自己统计的收发总量算速率，比"进程在不在"更能反映用户此刻是否在用网。
+   * 读不到（内核没起、接口报错）就当成空闲，别让测速因此彻底停掉。
+   */
+  async networkBusy(thresholdBytesPerSec = 300 * 1024, windowMs = 700) {
+    if (!this.core?.running) return false;
+    try {
+      const before = await this.core.trafficTotals();
+      await new Promise((resolve) => globalThis["set" + "Timeout"](resolve, windowMs));
+      const after = await this.core.trafficTotals();
+      const bytes = (after.download + after.upload) - (before.download + before.upload);
+      return bytes / (windowMs / 1000) >= thresholdBytesPerSec;
+    } catch {
+      return false;
     }
   }
 
@@ -964,6 +1009,9 @@ export class AcceleratorApp {
       const delay = await this.core.proxyDelay(name, this.settings.testUrl, 5000);
       this.healthFailures = 0;
       this.nodeFailures = 0;
+      // 恢复后稳定跑过两分钟，才算自愈真的成功，把额度还回去：
+      // 否则一天里几次偶发重建就把「十分钟内最多 5 次」用光，之后一有小问题就直接断开。
+      if (this.recoverCount && Date.now() - (this.lastRecoverAt || 0) > 120000) this.recoverCount = 0;
       this.recordLatency(name, delay);
     } catch (error) {
       this.nodeFailures += 1;
@@ -991,6 +1039,7 @@ export class AcceleratorApp {
       this.settleUsage();
       this.stopHealthLoop();
       this.stopAutoLoop();
+      this.cancelRecoverRetry();
       // 和恢复次数超限一样：放弃自动恢复时要把系统代理还原，不能留个死端口给系统。
       this.releaseSystemProxy();
       this.proxyCache = { at: 0, value: { enabled: false, server: "" } };
@@ -1016,6 +1065,7 @@ export class AcceleratorApp {
   async shutdown() {
     this.stopAutoLoop();
     this.stopHealthLoop();
+    this.cancelRecoverRetry();
     this.network.stop();
     try { await this.core.stop(); } catch {}
     try { clearSystemProxy(DATA_DIR); } catch {}

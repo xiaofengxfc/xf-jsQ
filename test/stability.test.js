@@ -143,6 +143,25 @@ test("断线状态下的内核退出不触发恢复", () => {
   assert.equal(app.coreRestarts.length, 0);
 });
 
+test("自动恢复失败会再排一次重试，而不是把加速永远停在已断开", async () => {
+  const app = makeApp();
+  app.connect = async () => { throw new Error("TUN 网卡还没释放"); };
+  app.settleUsage = () => {};
+  await app.recover("网络变化");
+  assert.ok(app.recoverRetryTimer, "重建失败后必须留一次重试，否则心跳已停、加速再也回不来");
+  assert.match(String(app.lastError), /自动恢复失败/);
+  app.cancelRecoverRetry();
+  assert.equal(app.recoverRetryTimer, null, "用户断开/退出时要把重试清掉，不能在断开后又自己连上");
+});
+
+test("恢复成功后不留下重试定时器", async () => {
+  const app = makeApp();
+  app.connect = async () => ({ ok: true });
+  app.settleUsage = () => {};
+  await app.recover("内核退出");
+  assert.equal(app.recoverRetryTimer, null);
+});
+
 test("网络指纹能识别换 Wi-Fi：IPv4 变化即算换网", () => {
   const wifiA = { type: "wifi", adapter: "Intel AX201" };
   const wifiB = { type: "wifi", adapter: "Intel AX201" };
@@ -171,4 +190,39 @@ test("失效满十分钟后自动淡出，给节点恢复的机会", () => {
   app.markNodeDead("B");
   assert.equal(app.deadNodes.has("A"), false);
   assert.equal(app.deadNodes.has("B"), true);
+});
+
+test("用内核收发总量判断代理上有没有流量在跑（决定要不要排全量测速）", async () => {
+  const app = Object.create(AcceleratorApp.prototype);
+  let calls = 0;
+  app.core = {
+    running: true,
+    trafficTotals: async () => {
+      calls += 1;
+      return calls === 1 ? { download: 0, upload: 0 } : { download: 900 * 1024, upload: 100 * 1024 };
+    },
+  };
+  assert.equal(await app.networkBusy(300 * 1024, 10), true, "一秒一千多 KB 说明用户在下载/看视频");
+  app.core = { running: true, trafficTotals: async () => ({ download: 4096, upload: 0 }) };
+  assert.equal(await app.networkBusy(300 * 1024, 10), false);
+  // 读不到速率时按空闲处理，否则一次接口抖动会让后台测速彻底停掉。
+  app.core = { running: true, trafficTotals: async () => { throw new Error("内核接口超时"); } };
+  assert.equal(await app.networkBusy(300 * 1024, 10), false);
+  app.core = { running: false };
+  assert.equal(await app.networkBusy(), false);
+});
+
+test("连接稳定两分钟后把自愈额度还回去，避免偶发重建把额度耗光后直接断开", async () => {
+  const app = makeApp();
+  app.recoverCount = 4;
+  app.lastRecoverAt = Date.now() - 3 * 60 * 1000;
+  app.core = { request: async () => ({}), proxyDelay: async () => 20 };
+  app.recordLatency = () => {};
+  await app.checkHealth();
+  assert.equal(app.recoverCount, 0);
+  // 刚恢复没多久就不要再还额度，否则频繁重建会变成无限重连。
+  app.recoverCount = 4;
+  app.lastRecoverAt = Date.now() - 5000;
+  await app.checkHealth();
+  assert.equal(app.recoverCount, 4);
 });

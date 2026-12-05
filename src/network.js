@@ -7,6 +7,27 @@ import { spawn } from "node:child_process";
 /** 虚拟网卡：TUN/TAP/虚拟机/组网工具都不能算成用户的真实上网链路。 */
 const VIRTUAL_HINTS = /(virtual|hyper-v|vmware|virtualbox|loopback|tap-|tap adapter|wintun|mihomo|tailscale|zerotier|wireguard|openvpn|\bvpn\b|wan miniport|wi-fi direct|microsoft wi-fi|bluetooth device|npcap)/i;
 
+/**
+ * 本机隧道网卡（含本程序自己拉起的 TUN）。
+ * mihomo 的 TUN 网卡默认叫 Meta（被占用时叫 Meta 2…），这是 net interface 的名字，
+ * 不在 VIRTUAL_HINTS 里，但它出现的时机正好是"刚连上加速"——算进网络指纹就等于
+ * 每连一次都判定成"换网"，自愈会反复重建，最后以"多次自动恢复失败"收场：
+ * 用户看到的就是打开全局代理后自己关掉了。
+ */
+const TUNNEL_HINTS = /(^meta(\s*\d+)?$|mihomo|clash|\btun\d*|\btap\d*|wintun|wireguard|openvpn|\bvpn\b|utun\d*)/i;
+
+/** 隧道/虚拟网卡自己的地址段：198.18.0.0/15 是 mihomo 的 fake-ip 段，169.254 是未连接的 APIPA。 */
+const TUNNEL_ADDRESS = /^(198\.1[89]\.|169\.254\.)/;
+
+export function isTunnelInterface(name) {
+  return TUNNEL_HINTS.test(String(name || ""));
+}
+
+/** 判断一个 IPv4 地址是否属于隧道/虚拟网卡（不该参与"换网"判定）。 */
+export function isTunnelAddress(address) {
+  return TUNNEL_ADDRESS.test(String(address || ""));
+}
+
 /** 取当前在用的默认路由：Windows 的 TUN 会加 0.0.0.0/1 与 128.0.0.0/1，这里一起算上。 */
 const ADAPTER_SCRIPT = [
   "$ErrorActionPreference='SilentlyContinue';",
@@ -88,7 +109,7 @@ export function pickFromInterfaces(interfaces) {
   const names = Object.entries(interfaces || {})
     .filter(([, list]) => (list || []).some((item) => item && !item.internal && (item.family === "IPv4" || item.family === 4)))
     .map(([name]) => name)
-    .filter((name) => !VIRTUAL_HINTS.test(name));
+    .filter((name) => !VIRTUAL_HINTS.test(name) && !isTunnelInterface(name));
   if (!names.length) return null;
   const wifi = names.find((name) => /wi-?fi|wlan|wireless/i.test(name));
   if (wifi) return { type: "wifi", adapter: wifi };
@@ -141,16 +162,22 @@ export async function detectNetwork() {
  * 网络指纹：类型 + 网卡 + 本机 IPv4。
  * 换 Wi-Fi / 拔网线 / 切热点时，即使网卡名没变，IPv4 也会变，
  * 用它来判断"网络换了，TUN 需要重建"。
+ *
+ * 但隧道网卡的地址必须排除：TUN 一建立（连上加速）就多一个 IPv4，
+ * 指纹随之变化会被误判成"换网"，自愈反复重建连接，最后放弃并把全局代理关掉。
  */
 export function networkFingerprint(value, interfaces = os.networkInterfaces()) {
   const type = String(value?.type || "");
   const adapter = String(value?.adapter || "");
   const ips = [];
-  for (const list of Object.values(interfaces || {})) {
+  for (const [name, list] of Object.entries(interfaces || {})) {
+    if (isTunnelInterface(name)) continue;
     for (const item of list || []) {
       if (!item || item.internal) continue;
       if (item.family !== "IPv4" && item.family !== 4) continue;
-      ips.push(String(item.address || ""));
+      const address = String(item.address || "");
+      if (!address || isTunnelAddress(address)) continue;
+      ips.push(address);
     }
   }
   ips.sort();

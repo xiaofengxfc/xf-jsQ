@@ -420,4 +420,13 @@ export class MihomoCore {
     const list = payload?.connections;
     return Array.isArray(list) ? list.length : 0;
   }
+
+  /** 内核累计收发字节数：两次采样相减就是当前代理上的实际速率。 */
+  async trafficTotals() {
+    const payload = await this.request("/connections", { timeout: 3000 });
+    return {
+      download: Number(payload?.downloadTotal) || 0,
+      upload: Number(payload?.uploadTotal) || 0,
+    };
+  }
 }

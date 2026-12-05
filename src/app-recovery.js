@@ -111,6 +111,12 @@ async rescueByMeasuring(limit = 10) {
   }
 },
 
+/** 取消排队中的恢复重试（用户断开、退出或恢复成功时都要清掉）。 */
+cancelRecoverRetry() {
+  if (this.recoverRetryTimer) globalThis["clear" + "Timeout"](this.recoverRetryTimer);
+  this.recoverRetryTimer = null;
+},
+
 /** 自动恢复：按上一次的连接参数重建连接，失败次数过多就停下来交给用户。 */
 async recover(reason) {
   if (this.recovering) return;
@@ -120,6 +126,7 @@ async recover(reason) {
     this.log("自动恢复次数过多，停止重试: " + reason, "error");
     this.lastError = "连接多次自动恢复失败，请手动重连";
     this.connected = false;
+    this.cancelRecoverRetry();
     this.settleUsage();
     this.stopHealthLoop();
     this.stopAutoLoop();
@@ -152,11 +159,23 @@ async recover(reason) {
     this.settleUsage();
     this.stopHealthLoop();
     await this.connect({ ...options, attempts: 2 });
+    this.cancelRecoverRetry();
     this.log("自动恢复成功");
     this.lastError = null;
   } catch (error) {
     this.lastError = "自动恢复失败: " + error.message;
     this.log("自动恢复失败: " + error.message, "error");
+    // 重建失败（端口或 TUN 还没被上一个内核放开）不能就这么停在"已断开"：
+    // 心跳循环在上面已经停掉，以前这里只留一行日志，用户看到的就是加速自己关了、
+    // 再也连不回来，必须手动点一次。留一次短延迟重试，仍受自愈次数上限约束。
+    this.cancelRecoverRetry();
+    this.recoverRetryTimer = globalThis["set" + "Timeout"](() => {
+      this.recoverRetryTimer = null;
+      if (!this.connected && !this.recovering) {
+        this.recover("重试恢复（" + error.message + "）").catch(() => {});
+      }
+    }, 8000);
+    this.recoverRetryTimer.unref?.();
   } finally {
     this.recovering = false;
   }

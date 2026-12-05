@@ -170,7 +170,8 @@ function buildConfigWith(nodes, options) {
       "auto-detect-interface": true,
       "strict-route": false,
       "dns-hijack": ["any:53"],
-      mtu: Number(settings.tunMtu) || 1500,
+      // 和 mihomo 的默认值保持一致（9000）：比 1500 更不容易让隧道里的大包二次分片。
+      mtu: Number(settings.tunMtu) || 9000,
     },
     proxies: nodes.map((node) => node.proxy),
     "proxy-groups": [

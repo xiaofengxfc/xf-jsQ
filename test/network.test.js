@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   classifyMedia, classifyAdapter, parseAdapterList, pickAdapter, pickFromInterfaces, NetworkMonitor,
+  networkFingerprint, isTunnelInterface, isTunnelAddress,
 } from "../src/network.js";
 
 test("网卡介质 → 网络类型", () => {
@@ -76,4 +77,36 @@ test("网络监视器只读缓存，识别失败不覆盖上一次结果", async
   await monitor.refresh();
   assert.deepEqual(monitor.current(), { type: "ethernet" }, "失败时保留上一次识别的结果");
   assert.equal(calls, 2);
+});
+
+test("隧道网卡的名字与地址被认出来，真实网卡不会被误判", () => {
+  for (const name of ["Meta", "Meta 2", "mihomo", "utun3", "tun0", "wireguard", "OpenVPN TAP"]) {
+    assert.equal(isTunnelInterface(name), true, name + " 应该算隧道网卡");
+  }
+  for (const name of ["以太网", "WLAN", "Ethernet 2", "Wi-Fi", "Loopback Pseudo-Interface 1"]) {
+    assert.equal(isTunnelInterface(name), false, name + " 是真实网卡");
+  }
+  assert.equal(isTunnelAddress("198.18.0.1"), true);
+  assert.equal(isTunnelAddress("198.19.4.2"), true);
+  assert.equal(isTunnelAddress("169.254.10.20"), true);
+  assert.equal(isTunnelAddress("192.168.1.10"), false);
+  assert.equal(isTunnelAddress("10.0.0.5"), false);
+});
+
+test("刚连上加速（TUN 网卡上线）不算换网：指纹只认真实网的 IPv4", () => {
+  const physical = { type: "ethernet", adapter: "Realtek PCIe GbE" };
+  const before = {
+    "以太网": [{ family: "IPv4", internal: false, address: "192.168.1.10" }],
+    "Loopback Pseudo-Interface 1": [{ family: "IPv4", internal: true, address: "127.0.0.1" }],
+  };
+  const after = {
+    ...before,
+    // mihomo 建 TUN 后多出来的网卡：名字叫 Meta，地址落在 fake-ip 段。
+    "Meta": [{ family: "IPv4", internal: false, address: "198.18.0.1" }],
+    "以太网 2": [{ family: "IPv4", internal: false, address: "169.254.33.7" }],
+  };
+  assert.equal(networkFingerprint(physical, before), networkFingerprint(physical, after));
+  // 真换网（同一块网卡换了 IPv4）必须还能识别出来。
+  const moved = { "以太网": [{ family: "IPv4", internal: false, address: "192.168.2.10" }] };
+  assert.notEqual(networkFingerprint(physical, before), networkFingerprint(physical, moved));
 });
