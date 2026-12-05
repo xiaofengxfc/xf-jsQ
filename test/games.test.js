@@ -3,7 +3,10 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { detectGame, gameProfile, getGame, GAMES, registryKeywords, resolveProcesses, validateGamePath } from "../src/games.js";
+import {
+  detectGame, gameProfile, getGame, GAMES, gamesSignature, mergeScannedGames,
+  registryKeywords, registryNameMatches, resolveProcesses, validateGamePath,
+} from "../src/games.js";
 
 test("游戏库包含 Steam 与主流游戏", () => {
   assert.ok(GAMES.length >= 300, "内置清单应覆盖几百款主流游戏，实际 " + GAMES.length);
@@ -75,6 +78,46 @@ test("注册表关键词：清单没写 keywords 时用游戏名和路径线索�
   assert.deepEqual(explicit, ["League"], "显式 keywords 优先");
   assert.deepEqual(registryKeywords(null), []);
   assert.deepEqual(registryKeywords({ name: "x", pathHints: [] }), [], "过短的名字不参与匹配");
+});
+
+test("注册表显示名带空格也能认：国际版把名字拆成单词（Zenless Zone Zero）", () => {
+  const keywords = registryKeywords(getGame("zzz"));
+  assert.equal(registryNameMatches(keywords, "Zenless Zone Zero"), true);
+  assert.equal(registryNameMatches(keywords, "绝区零"), true, "国服的显示名照旧能认");
+  assert.equal(registryNameMatches(registryKeywords(getGame("starrail")), "Honkai: Star Rail"), true);
+  assert.equal(registryNameMatches(keywords, "HoYoPlay"), false, "启动器本体不能当成游戏");
+  assert.equal(registryNameMatches([], "Zenless Zone Zero"), false);
+});
+
+test("二游国际服（HoYoPlay 装的）在清单里留有安装线索", () => {
+  const zzz = getGame("zzz");
+  assert.ok(zzz.pathHints.some((hint) => /HoYoPlay\\games\\ZenlessZoneZero Game/.test(hint)), "缺 HoYoPlay 目录线索");
+  assert.ok(zzz.pathHints.some((hint) => /miHoYo Launcher/.test(hint)), "国服线索不能丢");
+  assert.ok(zzz.aliases.includes("ZenlessZoneZero"), "英文名参与搜索");
+  assert.ok(getGame("genshin").pathHints.some((hint) => /HoYoPlay/.test(hint)), "原神国际服同样要认");
+  assert.ok(getGame("starrail").pathHints.some((hint) => /HoYoPlay/.test(hint)), "星铁国际服同样要认");
+});
+
+test("后台扫描结果要能把新装的游戏加进列表（以前只更新已有条目）", () => {
+  const current = [{ id: "steam", name: "Steam 平台", installed: true, detectedPath: "C:\\Steam\\steam.exe", icon: "/game-icons/steam.png" }];
+  const scanned = [
+    { id: "steam", name: "Steam 平台", installed: true, detectedPath: "C:\\Steam\\steam.exe", icon: "", processes: ["steam.exe"] },
+    { id: "zzz", name: "绝区零", installed: true, detectedPath: "D:\\Game\\HoYoPlay\\games\\ZenlessZoneZero Game\\ZenlessZoneZero.exe", icon: "", processes: ["ZenlessZoneZero.exe"] },
+    { id: "cs2", name: "CS2", installed: false, detectedPath: null },
+  ];
+  const merged = mergeScannedGames(current, scanned);
+  assert.deepEqual(merged.map((game) => game.id), ["steam", "zzz"], "已装的绝区零要加进来且排库内顺序在前");
+  assert.equal(merged[0].icon, "/game-icons/steam.png", "已有图标不被扫描结果覆盖");
+  assert.deepEqual(merged[1].processes, ["ZenlessZoneZero.exe"]);
+  assert.equal(mergeScannedGames([], scanned).length, 2, "未安装的条目不该进列表");
+});
+
+test("列表指纹：路径或游戏变化才算变，避免左栏无谓重建", () => {
+  const one = [{ id: "zzz", detectedPath: "D:\\a\\ZenlessZoneZero.exe" }];
+  const two = [{ id: "zzz", detectedPath: "D:\\a\\ZenlessZoneZero.exe" }];
+  assert.equal(gamesSignature(one), gamesSignature(two));
+  assert.notEqual(gamesSignature(one), gamesSignature([{ id: "zzz", detectedPath: "D:\\b\\ZenlessZoneZero.exe" }]));
+  assert.notEqual(gamesSignature(one), gamesSignature([...one, { id: "genshin", detectedPath: "D:\\c\\GenshinImpact.exe" }]));
 });
 
 test("手动保存的游戏路径优先使用", () => {

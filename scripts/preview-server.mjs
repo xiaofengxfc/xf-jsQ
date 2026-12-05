@@ -230,6 +230,12 @@ export function startPreview({ mode = "desktop", port = 5181 } = {}) {
         response.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
         return response.end(body);
       }
+      if (pathname === "/api/games/refresh") {
+        // 预览里「刷新列表」直接返回同一份假清单：真实后端会先作废缓存再全量扫盘。
+        const body = JSON.stringify({ ok: true, data: mode === "android" ? { games: GAMES } : GAMES });
+        response.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+        return response.end(body);
+      }
       if (pathname === "/api/games/regions") {
         const game = GAMES.find((item) => item.id === (url.searchParams.get("id") || ""));
         const body = JSON.stringify({ ok: true, data: regionOptions(game, state.regionId) });

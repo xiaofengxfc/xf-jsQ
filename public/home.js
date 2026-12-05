@@ -22,6 +22,10 @@ const state = {
   busy: null,
   pendingAction: null,
   pendingGameId: null,
+  // 手动刷新游戏列表（重新扫描本机已安装的游戏）进行中。
+  refreshing: false,
+  // 后端游戏库轮次：后台扫描补进新游戏时会变，界面据此重新拉列表。
+  gamesRevision: null,
   accelOpen: false,
   stopping: false,
   accelDismissed: false,
@@ -222,6 +226,14 @@ function renderGames() {
   $("#gameCount").textContent = counts.installed + " 款";
   const railCount = $("#railCount");
   if (railCount) railCount.textContent = String(counts.installed);
+  const refreshBtn = $("#refreshGames");
+  if (refreshBtn) {
+    // 后台扫描或手动刷新期间转圈：用户点了要有反应，而不是怀疑按钮没生效。
+    const scanning = Boolean(state.refreshing || state.status?.gamesScanning);
+    refreshBtn.classList.toggle("spinning", scanning);
+    refreshBtn.disabled = scanning;
+    refreshBtn.title = scanning ? "正在扫描本机游戏…" : "重新扫描本机已安装的游戏";
+  }
   const empty = $("#libraryEmpty");
   empty.hidden = games.length > 0 || state.loading;
   if (!games.length && !state.loading) {
@@ -429,18 +441,60 @@ async function refreshStatus() {
   state.status = status;
   if (status.settings?.mode) state.mode = status.settings.mode;
   invalidateRegionDataOnNodeChange(status);
+  // 后台全量扫描会把新装的游戏（经 HoYoPlay 装的绝区零国际服这类）补进列表：
+  // 轮次变了就重新拉一次，窗口一直开着也能自己出现，不用等用户点刷新。
+  const revision = Number(status.gamesRevision) || 0;
+  if (state.gamesRevision === null) state.gamesRevision = revision;
+  else if (revision !== state.gamesRevision) {
+    state.gamesRevision = revision;
+    try { await loadGames(); } catch {}
+  }
   render();
+}
+
+/** 接住一次 /api/games 结果：记住的选择失效（卸载/换机）就回退到第一款可用游戏。 */
+function applyGames(list) {
+  state.games = Array.isArray(list) ? list : list.games || [];
+  state.selectedId = selectGame(state.games, state.selectedId);
+  if (state.selectedId) localStorage.setItem("xf.selectedGame", state.selectedId);
+}
+
+async function loadGames() {
+  applyGames(await api("/api/games"));
 }
 
 async function loadAll() {
   const [status, games] = await Promise.all([api("/api/status"), api("/api/games")]);
   state.status = status;
-  state.games = Array.isArray(games) ? games : games.games || [];
+  applyGames(games);
   if (status.settings?.mode) state.mode = status.settings.mode;
+  state.gamesRevision = Number(status.gamesRevision) || 0;
   invalidateRegionDataOnNodeChange(status);
-  state.selectedId = selectGame(state.games, state.selectedId);
-  if (state.selectedId) localStorage.setItem("xf.selectedGame", state.selectedId);
   render();
+}
+
+/**
+ * 刷新游戏列表：后端清掉注册表/全盘目录/本机扫描缓存后重新全量扫描。
+ * 只有全量扫描会去查注册表与启动器目录，没走 Steam 的二游（绝区零国际服）靠它才认得到。
+ */
+async function refreshGameList() {
+  if (state.refreshing) return;
+  state.refreshing = true;
+  render();
+  const before = new Set(state.games.map((game) => game.id));
+  try {
+    applyGames(await api("/api/games/refresh", {}));
+    state.loadError = "";
+    const added = state.games.filter((game) => game.installed && !before.has(game.id));
+    if (added.length) toast("已刷新列表，新发现：" + added.map((game) => game.name).join("、"), true);
+    else toast("已刷新列表：本机已安装 " + libraryCounts(state.games).installed + " 款游戏", true);
+  } catch (error) {
+    toast("刷新列表失败：" + (error.message || error));
+  } finally {
+    state.refreshing = false;
+    render();
+    try { await refreshStatus(); } catch {}
+  }
 }
 
 function selectGameById(id) {
@@ -755,6 +809,7 @@ function bind() {
     const card = event.target.closest("[data-game]");
     if (card) selectGameById(card.dataset.game);
   });
+  $("#refreshGames").addEventListener("click", refreshGameList);
   $("#categoryTabs").addEventListener("click", (event) => {
     const chip = event.target.closest("[data-category]");
     if (!chip) return;

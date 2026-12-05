@@ -169,6 +169,10 @@ export function createServer(app) {
       if (request.method === "GET" && pathname === "/api/games") {
         return sendJson(response, 200, { ok: true, data: app.getGames() });
       }
+      if (request.method === "POST" && pathname === "/api/games/refresh") {
+        // 手动刷新列表：作废注册表/全盘目录缓存，重新全量扫描一遍并返回最新列表。
+        return sendJson(response, 200, { ok: true, data: await app.refreshGames() });
+      }
       if (request.method === "GET" && pathname === "/api/games/regions") {
         // 区服胶囊的数据：每个区服眼下有几条区内线路、哪个区服是直连。
         return sendJson(response, 200, { ok: true, data: app.gameRegionOptions(url.searchParams.get("id") || "") });

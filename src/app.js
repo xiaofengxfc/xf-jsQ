@@ -15,7 +15,7 @@ import { GAMES, catalogEntry, detectGame, detectInstalled, gameBrowseFilter, gam
 import { NetworkMonitor } from "./network.js";
 import { appendWithRotation } from "./log-rotate.js";
 import { snapshotProcesses, findGameProcess } from "./processes.js";
-import { nodeRegion, gameRegionsFor, pickRegion, regionPlan } from "../shared/server-regions.js";
+import { nodeRegion, defaultRegionId, gameRegionsFor, pickRegion, regionPlan } from "../shared/server-regions.js";
 import { baseNameOf } from "./path-utils.js";
 import { markSessionStart, readUsage, recoverDanglingSegment, settleSegment } from "./usage.js";
 
@@ -139,6 +139,8 @@ export class AcceleratorApp {
     // 游戏库后台扫描状态：同步只判定"已安装"，其余条目与图标由 worker 补。
     this.gamesScan = null;
     this.gamesDirty = false;
+    // 游戏库轮次：后台扫描补进新游戏时 +1，界面据此重新拉一次列表。
+    this.gamesRevision = 0;
     this.connected = false;
     // 连接成功那一刻；「已加速」按它算，不能拿内核进程启动时间顶替（换线路/改设置都会重启内核）。
     this.connectedAt = null;
@@ -281,6 +283,10 @@ export class AcceleratorApp {
         : null,
       globalProxy: this.globalProxy,
       mode: this.settings.mode,
+      // 游戏库轮次与扫描状态：轮次变了界面重新拉 /api/games（刚装的游戏自动出现），
+      // scanning 让「刷新列表」按钮转圈而不是让用户以为点了没反应。
+      gamesRevision: this.gamesRevision || 0,
+      gamesScanning: Boolean(this.gamesScan),
       subscription: this.subscription,
       subscriptions: this.subscriptionsInfo(),
       // 紧凑模式只回"当前选中"和"已测出延迟"的节点：首页要的就是出口节点名与延迟，
@@ -670,7 +676,10 @@ export class AcceleratorApp {
     // 区服必须先定下来：它既决定分流域名，也决定哪些节点算「本区线路」。
     const regions = game ? gameRegionsFor(game.id, game) : [];
     const savedRegionId = game ? this.settings.gameRegions?.[game.id] : "";
-    const region = pickRegion(regions, options.region || savedRegionId);
+    // 没指定也没存过时，国际客户端默认国际服（走 HoYoPlay 装的绝区零这类），
+    // 否则会默认落在国服·直连上，国际服永远选不中。
+    const defaultRegion = game ? defaultRegionId(regions, { globalInstall: this.isGlobalInstall(game.id) }) : "";
+    const region = pickRegion(regions, options.region || savedRegionId || defaultRegion);
     const plan = region ? regionPlan(region, this.nodes) : null;
     // 国内区服 + 订阅里没有国内节点 = 直连最快。这不是连接失败：把国服流量绕去境外节点
     // 才是梯子行为（ping 反而更高），所以直接告诉用户不需要加速，不要假装连上。

@@ -589,6 +589,39 @@ export function pickRegion(regions, savedId) {
   return wanted || list[0];
 }
 
+/**
+ * 装的是不是国际客户端。二游同一款游戏的国服与国际服 exe 名往往完全一样
+ * （绝区零两边都是 ZenlessZoneZero.exe），能区分的只有安装路径：
+ * 国服走「miHoYo Launcher / 米哈游启动器」，国际服走 HoYoPlay，注册表图标也带 _global。
+ */
+export function isGlobalInstallPath(pathText) {
+  const text = String(pathText || "").replace(/\//g, "\\").toLowerCase();
+  if (!text) return false;
+  if (text.includes("mihoyo launcher") || text.includes("米哈游")) return false;
+  return /hoyoplay|hoyoverse|oversea|_global/.test(text);
+}
+
+/** 国际服区服：id 是 asia/na/eu，或者名字里写明「国际服」。 */
+export function isIntlRegion(region) {
+  const id = String(region?.id || "");
+  return id === "asia" || id === "na" || id === "eu" || /国际服/.test(String(region?.name || ""));
+}
+
+/**
+ * 没存过区服时该默认选哪个。
+ * 国际客户端默认「国际服」——默认落在国服会判定成直连（订阅里没有国内节点），
+ * 用户看到的就是「无需加速」，国际服反而一次都没被选上。国服客户端仍取列表第一项。
+ */
+export function defaultRegionId(regions, { globalInstall = false } = {}) {
+  const list = Array.isArray(regions) ? regions : [];
+  if (!list.length) return "";
+  if (globalInstall) {
+    const intl = list.find((region) => isIntlRegion(region));
+    if (intl) return intl.id;
+  }
+  return list[0].id || "";
+}
+
 /** 区服匹配的节点：按预设优先级排（香港 → 台湾 → 日本 → 韩国 → 新加坡），同级保持订阅顺序。 */
 export function regionCandidates(region, nodes) {
   const targets = regionTargets(region);

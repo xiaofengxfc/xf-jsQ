@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   nodeRegion, nodeRegionLabel, regionCandidates, regionPlan, gameRegionsFor, pickRegion,
   nodeInRegion, normalizeRegion, NODE_REGION_PRESETS,
+  isGlobalInstallPath, isIntlRegion, defaultRegionId,
 } from "../shared/server-regions.js";
 import { SERVER_REGION_DATA } from "../shared/server-regions.js";
 import { buildMihomoConfig, regionFirst } from "../src/config.js";
@@ -219,6 +220,43 @@ test("游戏列表条目带上区服：界面靠它决定要不要取线路数",
   assert.deepEqual(pubg.regions.map((item) => item.id), ["asia", "sea", "na", "eu"]);
   assert.equal(pubg.regions[0].domains, undefined, "列表接口不该带区服域名");
   assert.deepEqual(catalogEntry(getGame("eldenring"), 1, null, {}).regions, [], "单机游戏没有区服");
+});
+
+test("国际客户端按安装路径认：HoYoPlay 装的是国际服，米哈游启动器装的是国服", () => {
+  assert.equal(isGlobalInstallPath("D:\\Game\\HoYoPlay\\games\\ZenlessZoneZero Game\\ZenlessZoneZero.exe"), true);
+  assert.equal(isGlobalInstallPath("D:\\Game\\HoYoPlay\\1.20.1.392\\ico\\nap_global.ico"), true);
+  assert.equal(isGlobalInstallPath("C:\\Program Files\\miHoYo Launcher\\games\\ZenlessZoneZero Game\\ZenlessZoneZero.exe"), false);
+  assert.equal(isGlobalInstallPath("D:\\游戏\\米哈游启动器\\绝区零\\ZenlessZoneZero.exe"), false);
+  assert.equal(isGlobalInstallPath("D:\\SteamLibrary\\steamapps\\common\\CS2\\game\\bin\\win64\\cs2.exe"), false);
+  assert.equal(isGlobalInstallPath(""), false);
+  assert.equal(isIntlRegion({ id: "asia", name: "国际服 · 亚服" }), true);
+  assert.equal(isIntlRegion({ id: "cn", name: "国服" }), false);
+});
+
+test("没存过区服时：国际客户端默认国际服，国服客户端仍默认国服", () => {
+  const zzz = gameRegionsFor("zzz");
+  assert.equal(defaultRegionId(zzz), "cn", "国服客户端默认国服");
+  assert.equal(defaultRegionId(zzz, { globalInstall: true }), "asia", "国际客户端默认亚服，不能落在国服·直连上");
+  assert.equal(defaultRegionId([{ id: "cn", name: "国服" }], { globalInstall: true }), "cn", "没有国际服条目时照旧");
+  assert.equal(defaultRegionId([], { globalInstall: true }), "");
+});
+
+test("/api/games/regions 对国际客户端默认选国际服（绝区零国际服）", () => {
+  const app = makeApp({
+    settings: { steamPath: "", gamePaths: {}, gameRegions: {} },
+    gamesCache: {
+      games: [{ id: "zzz", detectedPath: "D:\\Game\\HoYoPlay\\games\\ZenlessZoneZero Game\\ZenlessZoneZero.exe" }],
+    },
+  });
+  const intl = gameLibraryMethods.gameRegionOptions.call(app, "zzz");
+  assert.equal(intl.selected, "asia");
+  app.gamesCache = {
+    games: [{ id: "zzz", detectedPath: "C:\\Program Files\\miHoYo Launcher\\games\\ZenlessZoneZero Game\\ZenlessZoneZero.exe" }],
+  };
+  assert.equal(gameLibraryMethods.gameRegionOptions.call(app, "zzz").selected, "cn", "国服客户端默认国服");
+  // 用户自己选过就以记住的为准，不被默认值覆盖。
+  app.settings.gameRegions = { zzz: "eu" };
+  assert.equal(gameLibraryMethods.gameRegionOptions.call(app, "zzz").selected, "eu");
 });
 
 test("手游 id 也在区服表里（手机端和电脑端共用一张表）", () => {

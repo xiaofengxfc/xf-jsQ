@@ -1,4 +1,4 @@
-<!-- deep-ptc:project-cards v1 next=R1,F51,Q1,T14 -->
+<!-- deep-ptc:project-cards v1 next=R1,F52,Q1,T14 -->
 # Project cards
 
 > Maintained by Deep PTC in DeepSeek Harness: edit in a Deep PTC conversation, view 特点卡片 / Project cards.
@@ -57,6 +57,7 @@
 - **F48** 修复打开加速/代理后网络卡顿、缓慢三处：① 刚连上就把 178 个节点的全量测速排上（连接前的 lastFullTestAt 可能已经过去十几分钟），用户点完加速的十几秒里网络被 12 路并发探测占满——connectOnce 记 fullTestNotBefore（连上后 90 秒静默期），shouldRunFullTest 新增 notBefore 判定；② 代理上正跑着下载/视频时后台全量测速照旧启动——新增 networkBusy（读内核 /connections 的 downloadTotal/uploadTotal，两次采样 700ms 算速率，≥300KB/s 视为忙，读不到按空闲处理），忙时跳过这一轮；③ TUN 网卡 MTU 写死 1500（mihomo 默认 9000），大包还要被代理协议再包一层导致二次分片——默认值与 config 兜底都改为 9000，老配置里的 1500（设置页没有 MTU 开关，只可能是旧默认值）用 upgradeSettings 升级。验证：调度单测（静默期内只探当前线路、有流量时不做全量、忙后仍会补测）、MTU 升级单测、真实后端启动无异常。
 - **F49** 电脑端「更新」页：新增 public/update.html + update.js 与导航「更新」（加速/代理/设置三页都加入口，src/server.js 支持 /update），页面显示当前版本、最新版本、上次检查时间、下载进度与更新日志；electron/main.mjs 增加 updateState 单一状态机（idle/checking/current/available/downloading/downloaded/error/unsupported）与 IPC 桥（xf:update-state/check/download/install/open-release/app-version），preload 暴露 window.xfDesktop.update；下载进度、检查结果由主进程主动推给页面，不靠轮询。浏览器里打开时降级为「只能看版本与发布页」。手动检查不再弹原生弹窗（结果就在页面上），自动检查仍弹窗且同版本不重复打扰；下载完成后的安装由用户点「退出并安装」触发。验证：Electron 真实 preload 渲染三种状态截图（available/downloading/downloaded）、代理页与首页导航回归截图、真实后端 /update 200。
 - **F50** 检测到新版本时的弹窗写明这个版本的更新日志：electron/update-notes.mjs（不依赖 electron 的纯模块）把 release notes 清洗成纯文本——去掉 markdown 标记、内嵌链接与 GitHub 自动生成行的「by @user in https://…/pull/N」附注、丢掉只剩链接的模板页脚，再按行拆成「小标题 + 条目」；弹窗正文改为「新版本 vX（发布于 Y）／安装包约 Z MB／更新日志 + 逐条」，标题写「发现新版本 vX」、正文写「v旧 → v新」。安装完成后重启的「更新完成」弹窗复用同一份清洗结果。验证：6 项单测（清洗、条目拆分、数组形态 releaseNotes、弹窗正文要素、空日志兜底、字节与日期格式化）。
+- **F51** 电脑端补「刷新列表」并让二游国际服认得到：① 新增 POST /api/games/refresh（app.refreshGames：先等本在跑的扫描结束，再作废注册表/全盘目录/本机扫描三处缓存重新全量扫描），工具栏「3 款」旁加「刷新」按钮（扫描中转圈、完成后提示「新发现：绝区零」）；② 修复列表**永远看不到新游戏**的根因——后台全量扫描以前只更新已有条目的图标/进程、从不新增，且界面只在首屏拉一次 /api/games，现在 mergeScannedGames 把扫描到而库里没有的游戏加进列表，status 增加 gamesRevision/gamesScanning，界面轮次变化即重拉列表（窗口开着也能自己出现）；③ 二游国际服：清单给原神/星铁/绝区零/崩坏3 补 HoYoPlay\games\* 安装线索与国际版英文名，注册表显示名折叠后匹配（"Zenless Zone Zero" 能对上 ZenlessZoneZero），驱动 roots 增加 HoYoPlay 目录；按安装路径认国际客户端（isGlobalInstallPath：HoYoPlay/oversea/_global 算国际、miHoYo Launcher/米哈游算国服），没存过区服时国际客户端默认「国际服 · 亚服」而不是默认落在国服·直连。验证：本机 D:\Game\HoYoPlay\games\ZenlessZoneZero Game 真机环境——刷新前列表只有 Steam 1 款，刷新后 Steam/绝区零/鸣潮 3 款，绝区零区服为 国服(直连)/国际服·亚服(选中)/美服/欧服；不点刷新等后台扫描也能自动出现；211 项单测与代码规范检查通过；Electron 离屏截图 shots/refresh-toolbar.png、shots/refresh-click.png、shots/zzz-intl-real.png。
 
 
 ## Completed tasks / 已完成任务

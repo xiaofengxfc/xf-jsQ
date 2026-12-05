@@ -3,10 +3,10 @@
 import fs from "node:fs";
 import path from "node:path";
 import * as gamesWorker from "./games-client.js";
-import { GAMES, catalogEntry, detectGame, detectInstalled, gameBrowseFilter, getGame, invalidateGamesCache, launchGame, localExtras, sortGames, validateGamePath } from "./games.js";
+import { GAMES, catalogEntry, detectGame, detectInstalled, gameBrowseFilter, getGame, invalidateGamesCache, launchGame, localExtras, mergeScannedGames, sortGames, gamesSignature, validateGamePath } from "./games.js";
 import { browseForExecutable, findSteamApp, launchSteam, launchSteamGame, resolveSteamRoot, steamInfo } from "./steam.js";
 import { SETTINGS_FILE, writeJson } from "./app-store.js";
-import { gameRegionsFor, pickRegion, regionPlan } from "../shared/server-regions.js";
+import { defaultRegionId, gameRegionsFor, isGlobalInstallPath, pickRegion, regionPlan } from "../shared/server-regions.js";
 
 // 挂到 AcceleratorApp.prototype 上，调用方式（this.getGames() 等）完全不变。
 export const gameLibraryMethods = {
@@ -27,7 +27,7 @@ getGames(force = false) {
   if (!force && this.gamesCache && now - this.gamesCache.at < 30000) return this.gamesCache.games;
   const saved = this.savedGamePaths();
   const games = this.collectInstalledGames(saved);
-  this.gamesCache = { at: now, games };
+  this.setGamesCache(games);
   this.refreshGameLibrary(saved);
   return games;
 }
@@ -58,14 +58,10 @@ refreshGameLibrary(saved = null) {
       }
       // 界面只显示已安装的游戏，接口也只回这些：未安装的几百款留在 worker 里
       // 用来判定"有没有装"和取图标，不往浏览器发（以前一次 172KB）。
-      const current = this.gamesCache?.games || [];
-      const scanned = new Map((result.games || []).map((game) => [game.id, game]));
-      const merged = current.map((game) => {
-        const fresh = scanned.get(game.id);
-        if (!fresh) return game;
-        return { ...game, icon: game.icon || fresh.icon || "", processes: fresh.processes || game.processes };
-      });
-      this.gamesCache = { at: Date.now(), games: merged };
+      // 扫描到而库里还没有的（经 HoYoPlay 装的绝区零国际服这类）要真的加进列表：
+      // 以前这里只更新已有条目，窗口开着时新装的游戏永远不出现。
+      const merged = mergeScannedGames(this.gamesCache?.games || [], result.games || []);
+      this.setGamesCache(merged);
       this.log("游戏库扫描完成: 已安装 " + merged.length + " 款 / 清单 " + (result.total || 0) + " 款");
       return merged;
     })
@@ -76,6 +72,47 @@ refreshGameLibrary(saved = null) {
     .finally(() => { if (this.gamesScan === task) this.gamesScan = null; });
   this.gamesScan = task;
   return task;
+},
+
+/**
+ * 写回游戏库缓存，并在列表真的变了（id 或安装路径不同）时把轮次 +1。
+ * 界面轮询 status 看到轮次变化才重新拉一次列表：窗口开着装上游戏也能自己出现。
+ */
+setGamesCache(games) {
+  const previous = this.gamesCache?.games;
+  if (previous && gamesSignature(previous) !== gamesSignature(games)) {
+    this.gamesRevision = (this.gamesRevision || 0) + 1;
+  }
+  this.gamesCache = { at: Date.now(), games };
+  return games;
+},
+
+/**
+ * 刷新游戏库（工具栏的「刷新」按钮）：
+ * 注册表、全盘目录、本机扫描三处缓存都带 5 分钟 TTL，不清掉的话刚装的游戏要等过期才认得到。
+ * 只有全量扫描会去查注册表与启动器目录，所以点一次就把全量扫描等完，直接返回新列表。
+ */
+async refreshGames() {
+  // 扫描 worker 是单例：正扫着的时候再调用会拿到那一批旧结果，先等它结束再重扫。
+  if (this.gamesScan) {
+    try { await this.gamesScan; } catch {}
+  }
+  invalidateGamesCache();
+  this.gamesCache = null;
+  this.gamesScan = null;
+  this.gamesDirty = false;
+  const saved = this.savedGamePaths();
+  this.setGamesCache(this.collectInstalledGames(saved));
+  const games = await this.refreshGameLibrary(saved);
+  this.log("手动刷新游戏库: 已安装 " + games.length + " 款");
+  return games;
+},
+
+/** 本机装的是不是国际客户端：同款游戏国服/国际服 exe 同名，只能看安装路径。 */
+isGlobalInstall(gameId) {
+  const entry = (this.gamesCache?.games || []).find((game) => game.id === gameId);
+  const detectedPath = entry?.detectedPath || this.settings.gamePaths?.[gameId] || "";
+  return isGlobalInstallPath(detectedPath);
 },
 
 setGamePath(id, input) {
@@ -185,7 +222,10 @@ gameRegionOptions(id) {
   if (!game) throw new Error("未知游戏");
   const regions = gameRegionsFor(game.id, game);
   const saved = this.settings.gameRegions?.[game.id] || "";
-  const selected = pickRegion(regions, saved);
+  // 没存过区服时：国际客户端（HoYoPlay 装的绝区零/原神等）默认国际服，
+  // 否则默认落在国服会被判成「直连」，用户看到的是「无需加速」，国际服一次都没选中。
+  const fallback = defaultRegionId(regions, { globalInstall: this.isGlobalInstall(game.id) });
+  const selected = pickRegion(regions, saved || fallback);
   return {
     gameId: game.id,
     selected: selected?.id || "",

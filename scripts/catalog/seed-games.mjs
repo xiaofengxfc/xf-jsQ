@@ -131,28 +131,32 @@ export const PC_GAMES = [
   },
 
   // ── 米哈游/二次元 ───────────────────────────────────
+  // 二游国服与国际服是两个客户端、exe 名往往一样，只能靠启动器目录区分：
+  // 国服装在 miHoYo Launcher（米哈游启动器）下，国际服装在 HoYoPlay 下，
+  // 两条路径都要写进 pathHints，否则国际服客户端在本机就认不出来。
   {
     id: "genshin", name: "原神", short: "原", category: "开放世界", tone: "#4aa8ff",
     exeNames: ["YuanShen.exe", "GenshinImpact.exe"], processes: ["YuanShen.exe", "GenshinImpact.exe"],
-    pathHints: ["Genshin Impact", "原神", "miHoYo Launcher\\games\\Genshin Impact Game"],
+    pathHints: ["Genshin Impact", "原神", "miHoYo Launcher\\games\\Genshin Impact Game", "HoYoPlay\\games\\Genshin Impact Game"],
     aliases: ["Genshin Impact"],
   },
   {
     id: "starrail", name: "崩坏：星穹铁道", short: "星", category: "回合制", tone: "#7b61ff",
     exeNames: ["StarRail.exe"], processes: ["StarRail.exe"],
-    pathHints: ["Star Rail", "崩坏：星穹铁道", "miHoYo Launcher\\games\\Star Rail Game"],
-    aliases: ["Star Rail", "星铁"],
+    pathHints: ["Star Rail", "崩坏：星穹铁道", "miHoYo Launcher\\games\\Star Rail Game", "HoYoPlay\\games\\Star Rail Game"],
+    aliases: ["Star Rail", "星铁", "Honkai: Star Rail", "Honkai Star Rail"],
   },
   {
     id: "zzz", name: "绝区零", short: "绝", category: "动作", tone: "#f5a623",
     exeNames: ["ZenlessZoneZero.exe"], processes: ["ZenlessZoneZero.exe"],
-    pathHints: ["ZenlessZoneZero", "绝区零", "miHoYo Launcher\\games\\ZenlessZoneZero Game"],
-    aliases: ["Zenless Zone Zero"],
+    pathHints: ["ZenlessZoneZero", "绝区零", "miHoYo Launcher\\games\\ZenlessZoneZero Game", "HoYoPlay\\games\\ZenlessZoneZero Game"],
+    aliases: ["Zenless Zone Zero", "ZenlessZoneZero"],
   },
   {
     id: "honkai3", name: "崩坏3", short: "崩", category: "动作", tone: "#5b8def",
     exeNames: ["BH3.exe"], processes: ["BH3.exe"],
-    pathHints: ["崩坏3", "Honkai Impact 3rd", "BH3"],
+    pathHints: ["崩坏3", "Honkai Impact 3rd", "BH3", "miHoYo Launcher\\games\\BH3", "HoYoPlay\\games\\Honkai Impact 3rd Game"],
+    aliases: ["Honkai Impact 3rd", "HI3"],
   },
   {
     id: "wuthering", name: "鸣潮", short: "鸣", category: "开放世界", tone: "#2f9e8f",

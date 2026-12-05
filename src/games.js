@@ -74,6 +74,13 @@ export function gameExeHint(id) {
 export function invalidateGamesCache() {
   iconHint.clear();
   invalidateLocalGames();
+  resetScanCaches();
+}
+
+/** 注册表与全盘目录的探测结果各自有 5 分钟 TTL：手动刷新列表要把它们一起作废。 */
+export function resetScanCaches() {
+  registryCache = null;
+  rootsCache = null;
 }
 
 export function getGame(id, steamRoot = "") {
@@ -194,12 +201,30 @@ export function registryKeywords(game) {
   return [game.name, ...hints].filter((item) => item && item.length >= 2);
 }
 
+/**
+ * 注册表显示名折叠成「只剩字母、数字与汉字」再比：
+ * 国际版常常把名字拆成单词（Zenless Zone Zero / Honkai: Star Rail），
+ * 按原样做子串匹配永远对不上清单里写的 ZenlessZoneZero。
+ */
+function foldName(value) {
+  return String(value || "").toLowerCase().replace(/[^a-z0-9\u4e00-\u9fa5]+/g, "");
+}
+
+/** 注册表条目名能不能认成这款游戏：关键词折叠后做子串匹配（"Zenless Zone Zero" ≈ "ZenlessZoneZero"）。 */
+export function registryNameMatches(keywords, displayName) {
+  const name = foldName(displayName);
+  if (!name) return false;
+  return (Array.isArray(keywords) ? keywords : []).some((keyword) => {
+    const key = foldName(keyword);
+    return key.length >= 2 && name.includes(key);
+  });
+}
+
 function findInRegistry(game) {
   const keywords = registryKeywords(game);
   if (!keywords.length) return null;
   for (const item of registryPrograms()) {
-    const name = String(item.DisplayName || "").toLowerCase();
-    if (!keywords.some((keyword) => name.includes(keyword.toLowerCase()))) continue;
+    if (!registryNameMatches(keywords, item.DisplayName)) continue;
     const candidates = [item.InstallLocation];
     if (item.DisplayIcon) candidates.push(String(item.DisplayIcon).replace(/,\d+$/, "").replace(/^"|"$/g, ""));
     for (const candidate of candidates) {
@@ -244,7 +269,9 @@ function driveRoots() {
     const drive = String.fromCharCode(code) + ":\\";
     try { if (fs.existsSync(drive)) roots.push(drive); } catch {}
   }
-  const subdirs = ["", "Program Files", "Program Files (x86)", "Games", "Game", "WeGameApps", "Epic Games", "Riot Games", "miHoYo Launcher\\games", "SteamLibrary\\steamapps\\common", "游戏"];
+  // 启动器目录也要扫：HoYoPlay（国际服）与米哈游启动器（国服）默认都装在盘符根下的 Launcher\games\，
+  // 二游靠这里才认得到；不给注册表线索时也能兜住。
+  const subdirs = ["", "Program Files", "Program Files (x86)", "Games", "Game", "WeGameApps", "Epic Games", "Riot Games", "miHoYo Launcher\\games", "HoYoPlay", "HoYoPlay\\games", "SteamLibrary\\steamapps\\common", "游戏"];
   const all = [];
   for (const drive of roots) for (const sub of subdirs) all.push(path.join(drive, sub));
   rootsCache = { at: Date.now(), paths: all };
@@ -445,6 +472,30 @@ export function sortGames(games) {
   const merged = [...games];
   merged.sort((left, right) => (Number(right.installed) - Number(left.installed)) || ((left.order ?? 9999) - (right.order ?? 9999)));
   return merged.map(({ order, ...game }) => game);
+}
+
+/** 列表指纹：id + 识别到的路径。变了才需要让界面重新拉一次，避免无意义重建左栏。 */
+export function gamesSignature(games) {
+  return (games || []).map((game) => String(game.id || "") + "@" + String(game.detectedPath || "")).join("|");
+}
+
+/**
+ * 把后台全量扫描结果并回游戏库：
+ * - 库里已有的条目补图标与进程名（界面不闪、不重排）；
+ * - 扫描到但库里还没有的直接加进去。只有全量扫描才查注册表与启动器目录，
+ *   经 HoYoPlay 装的绝区零国际服、没走 Steam 的国内网游都靠这一步才进得了左栏。
+ */
+export function mergeScannedGames(current = [], scanned = []) {
+  const list = Array.isArray(current) ? current : [];
+  const fresh = new Map((scanned || []).filter(Boolean).map((game) => [game.id, game]));
+  const merged = list.map((game) => {
+    const found = fresh.get(game.id);
+    if (!found) return game;
+    fresh.delete(game.id);
+    return { ...game, icon: game.icon || found.icon || "", processes: found.processes || game.processes };
+  });
+  const added = [...fresh.values()].filter((game) => game.installed);
+  return [...merged, ...added];
 }
 
 /**
