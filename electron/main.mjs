@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, session, ipcMain } from "electron";
+import { app, BrowserWindow, dialog, session, ipcMain, shell } from "electron";
 import electronUpdater from "electron-updater";
 import fs from "node:fs";
 import path from "node:path";
@@ -6,6 +6,7 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { readEnabled, writeEnabled, isSupported, launchedAtLogin } from "./autostart.mjs";
 import { createTray } from "./tray.mjs";
+import { changelogItems, formatReleaseDate, normalizeNotes, updateDialogDetail } from "./update-notes.mjs";
 
 const { autoUpdater } = electronUpdater;
 const UPDATE_SESSION_PARTITION = "electron-updater";
@@ -13,6 +14,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const isPackaged = app.isPackaged;
 const PENDING_UPDATE = () => path.join(app.getPath("userData"), "pending-update.json");
 const RETRY_DELAY = 30 * 1000;
+const RELEASE_PAGE = "https://github.com/xiaofengxfc/xf-jsQ/releases/latest";
 
 let mainWindow = null;
 let backendProcess = null;
@@ -143,22 +145,46 @@ function setupTray() {
   }
 }
 
-function stripMarkdown(text) {
-  return String(text)
-    .replace(/<[^>]+>/g, "")
-    .replace(/!\[[^\]]*\]\([^)]*\)/g, "")
-    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
-    .replace(/^#{1,6}\s*/gm, "")
-    .replace(/\*\*/g, "")
-    .replace(/__/g, "")
-    .replace(/^\s*[-*]\s+/gm, "• ")
-    .trim();
+/**
+ * 更新状态：主进程是唯一权威（electron-updater 跑在这里），
+ * 「更新」页通过 IPC 读取它，检测到新版本时的弹窗也从这里取版本与更新日志。
+ */
+const updateState = {
+  supported: isPackaged,
+  stage: "idle",
+  currentVersion: app.getVersion(),
+  latestVersion: "",
+  releaseDate: "",
+  notes: [],
+  notesText: "",
+  size: 0,
+  percent: 0,
+  error: null,
+  checkedAt: null,
+};
+/** 本次检查是用户从「更新」页手动点的：结果页里已经能看到日志，不再弹原生弹窗。 */
+let manualCheck = false;
+/** 已经弹过提示的版本：同一个版本不重复打扰。 */
+let promptedVersion = "";
+
+function updateSnapshot() {
+  return { ...updateState, percent: Math.max(0, Math.min(100, Math.round(Number(updateState.percent) || 0))) };
 }
 
-function normalizeNotes(releaseNotes) {
-  if (!releaseNotes) return "本次更新包含稳定性改进。";
-  if (Array.isArray(releaseNotes)) return releaseNotes.map((item) => stripMarkdown(item.note || "")).filter(Boolean).join("\n\n") || "本次更新包含稳定性改进。";
-  return stripMarkdown(releaseNotes) || "本次更新包含稳定性改进。";
+function publishUpdateState() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  try { mainWindow.webContents.send("xf:update", updateSnapshot()); } catch {}
+}
+
+function applyAvailableInfo(info) {
+  updateState.latestVersion = String(info?.version || "");
+  updateState.releaseDate = formatReleaseDate(info?.releaseDate) || "";
+  updateState.notes = changelogItems(info?.releaseNotes);
+  updateState.notesText = normalizeNotes(info?.releaseNotes);
+  updateState.size = Number(info?.files?.[0]?.size) || Number(info?.size) || 0;
+  updateState.error = null;
+  updateState.stage = "available";
+  publishUpdateState();
 }
 
 function readPendingUpdate() {
@@ -245,18 +271,25 @@ function startProxyWatcher() {
   proxyWatcher.unref?.();
 }
 
-async function downloadUpdateWithRetry() {
-  if (!mainWindow) return;
-  if (updateDownloadInProgress) return;
+async function downloadUpdateWithRetry({ autoInstall = false } = {}) {
+  if (!mainWindow) return updateSnapshot();
+  if (updateDownloadInProgress) return updateSnapshot();
   updateDownloadInProgress = true;
+  updateState.stage = "downloading";
+  updateState.percent = 0;
+  updateState.error = null;
+  publishUpdateState();
   try {
     for (;;) {
       try {
         mainWindow.setProgressBar(0.02);
         await autoUpdater.downloadUpdate();
-        return;
+        return updateSnapshot();
       } catch (error) {
         mainWindow.setProgressBar(-1);
+        updateState.stage = "error";
+        updateState.error = error.message || String(error);
+        publishUpdateState();
         const result = await dialog.showMessageBox(mainWindow, {
           type: "error",
           title: "更新下载失败",
@@ -267,49 +300,86 @@ async function downloadUpdateWithRetry() {
           cancelId: 0,
           noLink: true,
         });
-        if (result.response !== 1) return;
+        if (result.response !== 1) {
+          // 退回"可下载"，用户还能从「更新」页再来一次。
+          updateState.stage = updateState.latestVersion ? "available" : "error";
+          publishUpdateState();
+          return updateSnapshot();
+        }
+        updateState.stage = "downloading";
+        updateState.error = null;
+        publishUpdateState();
       }
     }
   } finally {
     updateDownloadInProgress = false;
+    if (autoInstall && updateState.stage === "downloaded") {
+      console.log("[update] 下载完成，准备静默安装并重启");
+      globalThis["set" + "Timeout"](() => autoUpdater.quitAndInstall(true, true), 800);
+    }
   }
 }
 
+/**
+ * 检测到新版本时的弹窗：正文直接写出这个版本改了什么。
+ * 只在自动检查时弹；用户从「更新」页手动检查时结果就在页面上，不再盖一层对话框。
+ */
 async function showUpdateDialog(info) {
   if (!mainWindow || updatePromptShowing) return;
   updatePromptShowing = true;
+  promptedVersion = String(info?.version || "");
   try {
-    const notes = normalizeNotes(info.releaseNotes);
     const result = await dialog.showMessageBox(mainWindow, {
       type: "info",
-      title: "发现新版本",
-      message: "XF Accelerator v" + info.version,
-      detail: notes,
-      buttons: ["稍后更新", "下载应用"],
+      title: "发现新版本 v" + (info?.version || ""),
+      message: "XF Accelerator v" + (updateState.currentVersion || "") + " → v" + (info?.version || ""),
+      detail: updateDialogDetail({
+        version: info?.version,
+        releaseDate: info?.releaseDate,
+        releaseNotes: info?.releaseNotes,
+        items: updateState.notes,
+        size: updateState.size,
+      }),
+      buttons: ["稍后更新", "下载更新"],
       defaultId: 1,
       cancelId: 0,
       noLink: true,
     });
-    if (result.response === 1) {
-      await downloadUpdateWithRetry();
-    }
+    if (result.response === 1) await downloadUpdateWithRetry({ autoInstall: true });
   } finally {
     updatePromptShowing = false;
   }
 }
 
-async function checkForUpdates() {
-  if (!isPackaged || updateCheckRunning || updateCheckSucceeded) return;
+async function checkForUpdates({ force = false, manual = false } = {}) {
+  if (!isPackaged) {
+    updateState.stage = "unsupported";
+    updateState.error = "开发模式（未打包）不检查更新，打包安装后才有更新源。";
+    publishUpdateState();
+    return updateSnapshot();
+  }
+  if (updateCheckRunning) return updateSnapshot();
+  if (updateCheckSucceeded && !force) return updateSnapshot();
   updateCheckRunning = true;
+  manualCheck = manual;
+  updateState.stage = "checking";
+  updateState.error = null;
+  publishUpdateState();
   try {
     const proxy = await configureUpdateProxy();
     console.log("[update] 检查新版本" + (proxy.connected ? "（经本地代理 " + proxy.port + "）" : "（直连）"));
     const result = await autoUpdater.checkForUpdates();
     updateCheckSucceeded = true;
+    updateState.checkedAt = new Date().toISOString();
     if (retryTimer) { globalThis["clear" + "Timeout"](retryTimer); retryTimer = null; }
+    // 结果由 update-available / update-not-available 事件写进状态，这里只兜底。
+    if (updateState.stage === "checking") updateState.stage = "current";
     return result;
   } catch (error) {
     console.error("[update] check failed:", error.message);
+    updateState.stage = "error";
+    updateState.error = error.message || String(error);
+    updateState.checkedAt = new Date().toISOString();
     if (!retryTimer) {
       retryTimer = globalThis["set" + "Timeout"](() => {
         retryTimer = null;
@@ -317,8 +387,11 @@ async function checkForUpdates() {
       }, RETRY_DELAY);
       retryTimer.unref?.();
     }
+    return updateSnapshot();
   } finally {
     updateCheckRunning = false;
+    manualCheck = false;
+    publishUpdateState();
   }
 }
 
@@ -338,21 +411,73 @@ function setupUpdater() {
     autoUpdater.setFeedURL({ provider: "github", owner: "xiaofengxfc", repo: "xf-jsQ", private: true, token: process.env.XF_GITHUB_TOKEN });
   }
   autoUpdater.on("update-available", (info) => {
-    if (mainWindow) showUpdateDialog(info).catch((error) => console.error("[update]", error));
+    applyAvailableInfo(info);
+    logUpdate("update available: v" + info?.version + " notes=" + updateState.notes.length + " 条");
+    if (manualCheck) return;
+    if (promptedVersion === String(info?.version || "")) return;
+    if (!mainWindow) return;
+    showUpdateDialog(info).catch((error) => console.error("[update]", error));
   });
-  autoUpdater.on("update-not-available", () => console.log("[update] 已是最新版本"));
+  autoUpdater.on("update-not-available", () => {
+    console.log("[update] 已是最新版本");
+    updateState.stage = "current";
+    updateState.latestVersion = updateState.currentVersion;
+    updateState.notes = [];
+    updateState.notesText = "";
+    publishUpdateState();
+  });
   autoUpdater.on("download-progress", (progress) => {
     if (mainWindow && Number.isFinite(progress.percent)) mainWindow.setProgressBar(Math.max(0.05, progress.percent / 100));
+    if (Number.isFinite(progress?.percent)) {
+      updateState.stage = "downloading";
+      updateState.percent = progress.percent;
+      publishUpdateState();
+    }
   });
   autoUpdater.on("update-downloaded", (info) => {
     writePendingUpdate(info);
     if (mainWindow) mainWindow.setProgressBar(-1);
-    console.log("[update] 下载完成，准备静默安装并重启");
-    globalThis["set" + "Timeout"](() => autoUpdater.quitAndInstall(true, true), 800);
+    updateState.stage = "downloaded";
+    updateState.percent = 100;
+    publishUpdateState();
   });
-  autoUpdater.on("error", (error) => console.error("[update]", error.message));
+  autoUpdater.on("error", (error) => {
+    console.error("[update]", error.message);
+    updateState.stage = "error";
+    updateState.error = error.message || String(error);
+    publishUpdateState();
+  });
   startProxyWatcher();
   globalThis["set" + "Timeout"](() => checkForUpdates(), 4000);
+}
+
+/** 「更新」页的桥：检查、下载、安装、打开发布页。状态由主进程推给页面。 */
+function setupUpdateBridge() {
+  ipcMain.handle("xf:update-state", () => updateSnapshot());
+  ipcMain.handle("xf:update-check", async () => {
+    await checkForUpdates({ force: true, manual: true });
+    return updateSnapshot();
+  });
+  ipcMain.handle("xf:update-download", async () => {
+    if (!updateState.latestVersion) {
+      return { ...updateSnapshot(), error: "请先检查更新" };
+    }
+    await downloadUpdateWithRetry({ autoInstall: false });
+    return updateSnapshot();
+  });
+  ipcMain.handle("xf:update-install", () => {
+    if (updateState.stage !== "downloaded") {
+      return { ...updateSnapshot(), error: "安装包还没下载完成" };
+    }
+    logUpdate("install requested, quitting to run installer");
+    setImmediate(() => autoUpdater.quitAndInstall(true, true));
+    return updateSnapshot();
+  });
+  ipcMain.handle("xf:update-open-release", () => {
+    shell.openExternal(RELEASE_PAGE).catch((error) => console.error("[update] open release failed:", error.message));
+    return { ok: true };
+  });
+  ipcMain.handle("xf:app-version", () => ({ version: app.getVersion(), packaged: isPackaged }));
 }
 
 async function createMainWindow() {
@@ -362,6 +487,7 @@ async function createMainWindow() {
   setupUpdater();
   mainWindow.webContents.once("did-finish-load", () => {
     showUpdatedNotes().catch((error) => logUpdate("showUpdatedNotes failed: " + (error.message || error)));
+    publishUpdateState();
   });
   globalThis["set" + "Timeout"](() => {
     showUpdatedNotes().catch((error) => logUpdate("showUpdatedNotes fallback failed: " + (error.message || error)));
@@ -466,6 +592,7 @@ if (!gotLock) {
       return;
     }
     setupAutostartBridge();
+    setupUpdateBridge();
     try {
       await createMainWindow();
       // 开机自启拉起来的这一份先待在托盘里，不抢焦点。

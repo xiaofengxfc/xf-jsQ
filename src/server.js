@@ -54,7 +54,7 @@ function serveStatic(request, response, pathname) {
   const baseDir = shared ? SHARED_DIR : PUBLIC_DIR;
   const relative = shared
     ? pathname.slice("/shared/".length)
-    : pathname === "/" ? "index.html" : pathname === "/settings" || pathname === "/settings/" ? "settings.html" : pathname === "/proxy" || pathname === "/proxy/" ? "proxy.html" : pathname.replace(/^\/+/, "");
+    : pathname === "/" ? "index.html" : pathname === "/settings" || pathname === "/settings/" ? "settings.html" : pathname === "/proxy" || pathname === "/proxy/" ? "proxy.html" : pathname === "/update" || pathname === "/update/" ? "update.html" : pathname.replace(/^\/+/, "");
   const filePath = path.resolve(baseDir, relative);
   if (!filePath.startsWith(baseDir + path.sep)) {
     response.writeHead(403);
