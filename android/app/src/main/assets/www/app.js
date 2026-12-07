@@ -177,8 +177,26 @@ function renderSubscriptions(list) {
     '<div class="sub-row"><div class="sub-row-main"><strong>' + escapeHtml(item.name || ("订阅 " + item.id)) + '</strong>' +
     '<small>' + escapeHtml(item.url) + '</small></div>' +
     '<span class="sub-count">' + item.count + " 个</span>" +
+    '<button class="link-btn sub-refresh" data-id="' + item.id + '">刷新</button>' +
     '<button class="link-btn sub-remove" data-id="' + item.id + '">删除</button></div>'
   )).join("");
+  $$(".sub-refresh").forEach((button) => button.addEventListener("click", async () => {
+    button.disabled = true;
+    button.textContent = "刷新中…";
+    try {
+      state.status = await api("/api/subscriptions/refresh", { id: Number(button.dataset.id) });
+      box.dataset.signature = "";
+      render();
+      // 刷新后节点整套换掉、旧延迟全部作废，顺手重测一遍，
+      // 不然自动选路会对着没有任何延迟的节点瞎选。
+      runTest("订阅已刷新，正在重新测速…");
+    } catch (error) {
+      toast(error.message || String(error));
+    } finally {
+      button.disabled = false;
+      button.textContent = "刷新";
+    }
+  }));
   $$(".sub-remove").forEach((button) => button.addEventListener("click", async () => {
     button.disabled = true;
     try {
@@ -571,12 +589,13 @@ async function toggleConnect() {
   toast("正在建立全局代理…");
 }
 
-async function runTest() {
+// message 只在程序里调用时传字符串；测速按钮直接把它当点击事件传进来，非字符串就用默认提示。
+async function runTest(message) {
   if (state.busy) return;
   state.busy = true;
   $("#testBtn").disabled = true;
   $("#testBtn").textContent = "测速中…";
-  toast("正在测速全部节点，请稍候…");
+  toast(typeof message === "string" ? message : "正在测速全部节点，请稍候…");
   try {
     state.status = await api("/api/test", {});
     render();
