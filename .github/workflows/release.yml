@@ -135,6 +135,19 @@ jobs:
       - name: Download mihomo Android core
         run: npm run fetch-android-core
 
+      # 绑定文件与 .so 是构建产物，不入库：这里按源码重新生成。
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Build Rust core for Android
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/29.0.14206865
+        run: node scripts/build-android-ffi.mjs
+
       - name: Restore Android signing keystore
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
