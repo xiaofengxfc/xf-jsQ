@@ -192,6 +192,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # 生成发布说明要读提交历史，默认的浅克隆看不到。
+          fetch-depth: 0
 
       - uses: actions/download-artifact@v4
         with:
@@ -227,11 +230,30 @@ jobs:
           }, null, 2));
           NODE
 
+      # 发布说明：优先用仓库里的 RELEASE_NOTES.md（每次发版前手写），
+      # 没有就按提交标题生成一份——`generate_release_notes` 只会给一个
+      # compare 链接，用户看不到这个版本到底改了什么。
+      - name: Compose release notes
+        run: |
+          mkdir -p release-files
+          if [ -f RELEASE_NOTES.md ]; then
+            cp RELEASE_NOTES.md release-files/notes.md
+            exit 0
+          fi
+          previous=$(git describe --tags --abbrev=0 "${GITHUB_REF_NAME}^" 2>/dev/null || true)
+          if [ -n "$previous" ]; then range="$previous..${GITHUB_REF_NAME}"; else range="HEAD~20..HEAD"; fi
+          {
+            echo "## 本版变更"
+            echo
+            git log --pretty=format:'- %s' "$range" -- 2>/dev/null | grep -v '版本号升至' || echo '- 细节见提交记录'
+          } > release-files/notes.md || true
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
           name: XF Accelerator ${{ github.ref_name }}
+          body_path: release-files/notes.md
           generate_release_notes: true
           files: |
             release-files/*.exe
