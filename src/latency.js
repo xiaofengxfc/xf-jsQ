@@ -42,6 +42,43 @@ function stats(values, failures, samples) {
   };
 }
 
+/**
+ * 主目标之外的备选测速目标。
+ * 同一个节点对不同域名的可达性差别很大（机场有的出口只放行部分域名、有的域名在该地区被干扰），
+ * 以前只认 gstatic 一个目标，测不通就直接判「不可用」，实际上换个目标就能通。
+ */
+export const BACKUP_TEST_URLS = [
+  "https://cp.cloudflare.com/generate_204",
+  "http://www.gstatic.com/generate_204",
+];
+
+/** 一轮测速里一个节点都没通：多半是测速目标/内核/网络的问题，不是这些节点全坏了。 */
+export function allProbesFailed(results) {
+  const list = Array.isArray(results) ? results : [];
+  return list.length > 1 && list.every((item) => !item || item.avg == null);
+}
+
+/**
+ * 把一次探测结果并进这个节点的历史记录。
+ * 一次失败不足以判死：已经有可用结果时先保留（记一次连续失败），连续确认失败才翻成不可用。
+ * 界面靠 avg 是否为空区分「不可用」，所以未确认的失败必须留住上一次的 avg。
+ */
+export function mergeProbeResult(previous, result, options = {}) {
+  const confirmFailures = Math.max(1, Number(options.confirmFailures) || 2);
+  const prior = previous && typeof previous === "object" ? previous : null;
+  if (result && result.avg != null) return { ...result, failStreak: 0, lastError: null };
+  const failStreak = Number(prior?.failStreak || 0) + 1;
+  const confirmed = failStreak >= confirmFailures;
+  // 只有「上一轮还能用、这次没测通」才先留着：本来就测不通的节点该照实标不可用。
+  const keepPrevious = !confirmed && prior && prior.avg != null;
+  const base = keepPrevious ? { ...prior } : { ...(result || {}) };
+  return {
+    ...base,
+    failStreak,
+    lastError: String((result?.errors || [])[0] || result?.error || "探测失败"),
+  };
+}
+
 export async function measureNode(core, node, options = {}) {
   const samples = Math.max(1, Number(options.samples) || 3);
   const url = options.url || "https://www.gstatic.com/generate_204";

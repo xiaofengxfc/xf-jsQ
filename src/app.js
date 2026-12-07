@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process";
 import { PROJECT_ROOT, MihomoCore, corePath, isAdmin } from "./core.js";
 import { fetchSubscription } from "./subscription.js";
 import { buildMihomoConfig, renderMihomoConfig } from "./config.js";
-import { measureAll, AutoSelector } from "./latency.js";
+import { measureAll, AutoSelector, BACKUP_TEST_URLS, allProbesFailed, mergeProbeResult } from "./latency.js";
 import { backupSystemProxy, clearSystemProxy, getSystemProxy, setSystemProxy } from "./systemproxy.js";
 import { browseForExecutable, findSteamApp, launchSteam, launchSteamGame, resolveSteamRoot, steamInfo } from "./steam.js";
 import { gameLibraryMethods } from "./app-games.js";
@@ -61,6 +61,21 @@ export function upgradeSettings(settings) {
   return next;
 }
 
+/**
+ * 测速目标必须是 http/https 链接：存着「www.gstatic.com/generate_204」这类缺协议的写法，
+ * 内核的每一次测速都会失败，界面上一百多个节点就全成了「不可用」，而节点其实好好的。
+ */
+export function normalizeTestUrl(value) {
+  const text = String(value ?? "").trim();
+  if (!text) return DEFAULT_SETTINGS.testUrl;
+  try {
+    const parsed = new URL(text);
+    return /^https?:$/.test(parsed.protocol) ? parsed.toString() : DEFAULT_SETTINGS.testUrl;
+  } catch {
+    return DEFAULT_SETTINGS.testUrl;
+  }
+}
+
 /** 连接成功后的静默期：这段时间内不做后台全量测速，先把刚建立的连接让给用户。 */
 const FULL_TEST_GRACE_MS = 90000;
 
@@ -96,6 +111,7 @@ export class AcceleratorApp {
   constructor() {
     fs.mkdirSync(DATA_DIR, { recursive: true });
     this.settings = upgradeSettings({ ...DEFAULT_SETTINGS, ...readJson(SETTINGS_FILE, {}) });
+    this.settings.testUrl = normalizeTestUrl(this.settings.testUrl);
     const cached = readJson(NODES_FILE, null);
     // 手动改坏/旧版本写坏的 nodes.json 不能让程序起不来：
     // 只保留结构完整的订阅，全都不可用时按"还没导入订阅"继续启动。
@@ -171,6 +187,7 @@ export class AcceleratorApp {
     // 连接自愈状态：心跳、内核监护、网络变化都汇总到这里。
     this.healthTimer = null;
     this.healthFailures = 0;
+    this.healthChecking = false;
     this.healthLastTick = 0;
     this.recovering = false;
     this.recoverCount = 0;
@@ -533,6 +550,32 @@ export class AcceleratorApp {
     await this.core.start(this.buildConfig("system"), { mode: "system" });
   }
 
+  /**
+   * 测速目标：主目标 + 备选目标。
+   * 同一个节点对不同域名的可达性差别很大（有的机场出口只放行部分域名），
+   * 只认一个目标时，节点明明能带走游戏流量，测速却报「不可用」。
+   */
+  testTargets() {
+    const primary = normalizeTestUrl(this.settings.testUrl);
+    return [primary, ...BACKUP_TEST_URLS.filter((url) => url !== primary)];
+  }
+
+  /**
+   * 探测单个节点的真实往返：主目标不通就换备选目标再试。
+   * 心跳/自动选路都走这里，免得某一个测速目标不可达就被当成节点挂了、白白换线。
+   */
+  async probeNodeDelay(name, timeout = 5000) {
+    let lastError = null;
+    for (const url of this.testTargets()) {
+      try {
+        return await this.core.proxyDelay(name, url, timeout);
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    throw lastError || new Error("探测失败");
+  }
+
   async testNodes(names, options = {}) {
     if (!this.nodes.length) throw new Error("请先导入订阅");
     // 手动测速不能和建连/导入订阅抢内核；后台测速（silent）由调用方自己保证。
@@ -552,54 +595,82 @@ export class AcceleratorApp {
       const samples = Math.max(1, Number(options.samples) || Number(this.settings.samples) || 1);
       const timeout = Math.max(1000, Number(options.timeout) || 5000);
       const concurrency = Math.max(1, Number(options.concurrency) || 12);
+      const testTargets = this.testTargets();
       // 每测完一个节点就回填：以前要等 178 个节点全测完（几分钟）界面才开始有数字，
       // 用户就以为"大部分节点测不出"。
-      const publish = (result) => {
-        if (this.core.startedAt !== coreAtStart) return;
-        this.latencies.set(result.name, result);
-        this.testedNodes.add(result.name);
+      // 只有测通才写延迟：失败先不写，免得一次抖动就把上一轮能用结果冲成「不可用」。
+      const record = (result) => {
+        if (!result || this.core.startedAt !== coreAtStart) return;
+        if (result.avg !== null) {
+          this.latencies.set(result.name, { ...result, failStreak: 0, lastError: null });
+          this.testedNodes.add(result.name);
+        }
         measured.add(result.name);
         if (result.avg !== null) aliveNames.add(result.name);
         this.testProgress = { ...this.testProgress, tested: measured.size, alive: aliveNames.size };
       };
       const results = await measureAll(this.core, targets, {
-        url: this.settings.testUrl,
+        url: testTargets[0],
         samples,
         timeout,
         concurrency,
-        onResult: publish,
+        onResult: record,
       });
-      // 单样本失败经常只是握手抖动：失败节点补测一次再判定不可用。
-      const failed = results.filter((item) => item.avg === null);
-      if (failed.length) {
-        const retryTargets = failed
+      // 测不通的节点换备选目标补测：单样本失败经常只是握手抖动，
+      // 而"主目标这条线走不通"更常见（节点本身没问题，能带走别的流量）。
+      for (const fallback of testTargets.slice(1)) {
+        if (this.core.startedAt !== coreAtStart) break;
+        const pending = results.filter((item) => item.avg === null);
+        if (!pending.length) break;
+        const retryTargets = pending
           .map((item) => this.nodes.find((node) => node.name === item.name))
           .filter(Boolean);
+        if (!retryTargets.length) break;
         const retries = await measureAll(this.core, retryTargets, {
-          url: this.settings.testUrl,
+          url: fallback,
           samples: 1,
           timeout: Math.max(timeout, 7000),
-          concurrency: Math.min(8, retryTargets.length),
+          // 补测并发压低：全量失败时几十上百个节点一起重测，高并发只会继续超时。
+          concurrency: Math.min(6, retryTargets.length),
         });
         for (const retry of retries) {
           const index = results.findIndex((item) => item.name === retry.name);
           if (index !== -1) results[index] = retry;
-          publish(retry);
+          record(retry);
         }
-        results.sort((a, b) => a.score - b.score);
       }
       // 预热/后台测速途中用户点了「开始加速」会重启内核，这一轮往返全部作废。
       if (this.core.startedAt !== coreAtStart) {
         this.log("测速期间内核重新加载，本轮结果作废");
         return [];
       }
+      // 一轮里所有节点都没测通：问题在测速这一侧（目标不可达/网络断了/刚重建内核），
+      // 不是这些节点全坏了，保留上一轮结果，不能刷成一屏「不可用」。
+      if (allProbesFailed(results)) {
+        this.log("本轮 " + results.length + " 个节点全部没测通，按测速目标不可达处理，保留上一轮结果", "error");
+      } else {
+        for (const result of results) {
+          if (result.avg !== null) continue;
+          // 一次没测通不算不可用：上一轮还能用的节点先留着，连续两轮都失败才翻成不可用。
+          const merged = mergeProbeResult(this.latencies.get(result.name), result);
+          this.latencies.set(result.name, merged);
+          this.testedNodes.add(result.name);
+          measured.add(result.name);
+          if (merged.avg !== null) aliveNames.add(result.name);
+        }
+      }
+      const finalResults = results
+        .map((item) => this.latencies.get(item.name) || item)
+        .sort((a, b) => a.score - b.score);
+      aliveNames.clear();
+      for (const item of finalResults) if (item.avg !== null) aliveNames.add(item.name);
       this.lastTestAt = new Date().toISOString();
-      const aliveCount = results.filter((item) => item.avg !== null).length;
-      const fastest = results.find((item) => item.avg !== null);
-      this.log("测速完成: " + aliveCount + "/" + results.length + " 个节点可用" + (fastest ? "，最快 " + fastest.avg + "ms" : ""));
-      const currentResult = this.selected ? results.find((item) => item.name === this.selected) : null;
+      const aliveCount = finalResults.filter((item) => item.avg !== null).length;
+      const fastest = finalResults.find((item) => item.avg !== null);
+      this.log("测速完成: " + aliveCount + "/" + finalResults.length + " 个节点可用" + (fastest ? "，最快 " + fastest.avg + "ms" : ""));
+      const currentResult = this.selected ? finalResults.find((item) => item.name === this.selected) : null;
       if (!this.connected && (!currentResult || currentResult.avg === null)) {
-        const best = results.find((item) => item.avg !== null);
+        const best = finalResults.find((item) => item.avg !== null);
         if (best) {
           this.selected = best.name;
           this.settings.selectedNode = best.name;
@@ -607,8 +678,8 @@ export class AcceleratorApp {
           this.log("自动选择节点: " + best.name + " (" + best.avg + "ms)", "switch");
         }
       }
-      if (this.connected && this.settings.autoSelect && !this.settings.pinnedNode) await this.applyDecision(results);
-      return results;
+      if (this.connected && this.settings.autoSelect && !this.settings.pinnedNode) await this.applyDecision(finalResults);
+      return finalResults;
     } catch (error) {
       this.lastError = error.message;
       this.log("测速失败: " + error.message, "error");
@@ -894,6 +965,8 @@ export class AcceleratorApp {
           throw new Error("端口必须填写 1024–65535 之间的整数");
         }
         this.settings[key] = numeric;
+      } else if (key === "testUrl") {
+        this.settings.testUrl = normalizeTestUrl(value);
       } else {
         this.settings[key] = value;
       }
@@ -1037,7 +1110,7 @@ export class AcceleratorApp {
     const name = this.selected || this.fastestNodeName() || this.nodes[0]?.name;
     if (!name || !this.core.running) return;
     try {
-      const delay = await this.core.proxyDelay(name, this.settings.testUrl, 5000);
+      const delay = await this.probeNodeDelay(name, 5000);
       this.recordLatency(name, delay);
       this.nodeFailures = 0;
     } catch {
@@ -1102,6 +1175,18 @@ export class AcceleratorApp {
   async checkHealth() {
     if (!this.connected || this.recovering) return;
     if (this.busy === "connect" || this.busy === "test" || this.warming) return;
+    // 探测一个节点要按主/备目标逐个试，耗时会超过 10 秒的心跳间隔：
+    // 不允许上一轮还没结束就又开一轮，否则 nodeFailures 会被连续叠成"线路失效"。
+    if (this.healthChecking) return;
+    this.healthChecking = true;
+    try {
+      await this.runHealthCheck();
+    } finally {
+      this.healthChecking = false;
+    }
+  }
+
+  async runHealthCheck() {
     try {
       await this.core.request("/version", { timeout: 3000 });
     } catch (error) {
@@ -1111,7 +1196,7 @@ export class AcceleratorApp {
     const name = this.selected;
     if (!name) return;
     try {
-      const delay = await this.core.proxyDelay(name, this.settings.testUrl, 5000);
+      const delay = await this.probeNodeDelay(name, 5000);
       this.healthFailures = 0;
       this.nodeFailures = 0;
       // 恢复后稳定跑过两分钟，才算自愈真的成功，把额度还回去：

@@ -93,12 +93,13 @@ async rescueByMeasuring(limit = 10) {
   if (!targets.length) return false;
   try {
     const picked = this.nodes.filter((node) => targets.includes(node.name));
-    const results = await measureAll(this.core, picked, {
-      url: this.settings.testUrl,
-      samples: 1,
-      timeout: 4000,
-      concurrency: Math.min(6, picked.length),
-    });
+    const options = { samples: 1, timeout: 4000, concurrency: Math.min(6, picked.length) };
+    let results = await measureAll(this.core, picked, { ...options, url: this.settings.testUrl });
+    if (!results.some((item) => item.avg !== null)) {
+      // 主目标一个都没测通：换备选目标再来一次，别把"这个域名走不通"当成所有节点都挂了。
+      const fallback = this.testTargets()[1];
+      if (fallback) results = await measureAll(this.core, picked, { ...options, url: fallback });
+    }
     for (const item of results) {
       if (item.avg === null) continue;
       this.latencies.set(item.name, item);

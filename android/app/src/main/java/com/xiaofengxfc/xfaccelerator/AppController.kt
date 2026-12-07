@@ -29,6 +29,42 @@ object AppController {
         private set
     val latencies = ConcurrentHashMap<String, NodeLatency>()
 
+    /** 节点名 → 连续几轮没测通。一次失败不算不可用，连续两轮才翻成不可用。 */
+    private val failStreaks = ConcurrentHashMap<String, Int>()
+
+    /** 连续多少轮没测通才把节点判成不可用。 */
+    private const val FAIL_CONFIRM_ROUNDS = 2
+
+    /**
+     * 主目标之外的备选测速目标：同一个节点对不同域名可达性差别很大
+     * （有的机场出口只放行部分域名），只认一个目标会把能用的节点误判成不可用。
+     */
+    private val fallbackTestUrls = listOf(
+        "https://cp.cloudflare.com/generate_204",
+        "http://www.gstatic.com/generate_204"
+    )
+
+    /** 测速目标顺序：用户设置的主目标在前，备选目标去重后跟上。 */
+    private fun testTargets(): List<String> {
+        val primary = prefs.testUrl.trim()
+        // 缺协议或非 http(s) 的目标内核一定测不通，直接用备选目标，别让一次笔误把节点全测成不可用。
+        val usable = primary.startsWith("http://") || primary.startsWith("https://")
+        return (if (usable) listOf(primary) else emptyList()) + fallbackTestUrls.filter { it != primary }
+    }
+
+    /** 探测单个节点：主目标不通就换备选目标，别把一个域名不可达当成节点挂了。 */
+    private fun probeDelay(name: String, timeoutMs: Int = 5000): Int {
+        var lastError: Exception? = null
+        for (url in testTargets()) {
+            try {
+                return MihomoManager.proxyDelay(name, url, timeoutMs)
+            } catch (error: Exception) {
+                lastError = error
+            }
+        }
+        throw lastError ?: IllegalStateException("探测失败")
+    }
+
     /** 本次连接的范围：global 表示整机加速，game 表示只加速 gamePackages 里的应用。 */
     @Volatile var activeScope: String = "global"
         private set
@@ -311,7 +347,7 @@ object AppController {
         latencyProbeRunning = true
         Thread {
             try {
-                val delay = MihomoManager.proxyDelay(name, prefs.testUrl, 5000)
+                val delay = probeDelay(name, 5000)
                 latencies[name] = NodeLatency(delay, null)
             } catch (_: Exception) {
             } finally {
@@ -453,17 +489,21 @@ object AppController {
             if (!connected) ensureTestCore()
             val finished = java.util.concurrent.atomic.AtomicInteger(0)
             val alive = java.util.concurrent.atomic.AtomicInteger(0)
+            // 这一轮测不通的节点先记下来，补测（换目标）之后再结算是否真的不可用。
+            val failedNames = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+            val targets = testTargets()
             val tasks = nodes.map { node ->
                 executor.submit {
                     try {
                         // 延迟只采信内核的真实往返：同一机场多个节点常共用接入 IP，
                         // TCP 握手对所有节点几乎一样，拿它当延迟会选出走不通的线路。
-                        val delay = MihomoManager.proxyDelay(node.name, prefs.testUrl, 5000)
+                        val delay = MihomoManager.proxyDelay(node.name, targets.first(), 5000)
                         latencies[node.name] = NodeLatency(delay, tcpPing(node.server, node.port))
+                        failStreaks.remove(node.name)
                         alive.incrementAndGet()
                     } catch (_: Exception) {
-                        // 真实往返失败就是这条线路不可用，不能退回 TCP 握手冒充延迟。
-                        latencies.remove(node.name)
+                        // 先不动旧结果：一次没测通不等于不可用，等换目标补测后再结算。
+                        failedNames.add(node.name)
                     } finally {
                         testedNodes.add(node.name)
                         testProgress = TestProgress(true, finished.incrementAndGet(), total, alive.get(), startedAt)
@@ -471,14 +511,19 @@ object AppController {
                 }
             }
             tasks.forEach { it.get() }
-            // 单次失败常常只是握手抖动：失败节点补测一次再判定不可用。
-            val failed = nodes.filter { latencies[it.name] == null }
-            if (failed.isNotEmpty()) {
-                val retries = failed.map { node ->
+            // 主目标测不通的节点换备选目标补测：单次失败常常只是握手抖动，
+            // 而「这个域名从这条线路走不通」更常见——节点本身能带走别的流量。
+            for (fallback in targets.drop(1)) {
+                if (failedNames.isEmpty()) break
+                val pending = nodes.filter { it.name in failedNames }
+                if (pending.isEmpty()) break
+                val retries = pending.map { node ->
                     executor.submit {
                         try {
-                            val delay = MihomoManager.proxyDelay(node.name, prefs.testUrl, 7000)
+                            val delay = MihomoManager.proxyDelay(node.name, fallback, 7000)
                             latencies[node.name] = NodeLatency(delay, null)
+                            failStreaks.remove(node.name)
+                            failedNames.remove(node.name)
                             alive.incrementAndGet()
                         } catch (_: Exception) {
                         } finally {
@@ -487,6 +532,18 @@ object AppController {
                     }
                 }
                 retries.forEach { it.get() }
+            }
+            // 一轮里所有节点都没测通：问题在测速这一侧（目标不可达/刚重建内核/断网），
+            // 不是这些节点全坏了，保留上一轮结果，不能刷成一屏「不可用」。
+            if (total > 1 && alive.get() == 0) {
+                log("本轮 " + total + " 个节点全部没测通，按测速目标不可达处理，保留上一轮结果", "error")
+            } else {
+                for (name in failedNames) {
+                    // 一次没测通不算不可用：上一轮还能用的节点先留着，连续两轮都失败才翻成不可用。
+                    val streak = (failStreaks[name] ?: 0) + 1
+                    failStreaks[name] = streak
+                    if (streak >= FAIL_CONFIRM_ROUNDS || latencies[name] == null) latencies.remove(name)
+                }
             }
             applyAutoSelection()
             lastTestAt = System.currentTimeMillis()
@@ -526,7 +583,7 @@ object AppController {
             ?: candidates.firstOrNull()?.name
             ?: return
         try {
-            val delay = MihomoManager.proxyDelay(name, prefs.testUrl, 5000)
+            val delay = probeDelay(name, 5000)
             latencies[name] = NodeLatency(delay, null)
             testedNodes.add(name)
             lastTestAt = System.currentTimeMillis()
@@ -862,7 +919,7 @@ object AppController {
 
         val name = selected ?: return
         try {
-            val delay = MihomoManager.proxyDelay(name, prefs.testUrl, 5000)
+            val delay = probeDelay(name, 5000)
             latencies[name] = NodeLatency(delay, null)
             testedNodes.add(name)
             lastTestAt = System.currentTimeMillis()
