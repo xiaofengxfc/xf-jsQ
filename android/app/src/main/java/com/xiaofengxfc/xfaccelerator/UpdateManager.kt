@@ -1,5 +1,6 @@
 package com.xiaofengxfc.xfaccelerator
 
+import android.app.Activity
 import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
@@ -37,6 +38,8 @@ data class UpdateInfo(
 )
 
 object UpdateManager {
+    /** 未知来源安装授权的请求码；与旧版 MainActivity 保持一致，避免两处不一致。 */
+    const val REQUEST_UNKNOWN_SOURCES = 2002
     const val ACTION_PROGRESS = "com.xiaofengxfc.xfaccelerator.UPDATE_PROGRESS"
     const val ACTION_DONE = "com.xiaofengxfc.xfaccelerator.UPDATE_DONE"
     const val ACTION_ERROR = "com.xiaofengxfc.xfaccelerator.UPDATE_ERROR"
@@ -48,7 +51,7 @@ object UpdateManager {
 
     private const val TAG = "XFUpdate"
     private val main = Handler(Looper.getMainLooper())
-    private var activityRef: WeakReference<MainActivity>? = null
+    private var activityRef: WeakReference<Activity>? = null
 
     @Volatile var checking: Boolean = false
         private set
@@ -68,7 +71,7 @@ object UpdateManager {
     private var pendingInstallInfo: UpdateInfo? = null
     private var retryScheduled = false
 
-    fun attach(activity: MainActivity) {
+    fun attach(activity: Activity) {
         activityRef = WeakReference(activity)
     }
 
@@ -89,7 +92,7 @@ object UpdateManager {
         }
     }
 
-    fun check(activity: MainActivity, manual: Boolean) {
+    fun check(activity: Activity, manual: Boolean) {
         if (checking) {
             if (manual) toast(activity, "正在检查更新…")
             return
@@ -131,7 +134,7 @@ object UpdateManager {
         }.start()
     }
 
-    private fun scheduleRetry(activity: MainActivity) {
+    private fun scheduleRetry(activity: Activity) {
         if (retryScheduled) return
         retryScheduled = true
         main.postDelayed({
@@ -141,7 +144,7 @@ object UpdateManager {
         }, 30000)
     }
 
-    private fun fetchLatest(activity: MainActivity): UpdateInfo? {
+    private fun fetchLatest(activity: Activity): UpdateInfo? {
         val base = BuildConfig.UPDATE_API_BASE.trimEnd('/')
         val url = base + "/repos/" + BuildConfig.UPDATE_OWNER + "/" + BuildConfig.UPDATE_REPO + "/releases/latest"
         val token = AppController.prefs.githubToken
@@ -251,7 +254,7 @@ object UpdateManager {
         return text.trim().take(4000).ifBlank { "本次更新包含稳定性改进。" }
     }
 
-    private fun showUpdateDialog(activity: MainActivity, info: UpdateInfo) {
+    private fun showUpdateDialog(activity: Activity, info: UpdateInfo) {
         AlertDialog.Builder(activity)
             .setTitle("发现新版本 v" + info.version)
             .setMessage(info.notes.ifBlank { "本次更新包含稳定性改进。" })
@@ -261,7 +264,7 @@ object UpdateManager {
             .show()
     }
 
-    private fun buildProgressDialog(activity: MainActivity, title: String): AlertDialog {
+    private fun buildProgressDialog(activity: Activity, title: String): AlertDialog {
         val density = activity.resources.displayMetrics.density
         val layout = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
@@ -290,7 +293,7 @@ object UpdateManager {
             .create()
     }
 
-    private fun startDownload(activity: MainActivity, info: UpdateInfo) {
+    private fun startDownload(activity: Activity, info: UpdateInfo) {
         if (downloading) {
             toast(activity, "更新正在下载中…")
             return
@@ -316,7 +319,7 @@ object UpdateManager {
         }
     }
 
-    private fun showDownloadError(activity: MainActivity, message: String, info: UpdateInfo?) {
+    private fun showDownloadError(activity: Activity, message: String, info: UpdateInfo?) {
         AlertDialog.Builder(activity)
             .setTitle("下载失败")
             .setMessage(message + "\n\n请检查网络；如果 GitHub 无法直连，请先连接全局加速后重试。")
@@ -336,7 +339,7 @@ object UpdateManager {
         }
     }
 
-    fun onDownloaded(activity: MainActivity, intent: Intent) {
+    fun onDownloaded(activity: Activity, intent: Intent) {
         val path = intent.getStringExtra(EXTRA_PATH)
         val version = intent.getStringExtra(EXTRA_VERSION) ?: lastInfo?.version ?: ""
         val notes = intent.getStringExtra(EXTRA_NOTES) ?: lastInfo?.notes ?: ""
@@ -355,7 +358,7 @@ object UpdateManager {
         }
     }
 
-    fun onDownloadFailed(activity: MainActivity, intent: Intent) {
+    fun onDownloadFailed(activity: Activity, intent: Intent) {
         val message = intent.getStringExtra(EXTRA_MESSAGE) ?: "下载失败"
         main.post {
             downloading = false
@@ -365,7 +368,7 @@ object UpdateManager {
         }
     }
 
-    fun retryPendingInstall(activity: MainActivity) {
+    fun retryPendingInstall(activity: Activity) {
         val file = pendingInstallFile ?: return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !activity.packageManager.canRequestPackageInstalls()) return
         val info = pendingInstallInfo
@@ -374,7 +377,7 @@ object UpdateManager {
         launchInstaller(activity, file, info)
     }
 
-    fun installApk(activity: MainActivity, file: File, info: UpdateInfo?) {
+    fun installApk(activity: Activity, file: File, info: UpdateInfo?) {
         if (!file.exists()) {
             showDownloadError(activity, "安装包不存在", info)
             return
@@ -392,7 +395,7 @@ object UpdateManager {
                 .setPositiveButton("去允许") { _, _ ->
                     try {
                         val intent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + activity.packageName))
-                        activity.startActivityForResult(intent, MainActivity.REQUEST_UNKNOWN_SOURCES)
+                        activity.startActivityForResult(intent, REQUEST_UNKNOWN_SOURCES)
                     } catch (error: Exception) {
                         toast(activity, "无法打开权限设置：" + (error.message ?: ""))
                     }
@@ -403,7 +406,7 @@ object UpdateManager {
         launchInstaller(activity, file, info)
     }
 
-    private fun launchInstaller(activity: MainActivity, file: File, info: UpdateInfo?) {
+    private fun launchInstaller(activity: Activity, file: File, info: UpdateInfo?) {
         try {
             val uri = FileProvider.getUriForFile(activity, activity.packageName + ".fileprovider", file)
             val intent = Intent(Intent.ACTION_VIEW).apply {
@@ -418,7 +421,7 @@ object UpdateManager {
         }
     }
 
-    fun showWhatsNewIfNeeded(activity: MainActivity) {
+    fun showWhatsNewIfNeeded(activity: Activity) {
         val prefs = AppController.prefs
         val pendingVersion = prefs.pendingVersion
         if (pendingVersion.isBlank() || pendingVersion != BuildConfig.VERSION_NAME) return
@@ -431,7 +434,7 @@ object UpdateManager {
             .show()
     }
 
-    fun hasDownloadedFile(activity: MainActivity): Boolean {
+    fun hasDownloadedFile(activity: Activity): Boolean {
         val prefs = AppController.prefs
         val path = prefs.downloadedApkPath
         if (path.isBlank()) return false
@@ -453,7 +456,7 @@ object UpdateManager {
         return true
     }
 
-    private fun toast(activity: MainActivity, message: String) {
+    private fun toast(activity: Activity, message: String) {
         main.post { Toast.makeText(activity, message, Toast.LENGTH_SHORT).show() }
     }
 }

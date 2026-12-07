@@ -1,0 +1,17 @@
+[package]
+name = "xf-desktop"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+eframe = { version = "0.27.2", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+png = "0.18.1"
+serde_json.workspace = true
+tokio = { version = "1.53.3", features = ["rt-multi-thread", "macros", "time", "sync"] }
+tray-icon = "0.24.2"
+xf-core = { version = "0.8.0", path = "../xf-core" }
+xf-mihomo = { version = "0.8.0", path = "../xf-mihomo" }
+xf-net = { version = "0.8.0", path = "../xf-net" }
+xf-win = { version = "0.8.0", path = "../xf-win" }

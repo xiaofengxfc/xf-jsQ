@@ -1,0 +1,15 @@
+[package]
+name = "xf-core"
+description = "XF Accelerator 的平台无关核心：设置、订阅、协议、区服、测速选路、连接状态机"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+url = { workspace = true }
+base64 = { workspace = true }
+serde_yaml = { workspace = true }

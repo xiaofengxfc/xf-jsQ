@@ -3,11 +3,12 @@ import java.util.Properties
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+    id("org.jetbrains.kotlin.plugin.compose")
 }
 
 val appVersionName = (project.findProperty("versionName") as String?) ?: "0.7.5"
-// 版本号始终由 appVersionName 推导：只传 -PversionName 时也要能算出正的 versionCode，
-// 否则 versionCode 会落到 0，Gradle 直接拒绝构建（CI 就是只传 versionName 的）。
+// 鐗堟湰鍙峰缁堢敱 appVersionName 鎺ㄥ锛氬彧浼?-PversionName 鏃朵篃瑕佽兘绠楀嚭姝ｇ殑 versionCode锛?
+// 鍚﹀垯 versionCode 浼氳惤鍒?0锛孏radle 鐩存帴鎷掔粷鏋勫缓锛圕I 灏辨槸鍙紶 versionName 鐨勶級銆?
 val appVersionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull()
     ?.takeIf { it > 0 }
     ?: appVersionName.split('.').let { parts ->
@@ -55,13 +56,16 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
-            isShrinkResources = false
+            // Compose 不裁剪时会把整个运行时塞进 APK（实测 +15MB），必须开 R8。
+            isMinifyEnabled = true
+            isShrinkResources = true
             signingConfig = signingConfigs.getByName("release")
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
         debug {
             signingConfig = signingConfigs.getByName("release")
+            // 加 .dev 后缀：调试版能和已装的正式版共存，不必覆盖用户正在用的那一份。
+            applicationIdSuffix = ".dev"
         }
     }
 
@@ -73,6 +77,7 @@ android {
 
     buildFeatures {
         buildConfig = true
+        compose = true
     }
 
     externalNativeBuild {
@@ -96,5 +101,17 @@ android {
 
 dependencies {
     implementation("androidx.core:core-ktx:1.16.0")
-    implementation("org.yaml:snakeyaml:2.3")
 }
+
+// uniffi 的 Kotlin 绑定通过 JNA 调用 Rust 导出函数，必须带上 aar 版依赖。
+dependencies {
+    implementation("net.java.dev.jna:jna:5.14.0@aar")
+    // Compose：替换 WebView 界面。BOM 统一版本，避免各库各自漂移。
+    implementation(platform("androidx.compose:compose-bom:2024.12.01"))
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.foundation:foundation")
+    implementation("androidx.compose.material3:material3")
+    implementation("androidx.activity:activity-compose:1.9.3")
+}
+
+

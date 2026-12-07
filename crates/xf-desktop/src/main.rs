@@ -1,0 +1,419 @@
+//! 桌面端骨架：无界面地跑通一遍"加载 → 建连 → 测速选路 → 健康检查 → 断开"。
+//!
+//! 界面（egui）接在这一层之上；先把这条链路跑稳，界面出问题时能确定不是逻辑层的锅。
+//!
+//! 用法：
+//!   xf-desktop [--data-dir <目录>] [--tunnel|--system] [--global] [--no-measure]
+
+mod engine;
+mod store;
+mod tray;
+mod ui;
+
+use engine::{Engine, HealthOutcome};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use store::DataStore;
+use xf_core::config::TunnelMode;
+
+struct Options {
+    data_dir: Option<PathBuf>,
+    tunnel: TunnelMode,
+    global: bool,
+    measure: bool,
+    run_seconds: Option<u64>,
+    ui: bool,
+    select: Option<String>,
+    set_port: Option<u32>,
+    help: bool,
+    check_update: bool,
+    install_update: Option<String>,
+    parse_subscription: Option<String>,
+    bench: bool,
+}
+
+fn parse_args() -> Options {
+    let mut options = Options {
+        data_dir: None,
+        tunnel: TunnelMode::System,
+        global: false,
+        measure: true,
+        run_seconds: None,
+        ui: false,
+        select: None,
+        set_port: None,
+        help: false,
+        check_update: false,
+        install_update: None,
+        parse_subscription: None,
+        bench: false,
+    };
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--data-dir" => {
+                if let Some(value) = args.next() {
+                    options.data_dir = Some(PathBuf::from(value));
+                }
+            }
+            "--tunnel" => options.tunnel = TunnelMode::Tun,
+            "--system" => options.tunnel = TunnelMode::System,
+            "--global" => options.global = true,
+            "--no-measure" => options.measure = false,
+            "--ui" => options.ui = true,
+            "--run" => {
+                if let Some(value) = args.next() {
+                    options.run_seconds = value.parse().ok();
+                }
+            }
+            "--select" => {
+                if let Some(value) = args.next() {
+                    options.select = Some(value);
+                }
+            }
+            "--set-port" => {
+                if let Some(value) = args.next() {
+                    options.set_port = value.parse().ok();
+                }
+            }
+            "--help" | "-h" => options.help = true,
+            "--check-update" => options.check_update = true,
+            "--install-update" => {
+                if let Some(value) = args.next() {
+                    options.install_update = Some(value);
+                }
+            }
+            "--parse-subscription" => {
+                if let Some(value) = args.next() {
+                    options.parse_subscription = Some(value);
+                }
+            }
+            "--bench" => options.bench = true,
+            other => eprintln!("忽略未知参数: {other}"),
+        }
+    }
+    options
+}
+
+/// 性能基准：把旧版 `performance.test.js` 锁过的几件事用新架构重测。
+///
+/// 旧版那几条断言是"PowerShell 调用不超过 N 毫秒""状态接口不超过 N 毫秒"，
+/// 在新架构里对应的是"进程快照""网络探测""数据加载"——门槛值也要重新定义。
+fn run_bench(options: &Options) {
+    use std::time::Instant;
+
+    let store = match &options.data_dir {
+        Some(dir) => DataStore::at(dir.clone()),
+        None => DataStore::resolve(),
+    };
+    let rounds = 20;
+    println!("基准（{} 次取平均）", rounds);
+
+    let started = Instant::now();
+    let settings = store.load_settings();
+    println!(
+        "  settings.json   {:>7.2} ms",
+        started.elapsed().as_secs_f64() * 1000.0
+    );
+
+    let started = Instant::now();
+    let nodes = store.load_nodes();
+    println!(
+        "  nodes.json      {:>7.2} ms  ({} 个节点)",
+        started.elapsed().as_secs_f64() * 1000.0,
+        nodes.len()
+    );
+
+    let started = Instant::now();
+    let catalog = store.load_catalog();
+    println!(
+        "  catalog.json    {:>7.2} ms  ({} 款游戏)",
+        started.elapsed().as_secs_f64() * 1000.0,
+        catalog.len()
+    );
+
+    // 进程快照：旧版走 PowerShell，单次 700ms 以上，这条是新架构最直接的收益。
+    let mut total = 0.0;
+    let mut count = 0;
+    for _ in 0..rounds {
+        let started = Instant::now();
+        let _ = xf_win::processes::snapshot();
+        total += started.elapsed().as_secs_f64() * 1000.0;
+        count += 1;
+    }
+    println!("  进程快照        {:>7.2} ms/次", total / count as f64);
+
+    println!(
+        "  端口 {} / 模式 {:?}",
+        settings.mixed_port(),
+        settings.mode
+    );
+}
+
+#[tokio::main]
+async fn main() {
+    // 任务栏身份：不设的话 Windows 会把窗口归到 exe 名下去，
+    // 托盘图标和通知也会各自为政（旧版用 app.setAppUserModelId 做同一件事）。
+    xf_win::app_identity::set_app_user_model_id("com.xiaofengxfc.xfaccelerator");
+    let options = parse_args();
+    if options.help {
+        println!(
+            "XF Accelerator {}\n\
+             \n用法: xf-desktop [选项]\n\
+             \n  （无参数）        无界面跑一遍：建连 → 测速选路 → 健康检查 → 断开\n\
+             \n  --ui              打开图形界面\n\
+             \n  --system         系统代理模式（默认）\n\
+             \n  --tunnel         TUN 模式（需要管理员权限）\n\
+             \n  --global         全局代理，而不是只加速选中的游戏\n\
+             \n  --data-dir <目录> 指定数据目录（默认 %APPDATA%\\xf-accelerator）\n\
+             \n  --run <秒>        连上后跑常驻循环若干秒（心跳与自动测速）\n\
+             \n  --select <节点名> 连上后切换到指定节点\n\
+             \n  --set-port <端口> 改本地代理端口并重新建连\n\
+             \n  --no-measure     连上后不测速\n\
+             \n  --help, -h       显示本帮助",
+            env!("CARGO_PKG_VERSION")
+        );
+        return;
+    }
+    if let Some(path) = options.install_update.clone() {
+        if !std::path::Path::new(&path).is_file() {
+            eprintln!("安装包不存在: {path}");
+            std::process::exit(2);
+        }
+        if xf_win::admin::open_file(&path, "") {
+            println!("已启动安装程序，本进程退出");
+            std::process::exit(0);
+        }
+        eprintln!("启动安装程序失败（可能被取消）: {path}");
+        std::process::exit(1);
+    }
+
+    if options.bench {
+        run_bench(&options);
+        return;
+    }
+
+    if let Some(path) = options.parse_subscription.clone() {
+        match std::fs::read_to_string(&path) {
+            Ok(text) => match xf_core::subscription::parse_subscription(&text, &path, 0) {
+                Ok(result) => {
+                    println!("格式: {}", result.format.as_str());
+                    println!("节点: {}", result.nodes.len());
+                    for node in result.nodes.iter().take(10) {
+                        println!(
+                            "  {} | {} | {}:{}",
+                            node.name, node.kind, node.server, node.port
+                        );
+                    }
+                    if result.nodes.len() > 10 {
+                        println!("  … 其余 {} 个", result.nodes.len() - 10);
+                    }
+                    if !result.errors.is_empty() {
+                        println!("跳过 {} 条:", result.errors.len());
+                        for item in result.errors.iter().take(5) {
+                            println!("  {} — {}", item.line, item.message);
+                        }
+                    }
+                }
+                Err(error) => {
+                    eprintln!("解析失败: {}", error.message);
+                    std::process::exit(1);
+                }
+            },
+            Err(error) => {
+                eprintln!("读不到文件 {path}: {error}");
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
+
+    if options.check_update {
+        match xf_net::updates::latest_release("xiaofengxfc/xf-jsQ", None).await {
+            Ok(release) => {
+                let current = env!("CARGO_PKG_VERSION");
+                println!("当前版本: {current}");
+                println!("最新版本: {}（{}）", release.version, release.tag);
+                println!(
+                    "{}",
+                    if xf_net::updates::is_newer(&release.version, current) {
+                        "有可用更新"
+                    } else {
+                        "已是最新"
+                    }
+                );
+                for asset in &release.assets {
+                    println!("  产物: {} ({} KB)", asset.name, asset.size / 1024);
+                }
+                let items = xf_net::updates::changelog_items(&release.notes);
+                if !items.is_empty() {
+                    println!("更新内容:");
+                    for item in items.iter().take(8) {
+                        println!("  · {item}");
+                    }
+                }
+            }
+            Err(error) => eprintln!("检查更新失败: {error}"),
+        }
+        return;
+    }
+    if options.ui {
+        run_ui(options);
+        return;
+    }
+    run_headless(options).await;
+}
+
+fn run_ui(options: Options) {
+    // 两个实例会抢同一组本地端口，表现是"连上了却打不开网页"。
+    let Some(_guard) = xf_win::single_instance::InstanceGuard::acquire("Local\\XFAccelerator")
+    else {
+        println!("XF Accelerator 已在运行，本次启动退出");
+        return;
+    };
+    let store = match options.data_dir {
+        Some(dir) => DataStore::at(dir),
+        None => DataStore::resolve(),
+    };
+    let games = store.load_catalog();
+    let boot_settings = store.load_settings();
+    let initial_port = u32::from(boot_settings.mixed_port());
+    let initial_tun = boot_settings.tun_enabled();
+    let engine = Arc::new(tokio::sync::Mutex::new(Engine::new(store)));
+    // 托盘必须在主线程（winit 的消息循环）上创建。
+    let tray = tray::Tray::new();
+    if tray.is_none() {
+        eprintln!("托盘创建失败，窗口关闭将直接退出");
+    }
+    let runtime = tokio::runtime::Handle::current();
+    let native_options = eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_inner_size([1100.0, 720.0])
+            .with_min_inner_size([880.0, 560.0])
+            .with_title("XF Accelerator"),
+        ..Default::default()
+    };
+    let result = eframe::run_native(
+        "XF Accelerator",
+        native_options,
+        Box::new(move |context| {
+            let app = ui::XfApp::new(engine, runtime, games, initial_port, initial_tun, tray);
+            app.install_fonts(&context.egui_ctx);
+            Box::new(app) as Box<dyn eframe::App>
+        }),
+    );
+    if let Err(error) = result {
+        eprintln!("界面启动失败: {error}");
+    }
+}
+
+async fn run_headless(options: Options) {
+    let store = match options.data_dir {
+        Some(dir) => DataStore::at(dir),
+        None => DataStore::resolve(),
+    };
+    println!("数据目录: {}", store.data_dir().display());
+    if !store.data_dir().is_dir() {
+        eprintln!("数据目录不存在，请先用旧版客户端导入订阅");
+        std::process::exit(2);
+    }
+
+    let mut engine = Engine::new(store);
+    println!(
+        "节点 {} 个，模式 {}，累计时长 {}",
+        engine.nodes.len(),
+        if matches!(options.tunnel, TunnelMode::Tun) {
+            "TUN"
+        } else {
+            "系统代理"
+        },
+        xf_core::catalog::format_total_duration(engine.usage().total_ms)
+    );
+    if engine.nodes.is_empty() {
+        eprintln!("没有可用节点，请先用旧版客户端导入订阅");
+        std::process::exit(2);
+    }
+
+    if let Err(error) = engine.connect(options.tunnel, options.global).await {
+        eprintln!("建连失败: {error}");
+        for line in engine.logs.iter().rev().take(8).rev() {
+            eprintln!("  [{}] {}", line.level, line.line);
+        }
+        std::process::exit(1);
+    }
+    println!("已连接，代理端口可用");
+
+    if options.measure {
+        match engine.measure_all(5000).await {
+            Ok(alive) => println!("测速: {alive}/{} 可用", engine.nodes.len()),
+            Err(error) => eprintln!("测速失败: {error}"),
+        }
+        match engine.select_fastest().await {
+            Ok(Some(name)) => {
+                let avg = engine.fastest().and_then(|item| item.avg).unwrap_or(0.0);
+                println!("已选线路: {name}（{avg:.0} ms）");
+            }
+            Ok(None) => println!("没有测通的节点"),
+            Err(error) => eprintln!("选路失败: {error}"),
+        }
+    }
+
+    if let Some(port) = options.set_port {
+        match engine
+            .update_settings(|settings| settings.mixed_port = port)
+            .await
+        {
+            Ok(()) => println!("代理端口已改为 {port} 并重新建连"),
+            Err(error) => eprintln!("改端口失败: {error}"),
+        }
+    }
+
+    if let Some(name) = options.select.clone() {
+        match engine.select_node(&name).await {
+            Ok(()) => {
+                let current = engine.selected.clone().unwrap_or_default();
+                println!("已切换到: {current}");
+            }
+            Err(error) => eprintln!("切换失败: {error}"),
+        }
+    }
+
+    match engine.health_check().await {
+        HealthOutcome::Healthy => println!("健康检查: 正常"),
+        HealthOutcome::Failed => println!("健康检查: 失败（继续累计）"),
+        HealthOutcome::NeedsRecovery => println!("健康检查: 连续失败，需要重建连接"),
+    }
+
+    // 常驻循环：心跳、自动测速、内核自愈都走 xf_core::session 的判定。
+    if let Some(seconds) = options.run_seconds {
+        let mut ticks: Vec<&'static str> = Vec::new();
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(seconds) {
+            let action = engine.tick(engine::now_ms()).await;
+            ticks.push(action);
+            if action != "idle" {
+                println!(
+                    "[{:>3}s] {} selected={}",
+                    started.elapsed().as_secs(),
+                    action,
+                    engine.selected.clone().unwrap_or_else(|| "-".to_string())
+                );
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        println!("常驻循环结束，共 {} 拍", ticks.len());
+    }
+
+    if let Err(error) = engine.disconnect().await {
+        eprintln!("断开失败: {error}");
+    }
+    println!(
+        "已断开，累计时长 {}（本次已结算）",
+        xf_core::catalog::format_total_duration(engine.usage().total_ms)
+    );
+    println!("--- 日志 ---");
+    for line in engine.logs.iter().rev().take(10).rev() {
+        println!("  [{}] {}", line.level, line.line);
+    }
+}

@@ -1,0 +1,287 @@
+//! 连接自愈与测速调度的兼容性：对照 test/stability.test.js、test/schedule.test.js、
+//! test/availability.test.js 里的判定部分。
+
+use xf_core::latency::BACKUP_TEST_URLS;
+use xf_core::session::{
+    auto_round_plan, core_exit_action, fastest_node, full_test_not_before, health_gap_is_wake,
+    network_busy, pick_recovery_node, pick_switch_target, probe_urls, should_run_full_test,
+    AutoRound, CoreExitAction, DeadNodes, HealthCounter, NodeLatency, RecoverAction, RecoverReason,
+    RecoveryState, FULL_TEST_FLOOR_MS, NETWORK_BUSY_BYTES_PER_SEC,
+};
+
+const MINUTE: i64 = 60_000;
+
+fn latency(name: &str, avg: Option<f64>) -> NodeLatency {
+    NodeLatency {
+        name: name.to_string(),
+        avg,
+    }
+}
+
+#[test]
+fn full_test_runs_on_its_interval_not_on_every_tick() {
+    let base = (10 * MINUTE, 0_i64, 5 * MINUTE, false);
+    assert!(
+        should_run_full_test(base.0, base.1, base.2, base.3, 0),
+        "超过间隔要做一次全量"
+    );
+    assert!(
+        !should_run_full_test(10 * MINUTE, 9 * MINUTE, 5 * MINUTE, false, 0),
+        "刚测过就不该再全量"
+    );
+    assert!(should_run_full_test(15 * MINUTE, 0, 5 * MINUTE, false, 0));
+}
+
+#[test]
+fn full_test_is_suspended_while_a_game_runs() {
+    assert!(!should_run_full_test(60 * MINUTE, 0, 5 * MINUTE, true, 0));
+}
+
+#[test]
+fn full_test_interval_has_a_floor() {
+    assert!(!should_run_full_test(30_000, 0, 1_000, false, 0));
+    assert!(should_run_full_test(61_000, 0, 1_000, false, 0));
+    assert_eq!(FULL_TEST_FLOOR_MS, 60_000);
+}
+
+#[test]
+fn a_fresh_connection_gets_a_quiet_window() {
+    let connected_at = 100 * MINUTE;
+    let not_before = full_test_not_before(connected_at);
+    assert!(!should_run_full_test(
+        connected_at + 20_000,
+        0,
+        5 * MINUTE,
+        false,
+        not_before
+    ));
+    // 静默期过了该扫还是要扫，不能因为加了静默期就再也不测。
+    assert!(should_run_full_test(
+        connected_at + 2 * MINUTE,
+        0,
+        5 * MINUTE,
+        false,
+        not_before
+    ));
+}
+
+#[test]
+fn auto_round_yields_to_traffic_on_the_proxy() {
+    // 有流量在跑时连当前线路都不探：跳过这一轮，等下一轮。
+    assert_eq!(
+        auto_round_plan(60 * MINUTE, 0, 5 * MINUTE, false, 0, true),
+        AutoRound::Skip
+    );
+    assert_eq!(
+        auto_round_plan(60 * MINUTE, 0, 5 * MINUTE, false, 0, false),
+        AutoRound::FullTest
+    );
+    // 静默期内只探当前线路。
+    let not_before = 60 * MINUTE + MINUTE;
+    assert_eq!(
+        auto_round_plan(60 * MINUTE, 0, 5 * MINUTE, false, not_before, false),
+        AutoRound::ProbeCurrent
+    );
+}
+
+#[test]
+fn traffic_rate_decides_whether_the_proxy_is_busy() {
+    // 10 毫秒里 1MB：明显在下载。
+    assert!(network_busy(1024 * 1024, 10, NETWORK_BUSY_BYTES_PER_SEC));
+    // 默认 700ms 窗口里只有 4KB：约 5.8KB/s，空闲。
+    assert!(!network_busy(4096, 700, NETWORK_BUSY_BYTES_PER_SEC));
+    // 窗口为 0 时不判忙，避免除零。
+    assert!(!network_busy(1024 * 1024, 0, NETWORK_BUSY_BYTES_PER_SEC));
+}
+
+#[test]
+fn a_long_heartbeat_gap_means_the_system_slept() {
+    assert!(health_gap_is_wake(65_000));
+    assert!(!health_gap_is_wake(10_000));
+}
+
+#[test]
+fn three_health_failures_trigger_a_recovery() {
+    let mut counter = HealthCounter::default();
+    assert!(!counter.record());
+    assert!(!counter.record());
+    assert!(counter.record(), "第三次才重建连接");
+    assert_eq!(counter.failures, 0, "计数清零，恢复后从 0 重新累计");
+}
+
+#[test]
+fn recovery_gives_up_after_five_attempts_in_the_window() {
+    let mut state = RecoveryState {
+        count: 5,
+        last_at: 1_000,
+        in_progress: false,
+    };
+    assert_eq!(
+        state.enter(RecoverReason::Heartbeat, 2_000),
+        RecoverAction::GiveUp
+    );
+}
+
+#[test]
+fn recovery_budget_refills_after_ten_quiet_minutes() {
+    let mut state = RecoveryState {
+        count: 5,
+        last_at: 0,
+        in_progress: false,
+    };
+    // 十分钟没再恢复过：额度重新计算，不该直接放弃。
+    match state.enter(RecoverReason::Heartbeat, 11 * MINUTE) {
+        RecoverAction::Reconnect { .. } => {}
+        other => panic!("应重建连接，实际 {other:?}"),
+    }
+    assert_eq!(state.count, 1);
+}
+
+#[test]
+fn a_stable_connection_returns_the_budget() {
+    let now = 100 * MINUTE;
+    let mut state = RecoveryState {
+        count: 4,
+        last_at: now - 3 * MINUTE,
+        in_progress: false,
+    };
+    state.settle_stable(now);
+    assert_eq!(state.count, 0, "稳定跑过两分钟把额度还回去");
+
+    // 刚恢复没多久就不要再还，否则频繁重建会变成无限重连。
+    let mut fresh = RecoveryState {
+        count: 4,
+        last_at: now - 5_000,
+        in_progress: false,
+    };
+    fresh.settle_stable(now);
+    assert_eq!(fresh.count, 4);
+}
+
+#[test]
+fn a_recovery_in_progress_is_not_started_twice() {
+    let mut state = RecoveryState::default();
+    assert!(matches!(
+        state.enter(RecoverReason::CoreExit, 1_000),
+        RecoverAction::Reconnect { .. }
+    ));
+    assert_eq!(
+        state.enter(RecoverReason::CoreExit, 1_500),
+        RecoverAction::Busy
+    );
+    state.finish();
+    assert!(matches!(
+        state.enter(RecoverReason::CoreExit, 2_000),
+        RecoverAction::Reconnect { .. }
+    ));
+}
+
+#[test]
+fn a_line_failure_picks_a_different_node() {
+    let mut state = RecoveryState::default();
+    match state.enter(RecoverReason::Line, 1_000) {
+        RecoverAction::Reconnect { pick_new_node, .. } => assert!(pick_new_node),
+        other => panic!("应重建连接，实际 {other:?}"),
+    }
+    let mut state = RecoveryState::default();
+    match state.enter(RecoverReason::CoreExit, 1_000) {
+        RecoverAction::Reconnect { pick_new_node, .. } => assert!(!pick_new_node),
+        other => panic!("应重建连接，实际 {other:?}"),
+    }
+}
+
+#[test]
+fn switching_picks_the_fastest_healthy_alternative() {
+    let nodes = vec![latency("A", Some(120.0)), latency("B", Some(80.0))];
+    let dead = DeadNodes::default();
+    assert_eq!(
+        pick_switch_target(Some("A"), &nodes, None, &dead, 0),
+        Some("B".to_string())
+    );
+}
+
+#[test]
+fn no_healthy_alternative_means_no_switch() {
+    let nodes = vec![latency("A", Some(120.0))];
+    let dead = DeadNodes::default();
+    assert_eq!(pick_switch_target(Some("A"), &nodes, None, &dead, 0), None);
+
+    // 失效节点不参与换线。
+    let nodes = vec![latency("A", Some(120.0)), latency("B", Some(80.0))];
+    let mut dead = DeadNodes::default();
+    dead.mark("B", 0);
+    assert_eq!(pick_switch_target(Some("A"), &nodes, None, &dead, 0), None);
+}
+
+#[test]
+fn switching_stays_inside_the_region_pool() {
+    let nodes = vec![
+        latency("香港 01", Some(90.0)),
+        latency("美国 01", Some(30.0)),
+    ];
+    let pool = vec!["香港 01".to_string()];
+    let dead = DeadNodes::default();
+    assert_eq!(
+        pick_switch_target(Some("东京 01"), &nodes, Some(&pool), &dead, 0),
+        Some("香港 01".to_string())
+    );
+    assert_eq!(
+        fastest_node(&nodes, Some(&pool)),
+        Some("香港 01".to_string())
+    );
+    assert_eq!(fastest_node(&nodes, None), Some("美国 01".to_string()));
+}
+
+#[test]
+fn core_exits_are_rate_limited() {
+    let mut restarts: Vec<i64> = Vec::new();
+    for _ in 0..5 {
+        assert_eq!(
+            core_exit_action(&mut restarts, 1_000),
+            CoreExitAction::Restart
+        );
+    }
+    assert_eq!(core_exit_action(&mut restarts, 1_000), CoreExitAction::Stop);
+    assert_eq!(restarts.len(), 5, "停止重启时不再记一次");
+
+    // 十分钟前的记录不算数，又能重新开始。
+    let mut old: Vec<i64> = (0..5).map(|index| -20 * MINUTE + index).collect();
+    assert_eq!(core_exit_action(&mut old, MINUTE), CoreExitAction::Restart);
+    assert_eq!(old.len(), 1, "窗口外的旧记录会被清掉");
+}
+
+#[test]
+fn dead_nodes_fade_out_after_ten_minutes() {
+    let mut dead = DeadNodes::default();
+    dead.mark("A", 0);
+    assert!(dead.is_dead("A", 5 * MINUTE));
+    dead.mark("B", 11 * MINUTE);
+    assert!(!dead.is_dead("A", 11 * MINUTE), "十分钟前的失效记录该淡出");
+    assert!(dead.is_dead("B", 11 * MINUTE));
+    assert_eq!(dead.len(), 1);
+}
+
+#[test]
+fn recovery_prefers_nodes_that_have_not_failed() {
+    let nodes = vec!["A".to_string(), "B".to_string()];
+    let mut dead = DeadNodes::default();
+    dead.mark("A", 0);
+    assert_eq!(
+        pick_recovery_node(&nodes, Some("A"), None, &dead, 0),
+        Some("B".to_string())
+    );
+    // 全表都失效时不能返回空，否则恢复会退化成"随便连一个"。
+    dead.mark("B", 0);
+    assert!(pick_recovery_node(&nodes, Some("A"), None, &dead, 0).is_some());
+}
+
+#[test]
+fn probe_tries_the_primary_target_first() {
+    let urls = probe_urls("https://primary.example/generate_204", &BACKUP_TEST_URLS);
+    assert_eq!(urls[0], "https://primary.example/generate_204");
+    assert_eq!(urls.len(), 3, "主目标 + 两个备选");
+    assert!(urls[1].ends_with("/generate_204"));
+    // 主目标本来就等于某个备选时不重复。
+    let deduped = probe_urls(BACKUP_TEST_URLS[0], &BACKUP_TEST_URLS);
+    assert_eq!(deduped.len(), BACKUP_TEST_URLS.len());
+}

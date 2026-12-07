@@ -48,27 +48,49 @@ jobs:
         run: npm test
 
       - name: Set version from tag
+        id: version
         shell: pwsh
         run: |
           $tag = "${{ github.ref_name }}"
-          if ($tag -match '^v(.+)$') {
-            npm version $Matches[1] --no-git-tag-version --allow-same-version
-          }
+          if ($tag -match '^v(.+)$') { "version=$($Matches[1])" >> $env:GITHUB_OUTPUT }
+          else { "version=0.0.0" >> $env:GITHUB_OUTPUT }
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: rust-windows-${{ hashFiles('Cargo.lock') }}
 
       - name: Download mihomo core
         run: npm run fetch-core
 
+      - name: Build Rust desktop
+        run: cargo build --release -p xf-desktop
+
       - name: Build Windows installer
-        run: npm run dist:win -- --publish never
+        shell: pwsh
+        run: |
+          $version = "${{ steps.version.outputs.version }}"
+          # NSIS 随 windows-latest 镜像提供；脚本含中文，必须按 Unicode 编译。
+          makensis /DVERSION=$version /DROOT=${{ github.workspace }} installer\xf-accelerator.nsi
+
+      # 老用户（0.7.5 的 electron-updater）读的就是 latest.yml：
+      # 版本号、sha512、size 任一不对，更新就检测不到或下载后校验失败。
+      - name: Generate electron-updater metadata
+        run: node scripts/make-latest-yml.mjs installer/XF-Accelerator-Setup-${{ steps.version.outputs.version }}.exe
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
           name: windows-dist
           path: |
-            dist/*.exe
-            dist/latest.yml
-            dist/*.blockmap
+            installer/XF-Accelerator-Setup-*.exe
+            installer/latest.yml
 
   android:
     needs: quality
@@ -197,6 +219,5 @@ jobs:
           files: |
             release-files/*.exe
             release-files/latest.yml
-            release-files/*.blockmap
             release-files/*.apk
             release-files/android-latest.json

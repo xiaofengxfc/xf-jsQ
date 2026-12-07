@@ -1,0 +1,162 @@
+//! settings.json 兼容性：这里锁住的是 0.7.5 的真实文件格式，
+//! 改动这些断言之前先确认新版不需要再读老文件。
+
+use xf_core::settings::{normalize_test_url, Settings, DEFAULT_TEST_URL, DEFAULT_TUN_MTU};
+
+/// 取自 0.7.5 实际写出的文件，只把订阅地址换成了示例域名。
+const LEGACY_SETTINGS: &str = r#"{
+  "subscriptionUrl": "https://example.com/sub",
+  "mode": "tun",
+  "autoSelect": true,
+  "testUrl": "https://www.gstatic.com/generate_204",
+  "autoInterval": 60,
+  "fullTestInterval": 300,
+  "samples": 3,
+  "switchMargin": 20,
+  "mixedPort": 7890,
+  "controlPort": 9090,
+  "splitChina": false,
+  "gameProcesses": [],
+  "steamPath": "",
+  "gamePaths": {},
+  "selectedNode": "🇭🇰 VLESS-独角鲸云-香港落地机",
+  "pinnedNode": false,
+  "tunStack": "mixed",
+  "tunMtu": 9000,
+  "urlTestInterval": 300,
+  "tolerance": 30,
+  "gameRegions": { "zzz": "na" }
+}"#;
+
+#[test]
+fn reads_legacy_file() {
+    let settings = Settings::parse(LEGACY_SETTINGS);
+    assert_eq!(settings.subscription_url, "https://example.com/sub");
+    assert_eq!(settings.mode, "tun");
+    assert!(settings.tun_enabled());
+    assert!(!settings.split_china);
+    assert_eq!(settings.mixed_port(), 7890);
+    assert_eq!(settings.control_port(), 9090);
+    assert_eq!(settings.tun_mtu, 9000);
+    assert_eq!(settings.selected_node, "🇭🇰 VLESS-独角鲸云-香港落地机");
+    assert_eq!(
+        settings.game_regions.get("zzz").map(String::as_str),
+        Some("na")
+    );
+}
+
+#[test]
+fn writes_the_same_key_names() {
+    let written = Settings::parse(LEGACY_SETTINGS).to_json_value();
+    let object = written.as_object().expect("settings 应序列化成对象");
+    for key in [
+        "subscriptionUrl",
+        "mode",
+        "autoSelect",
+        "testUrl",
+        "autoInterval",
+        "fullTestInterval",
+        "samples",
+        "switchMargin",
+        "mixedPort",
+        "controlPort",
+        "splitChina",
+        "gameProcesses",
+        "steamPath",
+        "gamePaths",
+        "selectedNode",
+        "pinnedNode",
+        "tunStack",
+        "tunMtu",
+        "urlTestInterval",
+        "tolerance",
+        "gameRegions",
+    ] {
+        assert!(object.contains_key(key), "缺少字段 {key}");
+    }
+}
+
+#[test]
+fn legacy_tun_mtu_is_upgraded() {
+    let settings = Settings::parse(r#"{"tunMtu": 1500}"#);
+    assert_eq!(settings.tun_mtu, DEFAULT_TUN_MTU);
+    // 用户自己填过的其它值不受影响。
+    assert_eq!(Settings::parse(r#"{"tunMtu": 1400}"#).tun_mtu, 1400);
+}
+
+#[test]
+fn a_broken_field_falls_back_alone() {
+    // 旧版是在使用处 Number(x)||默认，所以一个坏字段不该带走整份设置。
+    let settings = Settings::parse(
+        r#"{"subscriptionUrl": "https://example.com/sub", "mixedPort": "abc", "samples": null}"#,
+    );
+    assert_eq!(settings.subscription_url, "https://example.com/sub");
+    assert_eq!(settings.mixed_port(), 7890);
+    assert_eq!(settings.samples, 3);
+}
+
+#[test]
+fn unknown_keys_survive_a_round_trip() {
+    let settings = Settings::parse(r#"{"futureFlag": {"a": [1, 2]}, "mode": "system"}"#);
+    assert_eq!(settings.mode, "system");
+    let rewritten = Settings::parse(&settings.to_json_pretty());
+    assert_eq!(
+        rewritten.extra.get("futureFlag"),
+        settings.extra.get("futureFlag")
+    );
+    assert_eq!(rewritten.mode, "system");
+}
+
+#[test]
+fn empty_or_garbage_file_means_defaults() {
+    for text in ["", "   ", "not json", "[]", "null"] {
+        let settings = Settings::parse(text);
+        assert_eq!(
+            settings,
+            Settings::default(),
+            "输入 {text:?} 应回落成默认值"
+        );
+    }
+}
+
+#[test]
+fn test_url_needs_a_scheme() {
+    assert_eq!(normalize_test_url(""), DEFAULT_TEST_URL);
+    assert_eq!(normalize_test_url("  "), DEFAULT_TEST_URL);
+    // 缺协议是历史上真实出现过的存法，必须回落。
+    assert_eq!(
+        normalize_test_url("www.gstatic.com/generate_204"),
+        DEFAULT_TEST_URL
+    );
+    assert_eq!(normalize_test_url("ftp://example.com/x"), DEFAULT_TEST_URL);
+    // 合法链接原样保留（含主机名规范成小写、补根路径）。
+    assert_eq!(
+        normalize_test_url("https://www.gstatic.com/generate_204"),
+        "https://www.gstatic.com/generate_204"
+    );
+    assert_eq!(
+        normalize_test_url("HTTP://Example.COM"),
+        "http://example.com/"
+    );
+}
+
+#[test]
+fn ports_out_of_range_fall_back() {
+    let settings = Settings::parse(r#"{"mixedPort": 0, "controlPort": 70000}"#);
+    assert_eq!(settings.mixed_port(), 7890);
+    assert_eq!(settings.control_port(), 9090);
+    // 自定义端口仍然生效。
+    let custom = Settings::parse(r#"{"mixedPort": 27890, "controlPort": 29090}"#);
+    assert_eq!(custom.mixed_port(), 27890);
+    assert_eq!(custom.control_port(), 29090);
+}
+
+#[test]
+fn pretty_output_uses_two_spaces() {
+    let text = Settings::parse(LEGACY_SETTINGS).to_json_pretty();
+    assert!(
+        text.starts_with("{\n  \""),
+        "应与旧版 JSON.stringify(x, null, 2) 一致"
+    );
+    assert!(!text.ends_with('\n'));
+}

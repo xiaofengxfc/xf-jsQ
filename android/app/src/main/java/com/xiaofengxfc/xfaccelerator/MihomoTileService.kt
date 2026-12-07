@@ -229,9 +229,9 @@ class MihomoTileService : TileService() {
 
     /** 拉起 App；connectOnOpen 为 true 时，App 打开后会自动走 VPN 授权并连接。 */
     private fun openApp(connectOnOpen: Boolean) {
-        val intent = Intent(this, MainActivity::class.java).apply {
+        val intent = Intent(this, ComposeActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-            if (connectOnOpen) putExtra(MainActivity.EXTRA_CONNECT, true)
+            if (connectOnOpen) putExtra(ComposeActivity.EXTRA_CONNECT, true)
         }
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {

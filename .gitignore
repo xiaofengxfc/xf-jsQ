@@ -18,3 +18,9 @@ android/local.properties
 android/keystore/
 android/app/src/main/jniLibs/arm64-v8a/libmihomo.so
 .probe/
+target/
+android/app/src/main/jniLibs/*/libxf_ffi.so
+android/app/src/main/java/uniffi/
+installer/*.exe
+installer/latest.yml
+dist-rust/

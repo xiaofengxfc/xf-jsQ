@@ -64,7 +64,7 @@ class UpdateDownloadService : Service() {
     }
 
     private fun doneNotification(version: String): Notification {
-        val intent = Intent(this, MainActivity::class.java).apply {
+        val intent = Intent(this, ComposeActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
             putExtra("open_update", true)
         }
