@@ -76,7 +76,11 @@ jobs:
         shell: pwsh
         run: |
           $version = "${{ steps.version.outputs.version }}"
-          # NSIS 随 windows-latest 镜像提供；脚本含中文，必须按 Unicode 编译。
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
+            # windows-latest 镜像不保证带 NSIS，缺了就装一份。
+            choco install nsis --no-progress -y
+            $env:Path = "C:\Program Files (x86)\NSIS;$env:Path"
+          }
           makensis /DVERSION=$version /DROOT=${{ github.workspace }} installer\xf-accelerator.nsi
 
       # 老用户（0.7.5 的 electron-updater）读的就是 latest.yml：

@@ -42,11 +42,18 @@ run("cargo", ["ndk", "-t", abi, "-o", jniLibs, "build", "-p", "xf-ffi", "--relea
 
 // 2. 生成 Kotlin 绑定。
 //
-// 从宿主 DLL 生成，而不是从刚编译的 .so：workspace 的 release profile 开了
+// 从宿主构建产物生成，而不是从刚编译的 .so：workspace 的 release profile 开了
 // `strip = true`，它会连 uniffi 的元数据符号一起剥掉（.so 里就查不到 metadata）。
 // 两边的接口源码完全相同，绑定点自然一致。
+//
+// 文件名按平台区分：Windows 是 xf_ffi.dll，Linux/macOS 是 libxf_ffi.so/dylib。
+// 发版流水线在 Ubuntu 上跑，写死 .dll 会直接找不到文件。
 run("cargo", ["build", "-p", "xf-ffi"]);
-const hostLibrary = path.join(root, "target", "debug", "xf_ffi.dll");
+const hostName = {
+  win32: "xf_ffi.dll",
+  darwin: "libxf_ffi.dylib",
+}[process.platform] ?? "libxf_ffi.so";
+const hostLibrary = path.join(root, "target", "debug", hostName);
 if (!fs.existsSync(hostLibrary)) {
   console.error(`找不到宿主构建产物: ${hostLibrary}`);
   process.exit(1);
