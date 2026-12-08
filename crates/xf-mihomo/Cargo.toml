@@ -9,5 +9,5 @@ license.workspace = true
 reqwest = { version = "0.13.3", default-features = false, features = ["json", "native-tls", "charset"] }
 serde_json.workspace = true
 tokio = { version = "1.53.3", features = ["rt-multi-thread", "macros", "time", "process", "sync"] }
-xf-core = { version = "0.8.2", path = "../xf-core" }
-xf-win = { version = "0.8.2", path = "../xf-win" }
+xf-core = { version = "0.8.3", path = "../xf-core" }
+xf-win = { version = "0.8.3", path = "../xf-win" }
