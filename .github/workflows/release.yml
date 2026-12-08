@@ -208,6 +208,23 @@ jobs:
           name: android-apk
           path: release-files
 
+      # 手机端更新弹窗读的就是这份 notes：以前只写一句兜底话，用户看不到这一版改了什么。
+      - name: Compose Android update notes
+        run: |
+          {
+            echo 'ANDROID_NOTES<<XF_NOTES_EOF'
+            if [ -f RELEASE_NOTES.md ]; then
+              # 去掉作者备注（HTML 注释）、标题与空行，取正文第一段压成一行——
+              # 手机弹窗只有几行，一整页说明塞不进去。
+              sed '/<!--/,/-->/d' RELEASE_NOTES.md \
+                | awk '/^[[:space:]]*$/ { if (seen) exit; next } /^[#>]/ { next } { print; seen = 1 }' \
+                | tr -d '\r' | paste -sd ' ' -
+            else
+              echo '本次更新包含稳定性改进。'
+            fi
+            echo 'XF_NOTES_EOF'
+          } >> "$GITHUB_ENV"
+
       - name: Generate Android update metadata
         run: |
           node - <<'NODE'
@@ -228,7 +245,7 @@ jobs:
             apk,
             sha256,
             size: data.length,
-            notes: process.env.RELEASE_NOTES || fallbackNotes
+            notes: process.env.ANDROID_NOTES || fallbackNotes
           }, null, 2));
           NODE
 
