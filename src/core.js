@@ -86,6 +86,33 @@ function findMihomoExe(rootDir) {
   return null;
 }
 
+/** 压缩包里的层级随版本变，按文件名找，优先 64 位那份。 */
+function findWintunDll(rootDir) {
+  const found = [];
+  const queue = [rootDir];
+  while (queue.length > 0) {
+    const current = queue.shift();
+    let entries;
+    try {
+      entries = fs.readdirSync(current);
+    } catch {
+      continue;
+    }
+    for (const name of entries) {
+      const full = path.join(current, name);
+      let stat;
+      try {
+        stat = fs.statSync(full);
+      } catch {
+        continue;
+      }
+      if (stat.isDirectory()) queue.push(full);
+      else if (stat.isFile() && /^wintun\.dll$/i.test(name)) found.push(full);
+    }
+  }
+  return found.find((file) => /(amd64|x64)/i.test(file)) || found[0] || null;
+}
+
 export async function ensureCore(log = () => {}) {
   const existing = corePath();
   if (existing) return existing;
@@ -241,10 +268,23 @@ export async function ensureWintun(log = () => {}) {
   if (!response.ok) throw new Error("Wintun 下载失败: HTTP " + response.status);
   fs.writeFileSync(zipPath, Buffer.from(await response.arrayBuffer()));
   fs.rmSync(extractDir, { recursive: true, force: true });
-  const result = spawnSync("powershell", ["-NoProfile", "-Command", "Expand-Archive -LiteralPath '" + zipPath + "' -DestinationPath '" + extractDir + "' -Force"], { encoding: "utf8", windowsHide: true, timeout: 120000 });
-  if (result.status !== 0) throw new Error("Wintun 解压失败: " + (result.stderr || result.stdout));
-  const source = path.join(extractDir, "wintun", "bin", "amd64", "wintun.dll");
-  if (!fs.existsSync(source)) throw new Error("Wintun 压缩包结构异常");
+  fs.mkdirSync(extractDir, { recursive: true });
+  // 先走 tar（Windows 自带 bsdtar，能解 zip）：CI 上 PowerShell 的 Expand-Archive
+  // 会返回 0 却一个文件都没解出来，安装包于是缺 wintun.dll。
+  spawnSync("tar", ["-xf", zipPath, "-C", extractDir], { encoding: "utf8", windowsHide: true, timeout: 120000 });
+  let source = findWintunDll(extractDir);
+  if (!source) {
+    const result = spawnSync("powershell", ["-NoProfile", "-Command", "Expand-Archive -LiteralPath '" + zipPath + "' -DestinationPath '" + extractDir + "' -Force"], { encoding: "utf8", windowsHide: true, timeout: 120000 });
+    if (result.status !== 0) throw new Error("Wintun 解压失败: " + (result.stderr || result.stdout));
+    source = findWintunDll(extractDir);
+  }
+  if (!source) {
+    let listing = "";
+    try {
+      listing = fs.readdirSync(extractDir, { recursive: true }).slice(0, 40).join(" | ");
+    } catch {}
+    throw new Error("Wintun 压缩包结构异常" + (listing ? "（解压内容: " + listing + "）" : ""));
+  }
   fs.copyFileSync(source, target);
   fs.rmSync(zipPath, { force: true });
   fs.rmSync(extractDir, { recursive: true, force: true });
