@@ -123,7 +123,12 @@ impl CoreProcess {
     /// 结束内核。先尝试强制结束，再等最多 3 秒回收句柄。
     pub async fn stop(&mut self) -> io::Result<()> {
         // 内核不拉子进程，不需要 taskkill /T 的整棵树语义。
-        xf_win::processes::terminate(self.pid);
+        //
+        // 只对还活着的进程发 TerminateProcess：内核崩溃后自愈路径也会走到这里，
+        // 那时 PID 可能已经被系统复用，按旧 PID 再杀一次会误伤无关进程。
+        if matches!(self.child.try_wait(), Ok(None)) {
+            xf_win::processes::terminate(self.pid);
+        }
         let waited = tokio::time::timeout(STOP_TIMEOUT, self.child.wait()).await;
         if waited.is_err() {
             let _ = self.child.start_kill();

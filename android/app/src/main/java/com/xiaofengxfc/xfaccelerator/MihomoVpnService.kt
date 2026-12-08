@@ -207,7 +207,10 @@ class MihomoVpnService : VpnService() {
                     .addRoute("0.0.0.0", 0)
                     .addDnsServer("1.1.1.1")
                     .setBlocking(false)
-                applyScope(builder, scope)
+                // 「仅加速游戏」可能因为没有可选包而退化成全局：返回实际生效的范围，
+                // 状态、通知与磁贴都按它显示，别再写"仅加速 N 个游戏"。
+                val effectiveScope = applyScope(builder, scope)
+                activeScope = effectiveScope
                 val iface = builder.establish()
                     ?: throw IllegalStateException("VPN 建立失败，请检查是否允许了 VPN 权限")
                 // 建接口期间用户可能已经按了停止：此时 stopVpn 拿到的 vpnInterface 还是 null，
@@ -220,8 +223,8 @@ class MihomoVpnService : VpnService() {
                 val tunFd = iface.detachFd()
                 vpnInterface = ParcelFileDescriptor.adoptFd(tunFd)
                 notifyState("connecting", "正在启动代理内核…")
-                AppController.connectVpn(tunFd, scope)
-                scopeText = scopeLabel(scope)
+                AppController.connectVpn(tunFd, effectiveScope)
+                scopeText = scopeLabel(effectiveScope)
                 notifyState("connected", notificationText(AppController.selected))
             } catch (error: Exception) {
                 Log.e(TAG, "vpn start failed", error)
@@ -239,15 +242,18 @@ class MihomoVpnService : VpnService() {
      * game   = 只把勾选的游戏放进 VPN，其他应用保持直连。
      * 范围由入口决定（代理页/磁贴 = global，游戏页 = game），不是用户设置项。
      *
+     * 返回**实际生效**的范围：勾选的游戏一个都装不进去时只能退化成 global，
+     * 调用方必须按返回值更新状态与通知，否则界面会写"仅加速 N 个游戏"而实际是全局。
+     *
      * 注意 allowed 与 disallowed 不能混用：先 addDisallowedApplication 再
      * addAllowedApplication 会抛 "addDisallowedApplication already called"，
      * 之前"仅加速游戏"就是这样静默退化成全局的。
      */
-    private fun applyScope(builder: Builder, scope: String) {
+    private fun applyScope(builder: Builder, scope: String): String {
         if (scope != "game") {
             AppController.log("代理范围: " + if (scope == "rule") "规则" else "全局")
             excludeSelf(builder)
-            return
+            return scope
         }
         val selectedIds = GameScanner.selected(this, AppController.prefs)
         // 勾选存的是游戏库 id，这里换算成本机实际安装的包名。
@@ -256,7 +262,7 @@ class MihomoVpnService : VpnService() {
             // 没勾选或勾选的游戏都没装时，退化成全局加速，而不是让连接直接失败。
             AppController.log("没有可加速的游戏，本次按全局代理连接", "info")
             excludeSelf(builder)
-            return
+            return "global"
         }
         AppController.log("代理范围: 仅选中的游戏（" + games.size + " 个）")
         var added = 0
@@ -271,7 +277,9 @@ class MihomoVpnService : VpnService() {
         if (added == 0) {
             // 一个都没加进去时 VPN 会变成"全部应用"，和用户预期相反，必须留痕。
             AppController.log("所有游戏包都没能加入 VPN，本次按全局代理连接", "error")
+            return "global"
         }
+        return "game"
     }
 
     /** 全局加速时把本应用排除在外，避免内核和更新请求自己绕进 VPN。 */
