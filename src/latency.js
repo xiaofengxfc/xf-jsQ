@@ -134,16 +134,64 @@ export class AutoSelector {
   constructor(options = {}) {
     this.margin = Number(options.margin) || 20;
     this.confirm = Math.max(1, Number(options.confirm) || 2);
+    // 换一次线等于把正在跑的会话全部重来（游戏里就是掉线），所以自动换线要冷却与回头门槛。
+    this.cooldownMs = Number(options.cooldownMs) || 90000;
+    this.backoffMs = Number(options.backoffMs) || 600000;
+    this.backoffFactor = Number(options.backoffFactor) || 1.5;
     this.current = null;
     this.candidate = null;
+    this.lastSwitchAt = 0;
+    // 刚被换走的线路（名字 → 时刻）：十分钟内回头要更大的领先幅度。
+    this.left = new Map();
   }
 
   reset() {
     this.current = null;
     this.candidate = null;
+    this.lastSwitchAt = 0;
+    this.left.clear();
   }
 
-  update(results) {
+  /** 用户手动选了线路（或建连时确定了线路）：不算自动换线，不进入冷却。 */
+  noteSelected(name, now = Date.now()) {
+    this.candidate = null;
+    if (name) this.left.delete(name);
+    this.pruneLeft(now);
+  }
+
+  /** 自动换线成功：开始冷却，并记住换走的线路。 */
+  recordSwitch(from, now = Date.now()) {
+    this.lastSwitchAt = now;
+    this.candidate = null;
+    if (from) this.left.set(from, now);
+    this.pruneLeft(now);
+  }
+
+  /** 领先门槛：刚换走的线路回头要 1.5 倍。 */
+  thresholdFor(name, now) {
+    return this.recentlyLeft(name, now) ? this.margin * this.backoffFactor : this.margin;
+  }
+
+  recentlyLeft(name, now) {
+    const at = this.left.get(name);
+    return at != null && now - at <= this.backoffMs;
+  }
+
+  pruneLeft(now) {
+    for (const [name, at] of this.left) {
+      if (now - at > this.backoffMs) this.left.delete(name);
+    }
+  }
+
+  /**
+   * 一轮测速/探测后的选路。
+   *
+   * `context.gameRunning`：加速的游戏正在跑。这时只有当前线路已烂到不能玩
+   * （>300ms 且比候选慢 3 倍）才允许为速度换线，否则保持——换线就是让玩家掉线。
+   */
+  update(results, context = {}) {
+    const now = Number(context.now) || Date.now();
+    const gameRunning = context.gameRunning === true;
     const usable = results
       .filter((item) => Number.isFinite(item.score) && item.avg !== null)
       .sort((a, b) => a.score - b.score);
@@ -159,19 +207,42 @@ export class AutoSelector {
       return { changed: false, current: this.current, best };
     }
     const currentResult = usable.find((item) => item.name === this.current);
-    const gain = currentResult ? currentResult.score - best.score : Number.POSITIVE_INFINITY;
-    if (gain >= this.margin) {
-      if (this.candidate?.name === best.name) this.candidate.count += 1;
-      else this.candidate = { name: best.name, count: 1 };
-      if (this.candidate.count >= this.confirm) {
-        const from = this.current;
-        this.current = best.name;
-        this.candidate = null;
-        return { changed: true, name: best.name, from, reason: "better", gain, best };
-      }
-      return { changed: false, pending: { ...this.candidate }, best };
+    if (!currentResult) {
+      // 当前线路没有可用数据（探测失败/没测过）：这是"救"，不受冷却和确认限制。
+      this.candidate = null;
+      return this.pick(best, null, "rescue", { now });
     }
+    const gain = currentResult.score - best.score;
+    if (gain < this.thresholdFor(best.name, now)) {
+      this.candidate = null;
+      return { changed: false, current: this.current, best, hold: "not-worth" };
+    }
+    if (this.candidate?.name === best.name) this.candidate.count += 1;
+    else this.candidate = { name: best.name, count: 1 };
+    if (this.candidate.count < this.confirm) {
+      return { changed: false, pending: { ...this.candidate }, best, hold: "unconfirmed" };
+    }
+    if (gameRunning && !(currentResult.avg > 300 && currentResult.avg >= best.avg * 3)) {
+      return { changed: false, current: this.current, best, hold: "game-running" };
+    }
+    if (this.lastSwitchAt > 0 && now - this.lastSwitchAt < this.cooldownMs) {
+      return { changed: false, current: this.current, best, hold: "cooling" };
+    }
+    return this.pick(best, this.current, "better", { now, gain });
+  }
+
+  pick(best, from, reason, { now = Date.now(), gain } = {}) {
+    this.current = best.name;
     this.candidate = null;
-    return { changed: false, current: this.current, best };
+    // 建连时的第一次选线不算"换线"：这时候还没有正在跑的会话可拆，
+    // 也不该让刚连上就进入冷却（否则首选线路明显不对时要白等一分半）。
+    if (reason !== "initial") {
+      this.lastSwitchAt = now;
+      if (from) this.left.set(from, now);
+      this.pruneLeft(now);
+    }
+    const decision = { changed: true, name: best.name, from, reason, best };
+    if (gain != null) decision.gain = gain;
+    return decision;
   }
 }

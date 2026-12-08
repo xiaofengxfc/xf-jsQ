@@ -49,13 +49,6 @@ object AppController {
     private const val RECOVER_RETRY_DELAY_MS = 8_000L
 
     /**
-     * 自动选路的换线门槛：新线路要比现在快 20% 且至少快 20ms 才换。
-     * 每轮（默认几十秒）都换一次线路，游戏里的连接会被不停重置，用户体感是"刚连上又断"。
-     */
-    private const val SWITCH_MIN_GAIN_MS = 20
-    private const val SWITCH_MIN_GAIN_RATIO = 0.2
-
-    /**
      * 每测完这么多条节点就自动选一次线（等于测速线程池大小，也就是「一批」）。
      * 多节点订阅整轮要几十秒，自动选择要是等整轮跑完，用户看到的就是"点了没反应"。
      */
@@ -136,6 +129,12 @@ object AppController {
     private var lastLatencyProbeAt = 0L
     @Volatile private var appVisible = false
     private var autoLoop: Thread? = null
+
+    /** 自动换线的稳定策略：连续确认、冷却、回头门槛（见 [SwitchGuard]）。 */
+    private val switchGuard = SwitchGuard()
+
+    /** 上一次「暂缓换线」的日志内容：同一原因只记一次，别每轮刷一行。 */
+    @Volatile private var lastSwitchHold: String? = null
 
     /** 心跳自愈：连接后每 10 秒校验一次内核与当前线路。 */
     private var healthLoop: Thread? = null
@@ -621,14 +620,29 @@ object AppController {
         val best = bestNode(poolNodes()) ?: return
         if (best == selected) return
         val bestAvg = latencies[best]?.avg ?: return
-        // 只小幅领先就换线路没有意义：换一次等于把当前连接全部重来一遍，
-        // 后台周期测速跑起来之后就会变成每轮都换、游戏里一直掉线。
-        val currentAvg = selected?.let { latencies[it]?.avg } ?: 0
-        if (currentAvg > 0) {
+        val currentAvg = selected?.let { latencies[it]?.avg }
+        if (connected) {
+            // 已连接时换线就是拆掉正在跑的对局：过稳定策略（连续确认 + 冷却 + 回头门槛），
+            // 不是"谁快就换谁"。后台每轮测速都切一次线，游戏里就是连着掉线。
+            val hold = switchGuard.decide(selected, currentAvg, best, bestAvg, System.currentTimeMillis())
+            if (hold != null) {
+                logSwitchHold(hold, best, bestAvg)
+                return
+            }
+        } else if (currentAvg != null) {
+            // 没连接时换线只是改偏好，但仍然不为几毫秒反复改。
             val gain = currentAvg - bestAvg
-            if (gain < SWITCH_MIN_GAIN_MS || gain < currentAvg * SWITCH_MIN_GAIN_RATIO) return
+            if (gain < SwitchGuard.MIN_GAIN_MS || gain < currentAvg * SwitchGuard.MIN_GAIN_RATIO) return
         }
         switchTo(best, bestAvg)
+    }
+
+    /** 「暂缓换线」只记一次同类日志：每轮测速刷一行会把真正有用的日志挤掉。 */
+    private fun logSwitchHold(hold: SwitchGuard.Hold, best: String, bestAvg: Int) {
+        val key = hold.reason + ":" + best
+        if (lastSwitchHold == key) return
+        lastSwitchHold = key
+        log("暂不自动换线（" + hold.reason + "）：候选 " + best + " 为 " + bestAvg + "ms")
     }
 
     /** 立刻切到这条线路（该不该切由调用方判断）。 */
@@ -637,6 +651,9 @@ object AppController {
         selected = name
         prefs.selectedNode = name
         if (connected) runCatching { MihomoManager.select("GAME", name) }
+        // 换过线就进入冷却：刚换完立刻又换，等于把连接连着重置两次。
+        switchGuard.recordSwitch(from, System.currentTimeMillis())
+        lastSwitchHold = null
         log("自动选路: " + (from ?: "初始") + " → " + name + " (" + avg + "ms)", "switch")
         syncNotificationNode()
     }
@@ -807,6 +824,9 @@ object AppController {
             connectedAt = System.currentTimeMillis()
             connected = true
             connecting = false
+            // 新连接从头算起：上一条连接的换线冷却、候选确认都不该带过来。
+            switchGuard.reset()
+            lastSwitchHold = null
             prefs.selectedNode = selected ?: ""
             if (selected != null) runCatching { MihomoManager.select("GAME", selected!!) }
             if (gameId != null && region != null) {
@@ -996,6 +1016,8 @@ object AppController {
             recovering = false
             healthFailures = 0
             nodeFailures = 0
+            switchGuard.reset()
+            lastSwitchHold = null
             stopHealthLoop()
             unwatchNetwork()
             // 断开后不再需要后台测速；界面在前台时保留循环继续刷新延迟。
@@ -1092,8 +1114,12 @@ object AppController {
             .minByOrNull { it.value.avg } ?: return false
         return try {
             MihomoManager.select("GAME", next.key)
+            val from = selected
             selected = next.key
             prefs.selectedNode = next.key
+            // 救援换线同样是"换线"：冷却与回头门槛从这里重新算，别马上又跳回去。
+            switchGuard.recordSwitch(from, System.currentTimeMillis())
+            lastSwitchHold = null
             log("当前线路不可用，已切换到 " + next.key + "（" + next.value.avg + "ms）", "switch")
             syncNotificationNode()
             true
@@ -1241,6 +1267,9 @@ object AppController {
             // 界面显示"自动选择"，实际还走着上一条锁定线路，要等下一轮测速才动。
             val best = bestNode(poolNodes())
             val bestAvg = best?.let { latencies[it]?.avg }
+            // 用户手动动作：自动选路的候选从这里重新算。
+            switchGuard.noteSelected(null, System.currentTimeMillis())
+            lastSwitchHold = null
             if (best != null && bestAvg != null) {
                 switchTo(best, bestAvg)
             } else {
@@ -1258,6 +1287,9 @@ object AppController {
             // 手动选过就锁定，自动选路不再把用户的选择抢走；点「自动」才解锁。
             prefs.pinnedNode = true
             if (connected) MihomoManager.select("GAME", node.name)
+            // 用户自己挑的线路：自动选路的冷却与候选都从这里重新算。
+            switchGuard.noteSelected(node.name, System.currentTimeMillis())
+            lastSwitchHold = null
             log("已选择节点: " + node.name)
             // 手动选到区外节点不拦着用户，但要说清代价：这条线路不经过本区服机房。
             val pool = regionPool()

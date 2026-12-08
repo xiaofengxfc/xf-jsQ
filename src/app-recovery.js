@@ -59,9 +59,13 @@ async switchToHealthyNode() {
   if (!next) return false;
   try {
     await this.core.select("GAME", next[0]);
+    const from = this.selected;
     this.selected = next[0];
     this.settings.selectedNode = next[0];
     this.selector.current = next[0];
+    // 救援换线同样是"换线"：冷却与回头门槛从这里重新算，别马上又跳回去。
+    this.selector.recordSwitch(from);
+    this.lastSwitchHold = null;
     writeJson(SETTINGS_FILE, this.settings);
     this.log("当前线路不可用，已切换到 " + next[0] + " (" + next[1].avg + "ms)", "switch");
     return true;
@@ -108,9 +112,12 @@ async rescueByMeasuring(limit = 10) {
     const best = results.filter((item) => item.avg !== null).sort((left, right) => left.score - right.score)[0];
     if (!best) return false;
     await this.core.select("GAME", best.name);
+    const from = this.selected;
     this.selected = best.name;
     this.settings.selectedNode = best.name;
     this.selector.current = best.name;
+    this.selector.recordSwitch(from);
+    this.lastSwitchHold = null;
     writeJson(SETTINGS_FILE, this.settings);
     this.log("救援测速：切到可用线路 " + best.name + " (" + best.avg + "ms)", "switch");
     return true;

@@ -6,7 +6,8 @@ use xf_core::session::{
     auto_round_plan, core_exit_action, fastest_node, full_test_not_before, health_gap_is_wake,
     network_busy, pick_recovery_node, pick_switch_target, probe_urls, should_run_full_test,
     test_order, worth_switching, AutoRound, CoreExitAction, DeadNodes, HealthCounter, NodeLatency,
-    RecoverAction, RecoverReason, RecoveryState, FULL_TEST_FLOOR_MS, NETWORK_BUSY_BYTES_PER_SEC,
+    RecoverAction, RecoverReason, RecoveryState, SwitchGuard, SwitchHold, FULL_TEST_FLOOR_MS,
+    NETWORK_BUSY_BYTES_PER_SEC, SWITCH_BACKOFF_MS, SWITCH_CONFIRM_GAP_MS, SWITCH_COOLDOWN_MS,
 };
 
 const MINUTE: i64 = 60_000;
@@ -335,4 +336,169 @@ fn a_marginally_faster_line_is_not_worth_switching() {
     assert!(worth_switching(Some(200.0), 90.0));
     // 还没选中过线路时直接选最快。
     assert!(worth_switching(None, 500.0));
+}
+
+// ---------------------------------------------------------------- 自动换线稳定策略
+
+#[test]
+fn a_clearly_faster_line_needs_a_second_round_before_it_steals_the_line() {
+    let mut guard = SwitchGuard::default();
+    // 第一轮测速发现快得多：先记下来，不换（一轮的输赢常常只是抖动）。
+    assert_eq!(
+        guard.decide(Some(("A", Some(200.0))), ("B", 60.0), false, MINUTE),
+        Err(SwitchHold::Unconfirmed)
+    );
+    // 还没隔开确认间隔（同一轮测速里的首批/补测/收尾）：仍然不算第二轮。
+    assert_eq!(
+        guard.decide(
+            Some(("A", Some(200.0))),
+            ("B", 60.0),
+            false,
+            MINUTE + SWITCH_CONFIRM_GAP_MS - 1
+        ),
+        Err(SwitchHold::Unconfirmed)
+    );
+    // 隔开一轮再确认：这才允许换线。
+    assert_eq!(
+        guard.decide(
+            Some(("A", Some(200.0))),
+            ("B", 60.0),
+            false,
+            MINUTE + SWITCH_CONFIRM_GAP_MS
+        ),
+        Ok(())
+    );
+}
+
+#[test]
+fn a_switch_resets_the_confirmation_and_starts_a_cooldown() {
+    let mut guard = SwitchGuard::default();
+    let start = MINUTE;
+    let confirm_at = start + SWITCH_CONFIRM_GAP_MS;
+    assert_eq!(
+        guard.decide(Some(("A", Some(200.0))), ("B", 60.0), false, start),
+        Err(SwitchHold::Unconfirmed)
+    );
+    assert_eq!(
+        guard.decide(Some(("A", Some(200.0))), ("B", 60.0), false, confirm_at),
+        Ok(())
+    );
+    guard.record_switch(Some("A"), confirm_at);
+    // 刚换到 B，又出现一条明显更快的 C：冷却期内不换，先把连接跑稳。
+    let again = confirm_at + 10_000;
+    assert_eq!(
+        guard.decide(Some(("B", Some(200.0))), ("C", 60.0), false, again),
+        Err(SwitchHold::Unconfirmed),
+        "换线后候选要重新确认"
+    );
+    let later = again + SWITCH_CONFIRM_GAP_MS;
+    assert_eq!(
+        guard.decide(Some(("B", Some(200.0))), ("C", 60.0), false, later),
+        Err(SwitchHold::CoolingDown),
+        "冷却期内即便确认了也不换"
+    );
+    assert_eq!(
+        guard.decide(
+            Some(("B", Some(200.0))),
+            ("C", 60.0),
+            false,
+            confirm_at + SWITCH_COOLDOWN_MS
+        ),
+        Ok(()),
+        "冷却结束后才允许再换"
+    );
+}
+
+#[test]
+fn a_game_in_progress_keeps_the_current_line_unless_it_is_unplayable() {
+    let mut guard = SwitchGuard::default();
+    // 当前线路 120ms，候选 60ms：平时值得换，但游戏里不为一倍的差距打断对局。
+    assert_eq!(
+        guard.decide(Some(("A", Some(120.0))), ("B", 60.0), true, MINUTE),
+        Err(SwitchHold::Unconfirmed)
+    );
+    assert_eq!(
+        guard.decide(
+            Some(("A", Some(120.0))),
+            ("B", 60.0),
+            true,
+            MINUTE + SWITCH_CONFIRM_GAP_MS
+        ),
+        Err(SwitchHold::GameRunning)
+    );
+    // 当前线路已经烂到不能玩（>300ms 且比候选慢 3 倍以上）：允许换走。
+    let mut guard = SwitchGuard::default();
+    assert_eq!(
+        guard.decide(Some(("A", Some(600.0))), ("B", 60.0), true, MINUTE),
+        Err(SwitchHold::Unconfirmed)
+    );
+    assert_eq!(
+        guard.decide(
+            Some(("A", Some(600.0))),
+            ("B", 60.0),
+            true,
+            MINUTE + SWITCH_CONFIRM_GAP_MS
+        ),
+        Ok(())
+    );
+}
+
+#[test]
+fn bouncing_back_to_a_line_we_just_left_needs_a_bigger_gain() {
+    let mut guard = SwitchGuard::default();
+    guard.record_switch(Some("B"), MINUTE);
+    // 当前 100ms、候选 B 75ms：平时（快 25ms、快 25%）够门槛。
+    assert_eq!(
+        guard.decide(Some(("A", Some(100.0))), ("B", 75.0), false, MINUTE + 1000),
+        Err(SwitchHold::NotWorth),
+        "刚被换走的线路十分钟内回头要 1.5 倍门槛"
+    );
+    // 十分钟后这条记录淡出，普通门槛重新生效。
+    assert_eq!(
+        guard.decide(
+            Some(("A", Some(100.0))),
+            ("B", 75.0),
+            false,
+            MINUTE + SWITCH_BACKOFF_MS + 1
+        ),
+        Err(SwitchHold::Unconfirmed)
+    );
+}
+
+#[test]
+fn a_dead_current_line_may_be_rescued_without_waiting_for_the_cooldown() {
+    let mut guard = SwitchGuard::default();
+    guard.record_switch(Some("A"), MINUTE);
+    // 刚换到的线路没有测出延迟：这是"救"，不是"优化"，冷却不该把人困在死线路上。
+    assert_eq!(
+        guard.decide(Some(("B", None)), ("C", 80.0), true, MINUTE + 1000),
+        Ok(())
+    );
+    // 连当前线路是谁都不知道时同样直接采用实测最快的。
+    assert_eq!(guard.decide(None, ("C", 80.0), true, MINUTE + 1000), Ok(()));
+}
+
+#[test]
+fn a_new_connection_forgets_the_previous_cooldown() {
+    let mut guard = SwitchGuard::default();
+    guard.record_switch(Some("A"), MINUTE);
+    guard.reset();
+    // 新连接：候选照样要重新确认，但不会再被上一条连接的冷却挡住。
+    // 这里故意用 30 秒/75 秒这种"从零起算还没满 90 秒"的时刻验证没有幽灵冷却。
+    let first = 30_000;
+    assert_eq!(
+        guard.decide(Some(("A", Some(200.0))), ("B", 60.0), false, first),
+        Err(SwitchHold::Unconfirmed),
+        "新连接拿到的是确认计数，没有冷却"
+    );
+    assert_eq!(
+        guard.decide(
+            Some(("A", Some(200.0))),
+            ("B", 60.0),
+            false,
+            first + SWITCH_CONFIRM_GAP_MS
+        ),
+        Ok(()),
+        "确认够了就该切，不能被一次并不存在的冷却拦下"
+    );
 }

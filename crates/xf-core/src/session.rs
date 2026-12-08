@@ -320,6 +320,177 @@ pub fn pick_switch_target(
 /// 只快一点点就换线没有意义——换一次等于把当前连接全部重来。
 pub const SWITCH_MIN_GAIN_MS: f64 = 20.0;
 pub const SWITCH_MIN_GAIN_RATIO: f64 = 0.2;
+/// 两次自动换线之间的最小间隔：刚换过又换（尤其是噪声驱动的来回跳）比不换更糟。
+pub const SWITCH_COOLDOWN_MS: i64 = 90_000;
+/// 同一个候选线路两次确认之间至少隔这么久。一轮测速里首批选路、补测重选、轮次结束
+/// 都会调一次选路；不拉开间隔的话，同一次抖动会被当成"连续两轮确认"。
+pub const SWITCH_CONFIRM_GAP_MS: i64 = 45_000;
+/// 同一个候选线路要确认的轮数：单轮测速的偶发抢先不算数。
+pub const SWITCH_CONFIRM_ROUNDS: u32 = 2;
+/// 刚被换走的线路在这段时间内回头要更难：A→B→A 来回跳，游戏里就是连着掉两次。
+pub const SWITCH_BACKOFF_MS: i64 = 600_000;
+/// 回头门槛的放大倍数（领先幅度与领先比例一起放大）。
+pub const SWITCH_BACKOFF_FACTOR: f64 = 1.5;
+/// 游戏进行中，只有当前线路慢到这个绝对值以上……
+pub const GAME_HOLD_SLOW_MS: f64 = 300.0;
+/// ……并且比候选慢这么多倍，才算"确实不能玩了"，允许为速度换线。
+pub const GAME_HOLD_SLOW_FACTOR: f64 = 3.0;
+
+/// 自动换线被暂缓的原因。写进日志让用户知道"不是没测，是故意没换"。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwitchHold {
+    /// 领先幅度不够：换线只会把连接重置一遍。
+    NotWorth,
+    /// 刚换过线路，冷却中。
+    CoolingDown,
+    /// 同一个候选还没被连续确认。
+    Unconfirmed,
+    /// 游戏正在跑，当前线路还能用：不为几毫秒的速度差打断对局。
+    GameRunning,
+}
+
+impl SwitchHold {
+    pub fn reason(self) -> &'static str {
+        match self {
+            SwitchHold::NotWorth => "新线路领先幅度不够",
+            SwitchHold::CoolingDown => "刚换过线路，冷却中",
+            SwitchHold::Unconfirmed => "候选线路还需要再确认一轮",
+            SwitchHold::GameRunning => "游戏正在运行，保持当前线路",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct SwitchCandidate {
+    name: String,
+    rounds: u32,
+    last_at: i64,
+}
+
+/// 自动换线的稳定策略：领先门槛、连续确认、换线冷却、回头门槛、游戏中保持线路。
+///
+/// 这些都是"该不该切"的判定，和具体内核/IO 无关，放在这里两端（桌面、Android）
+/// 能照着同一套规则实现。自动换线拆掉的是一条正在跑的对局，宁可晚一轮也不能抖。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SwitchGuard {
+    last_switch_at: i64,
+    /// 最近被换走的线路（名字, 时刻）。
+    left: Vec<(String, i64)>,
+    candidate: Option<SwitchCandidate>,
+}
+
+impl SwitchGuard {
+    /// 新连接/断开：冷却与候选都清零。
+    pub fn reset(&mut self) {
+        *self = SwitchGuard::default();
+    }
+
+    /// 用户手动选了线路（或建连时确定了线路）：不算一次自动换线，不进入冷却。
+    pub fn note_selected(&mut self, name: Option<&str>, now: i64) {
+        self.candidate = None;
+        if let Some(name) = name {
+            // 用户自己回头选的那条线路不该被当成"刚换走、要加门槛"。
+            self.left.retain(|(item, _)| item != name);
+        }
+        self.prune(now);
+    }
+
+    /// 自动换线成功：开始冷却，并记住换走的线路。
+    pub fn record_switch(&mut self, from: Option<&str>, now: i64) {
+        self.last_switch_at = now;
+        self.candidate = None;
+        if let Some(name) = from {
+            self.left.retain(|(item, _)| item != name);
+            self.left.push((name.to_string(), now));
+        }
+        self.prune(now);
+    }
+
+    /// 值不值得从 `current` 换到 `best`。
+    ///
+    /// `current` 是当前线路与它实测到的平均延迟。当前线路没有可用数据时，
+    /// 换线属于"救"而不是"优化"，不受冷却与确认限制（不然死线路上会一直等着）。
+    pub fn decide(
+        &mut self,
+        current: Option<(&str, Option<f64>)>,
+        best: (&str, f64),
+        game_running: bool,
+        now: i64,
+    ) -> Result<(), SwitchHold> {
+        let Some((current_name, current_avg)) = current else {
+            // 还没有当前线路：直接采用实测最快的一条。
+            self.candidate = None;
+            return Ok(());
+        };
+        if current_name == best.0 {
+            self.candidate = None;
+            return Err(SwitchHold::NotWorth);
+        }
+        let Some(current_avg) = current_avg else {
+            // 当前线路没有可用延迟（探测失败/没测过）：先救回来。
+            self.candidate = None;
+            return Ok(());
+        };
+        let (min_gain, min_ratio) = if self.recently_left(best.0, now) {
+            (
+                SWITCH_MIN_GAIN_MS * SWITCH_BACKOFF_FACTOR,
+                SWITCH_MIN_GAIN_RATIO * SWITCH_BACKOFF_FACTOR,
+            )
+        } else {
+            (SWITCH_MIN_GAIN_MS, SWITCH_MIN_GAIN_RATIO)
+        };
+        let gain = current_avg - best.1;
+        if gain < min_gain || gain < current_avg * min_ratio {
+            self.candidate = None;
+            return Err(SwitchHold::NotWorth);
+        }
+        if self.candidate_rounds(best.0, now) < SWITCH_CONFIRM_ROUNDS {
+            return Err(SwitchHold::Unconfirmed);
+        }
+        // 游戏里当前线路还能玩就不换：换一次 = 掉一次线，20ms 的优势不值这个代价。
+        if game_running
+            && !(current_avg > GAME_HOLD_SLOW_MS && current_avg >= best.1 * GAME_HOLD_SLOW_FACTOR)
+        {
+            return Err(SwitchHold::GameRunning);
+        }
+        if self.last_switch_at > 0 && now - self.last_switch_at < SWITCH_COOLDOWN_MS {
+            return Err(SwitchHold::CoolingDown);
+        }
+        Ok(())
+    }
+
+    /// 记一轮"这个候选明显更快"，返回它已经连续确认了多少轮。
+    fn candidate_rounds(&mut self, name: &str, now: i64) -> u32 {
+        match &mut self.candidate {
+            Some(candidate) if candidate.name == name => {
+                // 同一次测速里的多次选路（首批、补测、轮次结束）不算两轮。
+                if now - candidate.last_at >= SWITCH_CONFIRM_GAP_MS {
+                    candidate.rounds += 1;
+                    candidate.last_at = now;
+                }
+                candidate.rounds
+            }
+            other => {
+                *other = Some(SwitchCandidate {
+                    name: name.to_string(),
+                    rounds: 1,
+                    last_at: now,
+                });
+                1
+            }
+        }
+    }
+
+    fn recently_left(&self, name: &str, now: i64) -> bool {
+        self.left
+            .iter()
+            .any(|(item, at)| item == name && now - *at <= SWITCH_BACKOFF_MS)
+    }
+
+    fn prune(&mut self, now: i64) {
+        self.left.retain(|(_, at)| now - *at <= SWITCH_BACKOFF_MS);
+    }
+}
 
 /// 测速补测完了以后，值不值得换到这条更快的线路上。
 ///

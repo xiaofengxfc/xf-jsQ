@@ -1,0 +1,141 @@
+package com.xiaofengxfc.xfaccelerator
+
+/**
+ * 自动换线的稳定策略：领先门槛、连续确认、换线冷却、回头门槛。
+ *
+ * 自动换线拆掉的是一条正在跑的对局——游戏里就是一次掉线，所以判定要比"谁更快"严格：
+ * 领先幅度够 20ms 且 20% 才值得考虑，还要连续两轮确认（同一次测速里的多批选路不算两轮），
+ * 换过线之后有 90 秒冷却，刚换走的线路十分钟内回头要 1.5 倍门槛，避免 A→B→A 来回跳。
+ *
+ * 规则与电脑端 xf-core 的 `SwitchGuard` 同源（那边还多一条"游戏正在跑时保持线路"，
+ * 手机端拿不到前台游戏的进程状态，只能靠冷却与连续确认把抖动压下去）。
+ */
+class SwitchGuard {
+    /** 自动换线被暂缓的原因。写进日志，用户才知道不是没测、是故意没换。 */
+    enum class Hold(val reason: String) {
+        /** 领先幅度不够：换线只会把连接重置一遍。 */
+        NOT_WORTH("新线路领先幅度不够"),
+
+        /** 刚换过线路，冷却中。 */
+        COOLING_DOWN("刚换过线路，冷却中"),
+
+        /** 同一个候选还没被连续确认。 */
+        UNCONFIRMED("候选线路还需要再确认一轮"),
+    }
+
+    private class Candidate(val name: String, var rounds: Int, var lastAt: Long)
+
+    private var lastSwitchAt = 0L
+
+    /** 最近被换走的线路（名字 → 时刻）。 */
+    private val left = HashMap<String, Long>()
+    private var candidate: Candidate? = null
+
+    /** 新连接/断开：冷却与候选都清零。 */
+    @Synchronized
+    fun reset() {
+        lastSwitchAt = 0L
+        left.clear()
+        candidate = null
+    }
+
+    /** 用户手动选了线路（或建连时确定了线路）：不算自动换线，不进入冷却。 */
+    @Synchronized
+    fun noteSelected(name: String?, now: Long) {
+        candidate = null
+        // 用户自己回头选的那条线路不该被当成"刚换走、要加门槛"。
+        if (name != null) left.remove(name)
+        prune(now)
+    }
+
+    /** 自动换线成功：开始冷却，并记住换走的线路。 */
+    @Synchronized
+    fun recordSwitch(from: String?, now: Long) {
+        lastSwitchAt = now
+        candidate = null
+        if (!from.isNullOrBlank()) left[from] = now
+        prune(now)
+    }
+
+    /**
+     * 值不值得从当前线路换到候选线路。返回 null 表示可以换，否则是被暂缓的原因。
+     *
+     * 当前线路没有可用延迟（没测过/探测失败）时属于"救"而不是"优化"，
+     * 不受冷却与确认限制——否则会把用户困在一条死线路上。
+     */
+    @Synchronized
+    fun decide(
+        currentName: String?,
+        currentAvg: Int?,
+        bestName: String,
+        bestAvg: Int,
+        now: Long,
+    ): Hold? {
+        if (currentName == null) {
+            candidate = null
+            return null
+        }
+        if (currentName == bestName) {
+            candidate = null
+            return Hold.NOT_WORTH
+        }
+        if (currentAvg == null) {
+            candidate = null
+            return null
+        }
+        val factor = if (recentlyLeft(bestName, now)) BACKOFF_FACTOR else 1.0
+        val gain = currentAvg - bestAvg
+        if (gain < MIN_GAIN_MS * factor || gain < currentAvg * MIN_GAIN_RATIO * factor) {
+            candidate = null
+            return Hold.NOT_WORTH
+        }
+        if (confirmRounds(bestName, now) < CONFIRM_ROUNDS) return Hold.UNCONFIRMED
+        if (lastSwitchAt > 0 && now - lastSwitchAt < COOLDOWN_MS) return Hold.COOLING_DOWN
+        return null
+    }
+
+    /** 记一轮"这个候选明显更快"，返回它已经连续确认了多少轮。 */
+    private fun confirmRounds(name: String, now: Long): Int {
+        val current = candidate
+        if (current != null && current.name == name) {
+            // 同一次测速里的多次选路（每批一次、轮次结束一次）不算两轮。
+            if (now - current.lastAt >= CONFIRM_GAP_MS) {
+                current.rounds += 1
+                current.lastAt = now
+            }
+            return current.rounds
+        }
+        candidate = Candidate(name, 1, now)
+        return 1
+    }
+
+    private fun recentlyLeft(name: String, now: Long): Boolean {
+        val at = left[name] ?: return false
+        return now - at <= BACKOFF_MS
+    }
+
+    private fun prune(now: Long) {
+        left.entries.removeAll { now - it.value > BACKOFF_MS }
+    }
+
+    companion object {
+        /** 换线门槛：至少快 20ms 且快 20%。 */
+        const val MIN_GAIN_MS = 20
+        const val MIN_GAIN_RATIO = 0.2
+
+        /** 两次自动换线之间的最小间隔。 */
+        const val COOLDOWN_MS = 90_000L
+
+        /** 同一个候选两次确认之间至少隔这么久。 */
+        const val CONFIRM_GAP_MS = 45_000L
+
+        /** 同一个候选要确认的轮数。 */
+        const val CONFIRM_ROUNDS = 2
+
+        /** 刚被换走的线路在这段时间内回头要更难。 */
+        const val BACKOFF_MS = 600_000L
+
+        /** 回头门槛的放大倍数（领先幅度与领先比例一起放大）。 */
+        const val BACKOFF_FACTOR = 1.5
+    }
+}

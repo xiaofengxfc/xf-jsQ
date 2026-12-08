@@ -25,7 +25,7 @@ function makeApp() {
   app.gameRunningCache = null;
   app.events = [];
   app.log = (line) => app.events.push(String(line));
-  app.selector = { current: "A", reset() {} };
+  app.selector = { current: "A", reset() {}, noteSelected() {}, recordSwitch() {} };
   app.stopAutoLoop = () => {};
   app.stopHealthLoop = () => {};
   return app;

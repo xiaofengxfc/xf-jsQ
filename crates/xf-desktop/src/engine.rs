@@ -14,7 +14,7 @@ use xf_core::protocols::ProxyNode;
 use xf_core::session::{
     auto_round_plan, core_exit_action, network_busy, pick_switch_target, test_order,
     worth_switching, AutoRound, CoreExitAction, DeadNodes, HealthCounter, NodeLatency,
-    RecoverAction, RecoverReason, RecoveryState, NODE_FAILURE_THRESHOLD,
+    RecoverAction, RecoverReason, RecoveryState, SwitchGuard, SwitchHold, NODE_FAILURE_THRESHOLD,
 };
 use xf_core::settings::Settings;
 use xf_core::usage::UsageStats;
@@ -335,6 +335,11 @@ pub struct Engine {
     round: Option<TestRound>,
     /// 未连接时测速用的临时内核：轮次跨好几拍，进程得存在引擎里，不能放在调用栈上。
     temp_core: Option<CoreProcess>,
+    /// 自动换线的稳定策略：冷却、连续确认、回头门槛、游戏中保持线路。
+    /// 自动换线会把正在跑的对局拆掉，判定统一走它，不在这里各写一套。
+    switch_guard: SwitchGuard,
+    /// 上一次「暂缓换线」的日志内容：同一原因只记一次，别每分钟刷一行。
+    last_switch_hold: Option<String>,
 }
 
 /// 按连接目标算出内核配置参数。
@@ -515,6 +520,8 @@ impl Engine {
             proxy_applied: false,
             round: None,
             temp_core: None,
+            switch_guard: SwitchGuard::default(),
+            last_switch_hold: None,
         };
         engine.push_log(
             "info",
@@ -761,6 +768,9 @@ impl Engine {
         self.node_failures = 0;
         self.last_probe_at = 0;
         self.retry_at = 0;
+        // 新连接从头算起：上一条连接的换线冷却、候选确认都不该带过来。
+        self.switch_guard.reset();
+        self.last_switch_hold = None;
         self.shared.end_test();
         self.shared.clear_traffic();
         self.traffic_totals = None;
@@ -924,7 +934,7 @@ impl Engine {
         // 首批测完就先选线：等全部节点测完再选，多出来的时间纯粹是在空等。
         if round.intent.selects() && !round.picked && round.measured >= round.quick {
             round.picked = true;
-            if let Err(error) = self.select_fastest(round.intent.respect_pin()).await {
+            if let Err(error) = self.pick_after_test(round.intent).await {
                 self.push_log("warn", &format!("自动选路失败: {error}"));
             }
         }
@@ -970,13 +980,7 @@ impl Engine {
         }
         // 后面补测的节点里如果明显更快才换：只快几毫秒不值得把正在跑的连接重置一遍。
         if round.intent.selects() {
-            let result = if round.picked {
-                self.select_fastest_if_better(round.intent.respect_pin())
-                    .await
-            } else {
-                self.select_fastest(round.intent.respect_pin()).await
-            };
-            if let Err(error) = result {
+            if let Err(error) = self.pick_after_test(round.intent).await {
                 self.push_log("warn", &format!("自动选路失败: {error}"));
             }
         }
@@ -991,38 +995,15 @@ impl Engine {
         }
     }
 
-    /// 补测之后的重选：只有明显更快才换，否则线路会在几分钟里来回跳。
-    async fn select_fastest_if_better(
-        &mut self,
-        respect_pin: bool,
-    ) -> Result<Option<String>, String> {
-        if respect_pin && self.settings.pinned_node && self.selected.is_some() {
-            return Ok(self.selected.clone());
+    /// 测速轮次里该不该选线。
+    ///
+    /// 用户点「自动选择」是他自己的决定，立刻生效；后台轮次走 `auto_pick_if_worth`
+    /// 的稳定策略，免得每轮测速都把正在跑的对局拆一遍。
+    async fn pick_after_test(&mut self, intent: TestIntent) -> Result<Option<String>, String> {
+        if intent == TestIntent::AutoPick {
+            return self.select_fastest(intent.respect_pin()).await;
         }
-        let pool = self.target.region_pool();
-        let Some(best) = xf_core::session::fastest_node(&self.latencies, pool.as_deref()) else {
-            return Ok(None);
-        };
-        if Some(best.as_str()) == self.selected.as_deref() {
-            return Ok(Some(best));
-        }
-        let Some(best_avg) = self
-            .latencies
-            .iter()
-            .find(|row| row.name == best)
-            .and_then(|row| row.avg)
-        else {
-            return Ok(None);
-        };
-        let current_avg = self
-            .selected
-            .as_deref()
-            .and_then(|name| self.latencies.iter().find(|row| row.name == name))
-            .and_then(|row| row.avg);
-        if !worth_switching(current_avg, best_avg) {
-            return Ok(self.selected.clone());
-        }
-        self.select_fastest(false).await
+        self.auto_pick_if_worth(intent.respect_pin()).await
     }
 
     /// 未连接时也能测速：临时拉起一个只做延迟探测的内核，这一轮测完就停掉。
@@ -1176,19 +1157,12 @@ impl Engine {
         if !self.nodes.iter().any(|node| node.name == name) {
             return Err(format!("没有这个节点: {name}"));
         }
-        let client = self
-            .client
-            .as_ref()
-            .ok_or_else(|| "内核未启动".to_string())?;
-        client
-            .select("GAME", name)
-            .await
-            .map_err(|error| format!("切换节点失败: {error}"))?;
-        self.selected = Some(name.to_string());
-        self.settings.selected_node = name.to_string();
+        self.apply_selection(name).await?;
         self.settings.pinned_node = true;
         let _ = self.store.save_settings(&self.settings);
-        self.shared.publish_node(self.selected.as_deref());
+        // 用户自己挑的线路：自动选路的冷却与候选都从这里重新算。
+        self.switch_guard.note_selected(Some(name), now_ms());
+        self.last_switch_hold = None;
         self.push_log("switch", &format!("已选择线路 {name}"));
         Ok(())
     }
@@ -1211,24 +1185,108 @@ impl Engine {
         if Some(name.as_str()) == self.selected.as_deref() {
             return Ok(best);
         }
-        // 未连接时只记偏好（下次建连直接用它）：这时候没有真正的内核分组可切，
-        // 临时测速内核上的 GAME 组也不代表用户的连接。
+        self.apply_selection(&name).await?;
+        self.switch_guard.note_selected(Some(&name), now_ms());
+        self.last_switch_hold = None;
+        self.push_log("switch", &format!("已选择线路 {name}"));
+        Ok(best)
+    }
+
+    /// 自动换线（测速批次/轮次结束后调用，不是用户点的「自动选择」）。
+    ///
+    /// 和 `select_fastest` 的区别全在 `SwitchGuard` 上：必须有确实的领先幅度、
+    /// 连续两轮确认、过了换线冷却；游戏正在跑时除非当前线路烂到不能玩，否则不换——
+    /// 换一次线等于把玩家正在跑的对局拆掉重来，这就是"加速器一测速就掉线"的根源。
+    async fn auto_pick_if_worth(&mut self, respect_pin: bool) -> Result<Option<String>, String> {
+        if respect_pin && self.settings.pinned_node && self.selected.is_some() {
+            return Ok(self.selected.clone());
+        }
+        let pool = self.target.region_pool();
+        let Some(best) = xf_core::session::fastest_node(&self.latencies, pool.as_deref()) else {
+            return Ok(None);
+        };
+        let current = self.selected.clone();
+        if current.as_deref() == Some(best.as_str()) {
+            return Ok(Some(best));
+        }
+        let Some(best_avg) = self.latency_of(&best) else {
+            return Ok(current);
+        };
+        let current_avg = current.as_deref().and_then(|name| self.latency_of(name));
+        if !self.connected {
+            // 没连着时换线只是改偏好：没有正在跑的对局可拆，但也别为几毫秒反复改。
+            if !worth_switching(current_avg, best_avg) {
+                return Ok(current);
+            }
+            return self.select_fastest(respect_pin).await;
+        }
+        let now = now_ms();
+        let verdict = self.switch_guard.decide(
+            current.as_deref().map(|name| (name, current_avg)),
+            (&best, best_avg),
+            self.accelerated_game_running(),
+            now,
+        );
+        if let Err(hold) = verdict {
+            self.log_switch_hold(hold, &best, best_avg);
+            return Ok(current);
+        }
+        self.apply_selection(&best).await?;
+        self.switch_guard.record_switch(current.as_deref(), now);
+        self.last_switch_hold = None;
+        let from = current.unwrap_or_else(|| "初始".to_string());
+        self.push_log(
+            "switch",
+            &format!("自动选路: {from} → {best}（{best_avg:.0}ms）"),
+        );
+        Ok(Some(best))
+    }
+
+    /// 某个节点实测到的平均延迟（没测过/不可用时为 None）。
+    fn latency_of(&self, name: &str) -> Option<f64> {
+        self.latencies
+            .iter()
+            .find(|row| row.name == name)
+            .and_then(|row| row.avg)
+    }
+
+    /// 「暂缓换线」只记一次同类日志：每分钟刷一行会把真正有用的日志挤掉。
+    fn log_switch_hold(&mut self, hold: SwitchHold, best: &str, best_avg: f64) {
+        let key = format!("{}:{best}", hold.reason());
+        if self.last_switch_hold.as_deref() == Some(key.as_str()) {
+            return;
+        }
+        self.last_switch_hold = Some(key);
+        self.push_log(
+            "info",
+            &format!(
+                "暂不自动换线（{}）：候选 {} 为 {best_avg:.0}ms",
+                hold.reason(),
+                short_name(best)
+            ),
+        );
+    }
+
+    /// 把线路写进内核的 GAME 组，并落盘/发布。
+    ///
+    /// 未连接时只记偏好（下次建连直接用它）：这时候没有真正的内核分组可切，
+    /// 临时测速内核上的 GAME 组也不代表用户的连接。
+    async fn apply_selection(&mut self, name: &str) -> Result<(), String> {
         if self.connected {
             let client = self
                 .client
                 .as_ref()
                 .ok_or_else(|| "内核未启动".to_string())?;
             client
-                .select("GAME", &name)
+                .select("GAME", name)
                 .await
                 .map_err(|error| format!("切换节点失败: {error}"))?;
         }
-        self.selected = Some(name.clone());
-        self.settings.selected_node = name.clone();
+        self.selected = Some(name.to_string());
+        self.settings.selected_node = name.to_string();
         let _ = self.store.save_settings(&self.settings);
         self.shared.publish_node(self.selected.as_deref());
-        self.push_log("switch", &format!("已选择线路 {name}"));
-        Ok(best)
+        Ok(())
     }
 
     /// 用户显式点了「自动选择」：解锁并把最快的一条选进去。
@@ -1262,6 +1320,9 @@ impl Engine {
         }
         let _ = self.store.save_settings(&self.settings);
         self.shared.publish_node(self.selected.as_deref());
+        // 换线偏好变了：自动选路的候选从头算，别接着上一个候选的确认次数。
+        self.switch_guard.note_selected(name, now_ms());
+        self.last_switch_hold = None;
         self.push_log(
             "switch",
             &format!("线路偏好: {}", name.unwrap_or("自动选择")),
@@ -1576,10 +1637,14 @@ impl Engine {
         if client.select("GAME", &name).await.is_err() {
             return false;
         }
+        let from = self.selected.clone();
         self.selected = Some(name.clone());
         self.settings.selected_node = name.clone();
         let _ = self.store.save_settings(&self.settings);
         self.shared.publish_node(self.selected.as_deref());
+        // 救援换线同样是"换线"：冷却与回头门槛从这里重新算，别马上又跳回去。
+        self.switch_guard.record_switch(from.as_deref(), now_ms());
+        self.last_switch_hold = None;
         self.push_log("switch", &format!("当前线路不可用，已切换到 {name}"));
         true
     }
@@ -1685,6 +1750,8 @@ impl Engine {
         self.retry_at = 0;
         self.health.reset();
         self.node_failures = 0;
+        self.switch_guard.reset();
+        self.last_switch_hold = None;
         self.shared.end_test();
         self.shared.clear_traffic();
         self.traffic_totals = None;
@@ -1964,7 +2031,7 @@ mod tests {
         engine.selected = Some("香港 01".to_string());
 
         let kept = engine
-            .select_fastest_if_better(false)
+            .pick_after_test(TestIntent::Refresh)
             .await
             .expect("不该出错");
         assert_eq!(kept.as_deref(), Some("香港 01"), "只快 5ms 不值得换线");
@@ -1972,9 +2039,33 @@ mod tests {
         // 明显更快（200ms → 60ms）才换过去。
         engine.latencies = vec![latency("香港 01", 200.0), latency("日本 02", 60.0)];
         let switched = engine
-            .select_fastest_if_better(false)
+            .pick_after_test(TestIntent::Refresh)
             .await
             .expect("不该出错");
         assert_eq!(switched.as_deref(), Some("日本 02"));
+    }
+
+    /// 已经连着时，自动测速发现更快的线路也不能立刻切：换线会把正在跑的对局拆掉。
+    /// 这里 connected=true 且没有内核客户端——真的去发切换指令就会报「内核未启动」。
+    #[tokio::test]
+    async fn a_connected_line_keeps_the_game_until_the_candidate_is_confirmed() {
+        let mut engine = engine_with_nodes(&["香港 01", "日本 02"]);
+        engine.latencies = vec![latency("香港 01", 200.0), latency("日本 02", 60.0)];
+        engine.selected = Some("香港 01".to_string());
+        engine.connected = true;
+
+        let kept = engine
+            .auto_pick_if_worth(false)
+            .await
+            .expect("第一轮不该真的去切");
+        assert_eq!(kept.as_deref(), Some("香港 01"), "第一轮只记录候选，不换线");
+        assert_eq!(engine.selected.as_deref(), Some("香港 01"));
+        assert!(
+            engine
+                .logs
+                .iter()
+                .any(|line| line.line.contains("暂不自动换线")),
+            "暂缓换线要写进日志，用户才知道不是没测"
+        );
     }
 }

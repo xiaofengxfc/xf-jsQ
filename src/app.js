@@ -169,6 +169,8 @@ export class AcceleratorApp {
     this.lastTestAt = null;
     this.lastSwitch = null;
     this.lastDecision = null;
+    // 上一次「暂缓换线」的日志内容：同一原因只记一次。
+    this.lastSwitchHold = null;
     this.autoTimer = null;
     this.firstRoundTimer = null;
     this.coreExitTimer = null;
@@ -696,7 +698,9 @@ export class AcceleratorApp {
     // 按区服加速时只在区内节点里自动切换：跨区节点哪怕更快，也是把玩家送去了另一个洲。
     const pool = this.regionPool();
     const usable = pool ? results.filter((item) => pool.has(item.name)) : results;
-    const decision = this.selector.update(usable);
+    // 游戏正在跑时自动换线等于让玩家掉线：交给选择器的稳定策略判断要不要保持。
+    const gameRunning = this.connected ? this.acceleratedGameRunning() : false;
+    const decision = this.selector.update(usable, { gameRunning });
     this.lastDecision = { ...decision, at: new Date().toISOString(), region: this.activeRegion?.id || null };
     if (decision.changed) {
       await this.core.select("GAME", decision.name);
@@ -704,10 +708,27 @@ export class AcceleratorApp {
       this.settings.selectedNode = decision.name;
       writeJson(SETTINGS_FILE, this.settings);
       this.lastSwitch = new Date().toISOString();
+      this.lastSwitchHold = null;
       const latency = decision.best?.avg ?? results.find((item) => item.name === decision.name)?.avg ?? "-";
       this.log("自动选路: " + (decision.from || "初始") + " → " + decision.name + " (" + latency + "ms)", "switch");
+    } else if (decision.hold) {
+      this.logSwitchHold(decision.hold, decision.best);
     }
     return decision;
+  }
+
+  /** 「暂缓换线」只记一次同类日志：测速/探测每轮都会来，刷屏会把有用的日志挤掉。 */
+  logSwitchHold(reason, best) {
+    const labels = {
+      "not-worth": "新线路领先幅度不够",
+      "unconfirmed": "候选线路还需要再确认一轮",
+      "game-running": "游戏正在运行，保持当前线路",
+      "cooling": "刚换过线路，冷却中",
+    };
+    const key = reason + ":" + (best?.name || "");
+    if (this.lastSwitchHold === key) return;
+    this.lastSwitchHold = key;
+    this.log("暂不自动换线（" + (labels[reason] || reason) + "）：候选 " + (best?.name || "-") + " 为 " + (best?.avg ?? "-") + "ms");
   }
 
   /**
@@ -820,6 +841,8 @@ export class AcceleratorApp {
       }
       this.selector.reset();
       this.selector.current = target;
+      this.selector.noteSelected(target);
+      this.lastSwitchHold = null;
       writeJson(SETTINGS_FILE, this.settings);
       this.proxyCache = { at: 0, value: { enabled: false, server: "" } };
       this.log("已连接: 模式=" + mode + " 节点=" + target + "，本地端口 " + this.settings.mixedPort);
@@ -893,6 +916,7 @@ export class AcceleratorApp {
       this.coreRestarts = [];
       this.stopHealthLoop();
       this.selector.reset();
+      this.lastSwitchHold = null;
       this.proxyCache = { at: 0, value: getSystemProxy() };
       this.log("已断开连接");
       return this.status();
@@ -909,6 +933,7 @@ export class AcceleratorApp {
       this.settings.pinnedNode = false;
       writeJson(SETTINGS_FILE, this.settings);
       this.selector.reset();
+      this.lastSwitchHold = null;
       this.startAutoLoop();
       this.log("已切换为自动选择节点");
       return this.status();
@@ -921,6 +946,9 @@ export class AcceleratorApp {
     this.settings.pinnedNode = true;
     writeJson(SETTINGS_FILE, this.settings);
     this.selector.current = name;
+    // 用户自己挑的线路：自动选路的冷却与候选都从这里重新算。
+    this.selector.noteSelected(name);
+    this.lastSwitchHold = null;
     this.startAutoLoop();
     this.log("手动选择节点: " + name);
     // 手动选到区外节点不拦着用户，但要说清楚代价：这条线路不经过本区服机房。
