@@ -296,6 +296,15 @@ class XfUiState(
             message = "先在游戏页选一款游戏"
             return
         }
+        val current = snapshot
+        if (current?.connected == true && current.scope == scopeName) {
+            message = if (scopeName == "rule") "已经是规则代理" else "已经是全局代理"
+            return
+        }
+        // 换模式由服务端处理：它收到不同范围会先停旧连接再重建，界面不用自己停机等待。
+        proceedConnect(scopeName, gameId, regionId)
+    }
+    private fun proceedConnect(scopeName: String, gameId: String?, regionId: String?) {
         scope.launch {
             if (scopeName == "game") {
                 busyLabel = "正在准备游戏分流…"
@@ -318,7 +327,6 @@ class XfUiState(
             startVpn(scopeName)
         }
     }
-
     var onNeedPermission: ((Intent) -> Unit)? = null
 
     fun onPermissionGranted() {

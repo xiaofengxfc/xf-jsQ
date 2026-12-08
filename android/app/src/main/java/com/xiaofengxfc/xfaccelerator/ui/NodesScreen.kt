@@ -73,7 +73,8 @@ fun NodesScreen(state: XfUiState) {
                     Spacer(Modifier.weight(1f))
                     OutlinedButton(
                         onClick = { state.testNodes() },
-                        enabled = !testing && snapshot?.busy == null && snapshot?.connected == true,
+                        // 未连接也能测：AppController 会临时拉起一个只做测速的内核。
+                        enabled = !testing && snapshot?.busy == null && !snapshot?.nodes.isNullOrEmpty(),
                         shape = RoundedCornerShape(10.dp),
                     ) { Text(if (testing) "测速中" else "全部测速") }
                 }
@@ -90,8 +91,9 @@ fun NodesScreen(state: XfUiState) {
                 }
                 Spacer(Modifier.height(4.dp))
                 if (snapshot?.connected != true) {
-                    Hint("未连接时选中的线路会作为下次建连的偏好")
-                } else {
+                    Hint("未连接也可以测速（会临时启动测速内核）；选中的线路作为下次建连的偏好")
+                }
+                if (snapshot?.connected == true) {
                     Text(
                         "自动选择",
                         style = MaterialTheme.typography.labelMedium,
@@ -107,8 +109,9 @@ fun NodesScreen(state: XfUiState) {
         items(nodes, key = { it.name }) { node ->
             val current = snapshot?.selected == node.name
             Surface(
-                onClick = { if (!current) state.selectNode(node.name) },
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { if (!current) state.selectNode(node.name) },
                 color = if (current) PrimarySoft else Surface,
                 shape = RoundedCornerShape(14.dp),
                 border = BorderStroke(1.dp, if (current) Primary else Border),

@@ -196,7 +196,7 @@ fun GamesScreen(state: XfUiState) {
                     }
                     val isSelected = game.id == selected?.id
                     Surface(
-                        onClick = { selectedId = game.id },
+                        modifier = Modifier.clickable { selectedId = game.id },
                         color = if (isSelected) PrimarySoft else SurfaceSoft,
                         shape = RoundedCornerShape(10.dp),
                         border = BorderStroke(1.dp, if (isSelected) Primary else Border),
@@ -230,8 +230,7 @@ private fun RegionChip(
     onClick: () -> Unit,
 ) {
     Surface(
-        onClick = onClick,
-        modifier = modifier,
+        modifier = modifier.clickable { onClick() },
         color = if (active) PrimarySoft else SurfaceSoft,
         shape = RoundedCornerShape(10.dp),
         border = BorderStroke(1.dp, if (active) Primary else Border),

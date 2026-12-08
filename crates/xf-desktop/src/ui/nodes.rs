@@ -63,7 +63,9 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                     } else {
                         "全部测速".to_string()
                     };
-                    if ghost_button(ui, &label, !busy && !testing && snapshot.connected).clicked() {
+                    if ghost_button(ui, &label, !busy && !testing && !snapshot.nodes.is_empty())
+                        .clicked()
+                    {
                         app.measure();
                     }
                     if snapshot.connected {

@@ -196,44 +196,117 @@ fun EmptyState(title: String, detail: String = "", modifier: Modifier = Modifier
 
 data class NavEntry(val key: String, val label: String)
 
+/// 底栏：四项等宽，选中项是浅蓝胶囊 + 主色图标与文字。
+///
+/// 图标用 Canvas 画：项目没有引入 material-icons 依赖，画几个简单几何形状
+/// 反而比多一个图标包更轻，也更容易和这套线条风格统一。
 @Composable
 fun BottomNav(
     entries: List<NavEntry>,
     selected: String,
     onSelect: (String) -> Unit,
+    modifier: Modifier = Modifier,
 ) {
-    Surface(color = Surface, border = BorderStroke(1.dp, Border)) {
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        color = Surface,
+        border = BorderStroke(1.dp, Border),
+    ) {
         Row(
             Modifier
                 .fillMaxWidth()
-                .padding(vertical = 6.dp),
-            horizontalArrangement = Arrangement.SpaceEvenly,
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             for (entry in entries) {
                 val active = entry.key == selected
                 Column(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(12.dp))
+                        .weight(1f)
+                        .clip(RoundedCornerShape(14.dp))
                         .background(if (active) PrimarySoft else Color.Transparent)
                         .clickable { onSelect(entry.key) }
-                        .padding(horizontal = 18.dp, vertical = 8.dp),
+                        .padding(vertical = 7.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
                 ) {
-                    Box(
-                        Modifier
-                            .size(if (active) 5.dp else 3.dp)
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(if (active) Primary else TextFaint.copy(alpha = 0.5f)),
+                    NavIcon(
+                        key = entry.key,
+                        tint = if (active) PrimaryDark else TextMuted,
                     )
                     Text(
                         entry.label,
-                        style = MaterialTheme.typography.labelMedium,
+                        style = MaterialTheme.typography.labelSmall,
                         color = if (active) PrimaryDark else TextMuted,
                         fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
                     )
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun NavIcon(key: String, tint: Color) {
+    androidx.compose.foundation.Canvas(Modifier.size(21.dp)) {
+        val w = size.width
+        val h = size.height
+        val stroke = androidx.compose.ui.graphics.drawscope.Stroke(
+            width = w * 0.09f,
+            cap = androidx.compose.ui.graphics.StrokeCap.Round,
+            join = androidx.compose.ui.graphics.StrokeJoin.Round,
+        )
+        when (key) {
+            // 加速：外圈 + 中间的闪电。
+            "home" -> {
+                drawCircle(color = tint, radius = w * 0.43f, style = stroke)
+                val bolt = androidx.compose.ui.graphics.Path().apply {
+                    moveTo(w * 0.56f, h * 0.24f)
+                    lineTo(w * 0.35f, h * 0.55f)
+                    lineTo(w * 0.5f, h * 0.55f)
+                    lineTo(w * 0.44f, h * 0.78f)
+                    lineTo(w * 0.66f, h * 0.45f)
+                    lineTo(w * 0.5f, h * 0.45f)
+                    close()
+                }
+                drawPath(bolt, tint)
+            }
+            // 游戏：手柄轮廓 + 两个摇杆位。
+            "games" -> {
+                drawRoundRect(
+                    color = tint,
+                    topLeft = androidx.compose.ui.geometry.Offset(w * 0.08f, h * 0.28f),
+                    size = androidx.compose.ui.geometry.Size(w * 0.84f, h * 0.44f),
+                    cornerRadius = androidx.compose.ui.geometry.CornerRadius(w * 0.18f),
+                    style = stroke,
+                )
+                drawCircle(tint, radius = w * 0.06f, center = androidx.compose.ui.geometry.Offset(w * 0.33f, h * 0.5f))
+                drawCircle(tint, radius = w * 0.06f, center = androidx.compose.ui.geometry.Offset(w * 0.67f, h * 0.5f))
+                drawLine(tint, androidx.compose.ui.geometry.Offset(w * 0.22f, h * 0.82f), androidx.compose.ui.geometry.Offset(w * 0.78f, h * 0.82f), strokeWidth = w * 0.08f, cap = androidx.compose.ui.graphics.StrokeCap.Round)
+            }
+            // 节点：三层服务器格。
+            "nodes" -> {
+                for (index in 0..2) {
+                    val top = h * (0.22f + index * 0.27f)
+                    drawRoundRect(
+                        color = tint,
+                        topLeft = androidx.compose.ui.geometry.Offset(w * 0.12f, top),
+                        size = androidx.compose.ui.geometry.Size(w * 0.76f, h * 0.17f),
+                        cornerRadius = androidx.compose.ui.geometry.CornerRadius(w * 0.06f),
+                        style = stroke,
+                    )
+                    drawCircle(tint, radius = w * 0.035f, center = androidx.compose.ui.geometry.Offset(w * 0.27f, top + h * 0.085f))
+                }
+            }
+            // 设置：两条带滑块的横线。
+            else -> {
+                val lineY1 = h * 0.35f
+                val lineY2 = h * 0.66f
+                drawLine(tint, androidx.compose.ui.geometry.Offset(w * 0.14f, lineY1), androidx.compose.ui.geometry.Offset(w * 0.86f, lineY1), strokeWidth = w * 0.08f, cap = androidx.compose.ui.graphics.StrokeCap.Round)
+                drawLine(tint, androidx.compose.ui.geometry.Offset(w * 0.14f, lineY2), androidx.compose.ui.geometry.Offset(w * 0.86f, lineY2), strokeWidth = w * 0.08f, cap = androidx.compose.ui.graphics.StrokeCap.Round)
+                drawCircle(tint, radius = w * 0.1f, center = androidx.compose.ui.geometry.Offset(w * 0.66f, lineY1))
+                drawCircle(tint, radius = w * 0.1f, center = androidx.compose.ui.geometry.Offset(w * 0.37f, lineY2))
             }
         }
     }

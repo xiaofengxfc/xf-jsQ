@@ -25,12 +25,14 @@ use xf_win::ports::pick_free_port;
 const MEASURE_CONCURRENCY: usize = 8;
 const READY_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// 建连的目标：全局代理，或者只放行一款游戏（含它该走的区服节点）。
+/// 建连的目标：全局代理、规则代理，或者只放行一款游戏（含它该走的区服节点）。
 #[derive(Debug, Clone, Default)]
 pub enum AccelTarget {
-    /// 所有流量走加速。
+    /// 所有流量都走节点。
     #[default]
     Global,
+    /// 按规则分流：国内地址与 Steam 下载直连，其余走节点。
+    Rule,
     /// 只加速指定游戏；`profile` 为空时退化成「什么都不分流」的老行为。
     Game {
         profile: Option<GameProfile>,
@@ -44,10 +46,15 @@ impl AccelTarget {
         matches!(self, AccelTarget::Game { .. })
     }
 
+    pub fn is_rule(&self) -> bool {
+        matches!(self, AccelTarget::Rule)
+    }
+
     /// 界面标题上显示的那句话。
     pub fn label(&self) -> String {
         match self {
-            AccelTarget::Global => "全局加速".to_string(),
+            AccelTarget::Global => "全局代理".to_string(),
+            AccelTarget::Rule => "规则代理".to_string(),
             AccelTarget::Game { profile, .. } => match profile {
                 Some(profile) => format!("只加速 {}", profile.name),
                 None => "游戏加速".to_string(),
@@ -275,6 +282,21 @@ impl Engine {
         ))
     }
 
+    /// 建连或切换模式：已连接时先断开再按新目标重连。
+    ///
+    /// 直接再 `connect_scoped` 会漏掉这一步：旧内核还在跑、系统代理还指着旧端口，
+    /// 本段累计时长也不会结算。界面在全局/规则/单游戏之间切换时都走这里。
+    pub async fn connect_or_switch(
+        &mut self,
+        tunnel: TunnelMode,
+        target: AccelTarget,
+    ) -> Result<(), String> {
+        if self.connected {
+            self.disconnect().await?;
+        }
+        self.connect_scoped(tunnel, target).await
+    }
+
     /// 兼容旧调用：`global=false` 表示只按游戏分流（没有指定游戏时不分流任何流量）。
     pub async fn connect(&mut self, tunnel: TunnelMode, global: bool) -> Result<(), String> {
         let target = if global {
@@ -308,7 +330,16 @@ impl Engine {
         config_settings.secret = self.secret.clone();
         match &target {
             AccelTarget::Global => {
+                // 全局代理就是「一条不漏」：把设置里的国内直连也压掉。
                 config_settings.global_proxy = true;
+                config_settings.split_china = false;
+                config_settings.profile = None;
+                config_settings.region_nodes = Vec::new();
+            }
+            AccelTarget::Rule => {
+                // 规则代理：国内地址 / Steam 下载直连，其余走节点。
+                config_settings.global_proxy = true;
+                config_settings.split_china = true;
                 config_settings.profile = None;
                 config_settings.region_nodes = Vec::new();
             }
@@ -484,6 +515,56 @@ impl Engine {
         Ok(alive)
     }
 
+    /// 未连接时也能测速：临时拉起一个只做延迟探测的内核，测完立刻停掉。
+    ///
+    /// 延迟必须由内核真实发起（机场常多个节点共用接入 IP，TCP 握手测不出差别），
+    /// 所以不能退化成"没连上就不给测"。已经连着时直接走原来的路径。
+    pub async fn measure_offline(&mut self, timeout_ms: u64) -> Result<usize, String> {
+        if self.client.is_some() {
+            return self.measure_all(timeout_ms).await;
+        }
+        if self.nodes.is_empty() {
+            return Err("还没有节点，先导入订阅".to_string());
+        }
+        let exe = self.core_exe()?;
+        let mut config_settings = ConfigSettings::from_settings(&self.settings);
+        config_settings.secret = self.secret.clone();
+        // 测速内核只负责本地代理端口，不接管系统流量：不写系统代理、也不开 TUN。
+        config_settings.global_proxy = true;
+        config_settings.split_china = false;
+        config_settings.profile = None;
+        config_settings.region_nodes = Vec::new();
+        config_settings.mixed_port =
+            pick_free_port(&[config_settings.mixed_port, 27890, 27891, 7891, 7892]);
+        config_settings.control_port =
+            pick_free_port(&[config_settings.control_port, 29090, 29091, 9091, 9092]);
+        if config_settings.mixed_port == 0 || config_settings.control_port == 0 {
+            return Err("没有可用的本地端口".to_string());
+        }
+        let built = build_config(&self.nodes, TunnelMode::System, &config_settings)?;
+        self.store
+            .ensure_dirs()
+            .map_err(|error| format!("创建数据目录失败: {error}"))?;
+        // 单独一份配置：不能覆盖正在用的 config.yaml。
+        let path = self.store.data_dir().join("test-config.yaml");
+        std::fs::write(&path, render_yaml(&built.config)?)
+            .map_err(|error| format!("写入测速配置失败: {error}"))?;
+        let mut core = CoreProcess::spawn(&exe, self.store.data_dir(), &path)
+            .map_err(|error| format!("拉起测速内核失败: {error}"))?;
+        let client = CoreClient::new(config_settings.control_port, &self.secret);
+        if let Err(error) = client.wait_ready(READY_TIMEOUT, || core.alive()).await {
+            let _ = core.stop().await;
+            return Err(format!("测速内核启动失败: {error}"));
+        }
+        self.push_log("info", "已启动临时测速内核");
+        self.client = Some(client);
+        let result = self.measure_all(timeout_ms).await;
+        self.client = None;
+        let _ = core.stop().await;
+        self.push_log("info", "临时测速内核已停止");
+        result
+    }
+
     /// 刷新「当前网络类型」：换 Wi-Fi / 拔网线后界面上的那行字要跟着变。
     pub fn refresh_network_label(&self) {
         let adapters = xf_win::network_ffi::enumerate_adapters();
@@ -637,7 +718,18 @@ impl Engine {
                 HealthOutcome::Healthy
             }
             Err(error) => {
-                self.push_log("error", &format!("当前线路探测失败: {error}"));
+                // 一次探测失败多半是测速目标在节点侧抖了一下（被限速、握手超时）。
+                // 先用更长的超时重试一次，仍然失败才记一次异常——界面不该为一次
+                // 抖动跳出「当前线路探测失败」。
+                if let Ok(delay) = client.proxy_delay(&name, &url, 8000).await {
+                    self.health.reset();
+                    self.node_failures = 0;
+                    if let Some(slot) = self.latencies.iter_mut().find(|item| item.name == name) {
+                        slot.avg = Some(delay as f64);
+                    }
+                    return HealthOutcome::Healthy;
+                }
+                self.push_log("warn", &format!("当前线路探测超时: {error}"));
                 self.dead.mark(&name, now_ms());
                 self.register_failure()
             }

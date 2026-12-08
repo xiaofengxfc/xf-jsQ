@@ -79,19 +79,6 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                     hint(ui, "秒，范围 60-3600");
                 });
                 ui.end_row();
-
-                ui.label(RichText::new("国内直连").size(13.0).color(MUTED));
-                ui.horizontal(|ui| {
-                    let mut split = app.split_china;
-                    if ui
-                        .checkbox(&mut split, RichText::new("国内流量不走节点").size(12.5))
-                        .changed()
-                    {
-                        app.split_china = split;
-                    }
-                    hint(ui, "关掉后所有流量都走节点");
-                });
-                ui.end_row();
             });
 
         ui.add_space(16.0);

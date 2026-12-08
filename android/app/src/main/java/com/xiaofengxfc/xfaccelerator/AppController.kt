@@ -84,6 +84,9 @@ object AppController {
         private set
     @Volatile var connecting: Boolean = false
         private set
+
+    /** 是否正在按新模式重启连接：这期间隧道短暂消失，健康检查不该报错。 */
+    @Volatile var restarting: Boolean = false
     @Volatile var selected: String? = null
         private set
     @Volatile var busy: String? = null
@@ -678,7 +681,11 @@ object AppController {
         // 新连接开始：之前在跑的自愈线程一律作废。
         connectGeneration += 1
         connecting = true
-        activeScope = if (scope == "game") "game" else "global"
+        activeScope = when (scope) {
+            "game" -> "game"
+            "rule" -> "rule"
+            else -> "global"
+        }
         lastError = null
         try {
             if (nodes.isEmpty()) throw IllegalStateException("还没有导入节点订阅")
@@ -702,7 +709,14 @@ object AppController {
             selected = remembered ?: bestNode(pool) ?: pool.firstOrNull()?.name
             if (selected.isNullOrBlank()) throw IllegalStateException("没有可用节点，请先导入订阅")
             // mihomo 只负责本地 SOCKS/HTTP 代理；TUN 转发交给 tun2socks。
-            val config = MihomoConfig.build(nodes, prefs, 0, MihomoManager.newSecret(), prefs.testUrl)
+            val config = MihomoConfig.build(
+                nodes,
+                prefs,
+                0,
+                MihomoManager.newSecret(),
+                prefs.testUrl,
+                ruleMode = activeScope == "rule",
+            )
             MihomoManager.start(config, 0)
             coreVersion = MihomoManager.version()
             vpnTunFd = tunFd
@@ -723,7 +737,13 @@ object AppController {
                     "switch"
                 )
             }
-            log((if (activeScope == "game") "游戏加速已连接: " else "全局加速已连接: ") + (selected ?: "自动选择"))
+            log(
+                (when (activeScope) {
+                    "game" -> "游戏加速已连接: "
+                    "rule" -> "规则代理已连接: "
+                    else -> "全局代理已连接: "
+                }) + (selected ?: "自动选择")
+            )
             healthFailures = 0
             nodeFailures = 0
             // 入口可能来自磁贴或通知拉起，没有界面也要开始周期测速与自动选路（G2）。
@@ -746,6 +766,7 @@ object AppController {
             throw error
         } finally {
             setBusy(null)
+            restarting = false
         }
     }
 
@@ -895,7 +916,7 @@ object AppController {
     }
 
     private fun healthCheck() {
-        if (!connected || recovering || connecting) return
+        if (!connected || recovering || connecting || restarting) return
         if (testing || busy != null) return
 
         if (!MihomoManager.isAlive() || MihomoManager.version() == null) {
@@ -997,7 +1018,14 @@ object AppController {
                     return@Thread
                 }
                 runCatching { MihomoManager.stop() }
-                val config = MihomoConfig.build(nodes, prefs, 0, MihomoManager.newSecret(), prefs.testUrl)
+                val config = MihomoConfig.build(
+                nodes,
+                prefs,
+                0,
+                MihomoManager.newSecret(),
+                prefs.testUrl,
+                ruleMode = activeScope == "rule",
+            )
                 MihomoManager.start(config, 0)
                 if (stale()) {
                     log("连接已被用户断开或重连，放弃本次自动恢复")

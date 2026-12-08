@@ -80,6 +80,7 @@ pub struct Snapshot {
     pub connected: bool,
     pub target_label: String,
     pub scope_global: bool,
+    pub rule: bool,
     pub selected: Option<String>,
     pub nodes: Vec<NodeRow>,
     pub usage_ms: i64,
@@ -158,7 +159,6 @@ pub struct XfApp {
     pub tun_mode: bool,
     pub test_url_input: String,
     pub auto_interval_input: String,
-    pub split_china: bool,
 
     pub log_source: LogSource,
     pub log_only_errors: bool,
@@ -196,7 +196,6 @@ impl XfApp {
             tun_mode: settings.tun_enabled(),
             test_url_input: settings.test_url.clone(),
             auto_interval_input: settings.full_test_interval.to_string(),
-            split_china: settings.split_china,
             settings,
             page: Page::Home,
             snapshot: None,
@@ -395,7 +394,7 @@ impl XfApp {
         };
         self.runtime.spawn(async move {
             let mut guard = engine.lock().await;
-            let result = guard.connect_scoped(tunnel, target).await;
+            let result = guard.connect_or_switch(tunnel, target).await;
             match result {
                 Ok(()) => {
                     // 刚连上先测一轮，界面上的延迟才有数。
@@ -433,7 +432,7 @@ impl XfApp {
         let busy = self.op_busy.clone();
         self.runtime.spawn(async move {
             let mut guard = engine.lock().await;
-            let _ = guard.measure_all(5000).await;
+            let _ = guard.measure_offline(5000).await;
             busy.store(false, Ordering::SeqCst);
         });
     }
@@ -585,7 +584,6 @@ impl XfApp {
         }
         let test_url = xf_core::settings::normalize_test_url(&self.test_url_input);
         let tun = self.tun_mode;
-        let split_china = self.split_china;
         self.op_busy.store(true, Ordering::SeqCst);
         let engine = self.engine.clone();
         let busy = self.op_busy.clone();
@@ -597,7 +595,6 @@ impl XfApp {
                     settings.mode = if tun { "tun" } else { "system" }.to_string();
                     settings.test_url = test_url;
                     settings.full_test_interval = interval;
-                    settings.split_china = split_china;
                 })
                 .await;
             match result {
@@ -610,7 +607,6 @@ impl XfApp {
         self.settings.mixed_port = port;
         self.settings.mode = if tun { "tun" } else { "system" }.to_string();
         self.settings.full_test_interval = interval;
-        self.settings.split_china = split_china;
     }
 
     pub fn check_update(&mut self) {
@@ -718,6 +714,7 @@ impl XfApp {
             connected: guard.connected,
             target_label: guard.target.label(),
             scope_global: !guard.target.is_game(),
+            rule: guard.target.is_rule(),
             selected: guard.selected.clone(),
             nodes,
             usage_ms: guard.usage().total_ms,
@@ -807,7 +804,22 @@ impl XfApp {
                 ui.add_space(18.0);
                 let mut goto = None;
                 for page in Page::ALL {
-                    if theme::nav_item(ui, page.label(), self.page == page).clicked() {
+                    let badge = match page {
+                        Page::Library => Some(format!("{}", self.installed)),
+                        Page::Nodes => Some(format!(
+                            "{}",
+                            self.snapshot
+                                .as_ref()
+                                .map(|snapshot| snapshot.nodes.len())
+                                .unwrap_or(0)
+                        )),
+                        Page::Subscriptions => Some(format!("{}", self.subs.len())),
+                        _ => None,
+                    };
+                    let badge = badge.filter(|text| text != "0");
+                    if theme::nav_item(ui, page.label(), self.page == page, badge.as_deref())
+                        .clicked()
+                    {
                         goto = Some(page);
                     }
                     ui.add_space(2.0);
@@ -824,31 +836,22 @@ impl XfApp {
                         .map(|snapshot| snapshot.connected)
                         .unwrap_or(false);
                     let busy = self.busy();
-                    let label = if connected {
-                        "断开加速"
-                    } else {
-                        "开始加速"
-                    };
-                    let width = ui.available_width();
-                    let button = egui::Button::new(
-                        RichText::new(label).size(13.5).color(egui::Color32::WHITE),
-                    )
-                    .fill(if connected {
-                        DANGER
-                    } else if busy {
-                        egui::Color32::from_rgb(0xB4, 0xC6, 0xEC)
-                    } else {
-                        PRIMARY
-                    })
-                    .stroke(egui::Stroke::NONE)
-                    .rounding(egui::Rounding::same(10.0))
-                    .min_size(Vec2::new(width, 36.0));
-                    if ui.add_enabled(!busy, button).clicked() {
-                        if connected {
+                    if connected {
+                        let width = ui.available_width();
+                        let button = egui::Button::new(
+                            RichText::new("断开加速")
+                                .size(13.5)
+                                .color(egui::Color32::WHITE),
+                        )
+                        .fill(DANGER)
+                        .stroke(egui::Stroke::NONE)
+                        .rounding(egui::Rounding::same(10.0))
+                        .min_size(Vec2::new(width, 36.0));
+                        if ui.add_enabled(!busy, button).clicked() {
                             self.disconnect();
-                        } else {
-                            self.connect(default_target());
                         }
+                    } else {
+                        hint(ui, "在加速页选一种模式即可开始");
                     }
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
@@ -856,13 +859,9 @@ impl XfApp {
                         if let Some(snapshot) = &self.snapshot {
                             if connected {
                                 ui.label(
-                                    RichText::new(if snapshot.scope_global {
-                                        "全局"
-                                    } else {
-                                        "游戏"
-                                    })
-                                    .size(11.5)
-                                    .color(MUTED),
+                                    RichText::new(snapshot.target_label.clone())
+                                        .size(11.5)
+                                        .color(MUTED),
                                 );
                             }
                         }
@@ -894,7 +893,7 @@ impl XfApp {
                 {
                     "连接正常，实时状态每 5 秒刷新"
                 } else {
-                    "选好节点后点「开始加速」，也可以先在游戏库里挑一款游戏"
+                    "点下面的加速模式即可开始；游戏库可以按区服单独加速"
                 },
             ),
             Page::Library => ("游戏库", "只显示本机已安装的游戏，选中后可单独加速"),
@@ -923,11 +922,6 @@ impl XfApp {
         });
         ui.add_space(16.0);
     }
-}
-
-/// 未指定游戏时点「开始加速」＝全局加速。
-fn default_target() -> AccelTarget {
-    AccelTarget::Global
 }
 
 pub fn truncate(text: &str, max_chars: usize) -> String {

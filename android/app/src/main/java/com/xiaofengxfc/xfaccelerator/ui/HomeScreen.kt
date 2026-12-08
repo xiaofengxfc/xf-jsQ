@@ -1,24 +1,24 @@
 package com.xiaofengxfc.xfaccelerator.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -30,6 +30,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 
 @Composable
@@ -52,10 +53,11 @@ fun HomeScreen(state: XfUiState, onGoGames: () -> Unit) {
     } else {
         0L
     }
+    val scope = snapshot?.scope ?: "global"
 
     LazyColumn(
         modifier = Modifier.fillMaxWidth(),
-        contentPadding = androidx.compose.foundation.layout.PaddingValues(16.dp),
+        contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item {
@@ -63,71 +65,91 @@ fun HomeScreen(state: XfUiState, onGoGames: () -> Unit) {
                 Text("加速", style = MaterialTheme.typography.headlineMedium)
                 Spacer(Modifier.height(4.dp))
                 Hint(
-                    if (connected) {
-                        "连接正常，状态每 1.5 秒刷新"
-                    } else {
-                        "选好节点后点「开始加速」，也可以先在游戏页挑一款"
+                    when {
+                        connected -> "连接正常，状态每 1.5 秒刷新"
+                        snapshot?.nodes.isNullOrEmpty() -> "先在设置页导入订阅，再选加速模式"
+                        else -> "选一种加速模式即可开始，规则代理按域名分流"
                     },
                 )
             }
         }
 
+        // ---------------------------------------------------------- 连接状态
         item {
             SectionCard {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     StatusPill(connected, connecting || (state.busyLabel != null))
-                    Spacer(Modifier.width(8.dp))
                     if (connected) {
-                        Pill(snapshot?.scopeLabel ?: "全局加速", PrimaryDark, PrimarySoft)
+                        Spacer(Modifier.width(8.dp))
+                        Pill(
+                            if (scope == "rule") "规则代理" else "全局代理",
+                            PrimaryDark,
+                            PrimarySoft,
+                        )
                     }
                 }
                 Spacer(Modifier.height(12.dp))
                 Text(
                     text = when {
                         connected -> snapshot?.selected ?: "自动选择中"
-                        snapshot?.nodes.isNullOrEmpty() -> "还没有导入订阅"
-                        else -> "点下面按钮开始加速"
+                        state.busyLabel != null -> state.busyLabel ?: "正在连接…"
+                        else -> "点下方模式开始加速"
                     },
                     style = MaterialTheme.typography.titleLarge,
                     maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
                 )
                 Spacer(Modifier.height(4.dp))
                 Hint(
                     if (connected) {
                         val latency = snapshot?.nodes?.firstOrNull { it.name == snapshot.selected }?.latency
-                        "出口节点 · ${formatLatency(latency)}"
+                        "出口节点 · ${formatLatency(latency)} · ${networkLabel(snapshot?.network.orEmpty())}"
                     } else {
                         "可用节点 ${snapshot?.nodes?.size ?: 0} 个 · ${networkLabel(snapshot?.network.orEmpty())}"
                     },
                 )
-                Spacer(Modifier.height(16.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    if (connected) {
-                        Button(
-                            onClick = { state.disconnect() },
-                            enabled = !busy,
-                            colors = ButtonDefaults.buttonColors(containerColor = Danger),
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.weight(1f),
-                        ) { Text("停止加速") }
-                    } else {
-                        Button(
-                            onClick = { state.connect("global") },
-                            enabled = !busy && !snapshot?.nodes.isNullOrEmpty(),
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.weight(1f),
-                        ) { Text(if (state.busyLabel != null) "请稍候…" else "开始加速") }
-                    }
-                    OutlinedButton(
-                        onClick = {
-                            if (connected) state.testNodes() else onGoGames()
-                        },
+                if (connected) {
+                    Spacer(Modifier.height(16.dp))
+                    Button(
+                        onClick = { state.disconnect() },
+                        enabled = !busy,
+                        colors = ButtonDefaults.buttonColors(containerColor = Danger),
                         shape = RoundedCornerShape(12.dp),
-                    ) { Text(if (connected) "测速" else "选游戏") }
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("停止加速") }
                 }
             }
         }
 
+        // ---------------------------------------------------------- 加速模式
+        item {
+            SectionCard {
+                SectionTitle("加速模式")
+                Spacer(Modifier.height(4.dp))
+                Hint("点一下模式就会开始加速；已连接时点另一个模式会切换并重建连接。")
+                Spacer(Modifier.height(12.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    ModeOption(
+                        title = "全局代理",
+                        detail = "所有流量都走节点",
+                        active = connected && scope == "global",
+                        enabled = !busy,
+                        modifier = Modifier.weight(1f),
+                        onClick = { state.connect("global") },
+                    )
+                    ModeOption(
+                        title = "规则代理",
+                        detail = "国内直连，其余走节点",
+                        active = connected && scope == "rule",
+                        enabled = !busy,
+                        modifier = Modifier.weight(1f),
+                        onClick = { state.connect("rule") },
+                    )
+                }
+            }
+        }
+
+        // ---------------------------------------------------------- 实时数据
         item {
             SectionCard {
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -139,7 +161,7 @@ fun HomeScreen(state: XfUiState, onGoGames: () -> Unit) {
                             .background(Border),
                     )
                     StatBlock(
-                        "${snapshot?.tested ?: 0}/${snapshot?.nodes?.size ?: 0}",
+                        "${snapshot?.nodes?.count { it.latency != null } ?: 0}/${snapshot?.nodes?.size ?: 0}",
                         "已测速节点",
                         Modifier.weight(1f),
                     )
@@ -149,31 +171,14 @@ fun HomeScreen(state: XfUiState, onGoGames: () -> Unit) {
                             .height(38.dp)
                             .background(Border),
                     )
-                    StatBlock("${snapshot?.alive ?: 0}", "可用节点", Modifier.weight(1f))
-                }
-            }
-        }
-
-        item {
-            SectionCard {
-                SectionTitle("加速范围")
-                Spacer(Modifier.height(4.dp))
-                Hint("全局加速让手机所有流量走节点；单游戏加速只放行选中游戏。")
-                Spacer(Modifier.height(12.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    ScopeOption(
-                        title = "全局加速",
-                        detail = "整机流量走节点",
-                        active = connected && (snapshot?.scopeGlobal ?: true),
-                        modifier = Modifier.weight(1f),
-                        onClick = { if (!connected || snapshot?.scopeGlobal != true) state.connect("global") },
-                    )
-                    ScopeOption(
-                        title = "单游戏加速",
-                        detail = "只加速选中的游戏",
-                        active = connected && snapshot?.scopeGlobal == false,
-                        modifier = Modifier.weight(1f),
-                        onClick = onGoGames,
+                    StatBlock(
+                        formatLatency(
+                            snapshot?.nodes
+                                ?.firstOrNull { it.name == snapshot.selected }
+                                ?.latency,
+                        ),
+                        "当前线路延迟",
+                        Modifier.weight(1f),
                     )
                 }
             }
@@ -182,17 +187,9 @@ fun HomeScreen(state: XfUiState, onGoGames: () -> Unit) {
         if (snapshot?.lastError != null) {
             item {
                 SectionCard {
-                    Text(
-                        "上次错误",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = Danger,
-                    )
+                    Text("上次错误", style = MaterialTheme.typography.labelSmall, color = Danger)
                     Spacer(Modifier.height(4.dp))
-                    Text(
-                        snapshot.lastError ?: "",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = TextMain,
-                    )
+                    Text(snapshot.lastError ?: "", style = MaterialTheme.typography.bodySmall)
                 }
             }
         }
@@ -205,35 +202,71 @@ fun HomeScreen(state: XfUiState, onGoGames: () -> Unit) {
                     Hint("订阅里带着节点列表；导入一次之后会自动后台测速选路。")
                 }
             }
+        } else {
+            item {
+                SectionCard(padding = 14.dp) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("要只加速一款游戏？", style = MaterialTheme.typography.titleMedium)
+                            Spacer(Modifier.height(2.dp))
+                            Hint("游戏页可以按区服单独加速并直接打开游戏。")
+                        }
+                        Surface(
+                            modifier = Modifier.clickable { onGoGames() },
+                            color = SurfaceSoft,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, Border),
+                        ) {
+                            Text(
+                                "去游戏页",
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = TextMain,
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 }
 
 @Composable
-private fun ScopeOption(
+private fun ModeOption(
     title: String,
     detail: String,
     active: Boolean,
+    enabled: Boolean,
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
-    androidx.compose.material3.Surface(
-        onClick = onClick,
-        modifier = modifier,
-        color = if (active) PrimarySoft else SurfaceSoft,
+    val container = when {
+        active -> PrimarySoft
+        enabled -> SurfaceSoft
+        else -> SurfaceSoft.copy(alpha = 0.6f)
+    }
+    Surface(
+        // 用 clickable 而不是 Surface(onClick)：后者在真机上点不动（同版本 Material3 的已知问题），
+        // 导航栏与按钮用的都是 clickable，这里保持一致。
+        modifier = modifier.clickable(enabled = enabled) { onClick() },
+        color = container,
         shape = RoundedCornerShape(14.dp),
-        border = androidx.compose.foundation.BorderStroke(
-            1.dp,
-            if (active) Primary else Border,
-        ),
+        border = BorderStroke(1.dp, if (active) Primary else Border),
     ) {
-        Column(Modifier.padding(12.dp)) {
-            Text(
-                title,
-                style = MaterialTheme.typography.titleMedium,
-                color = if (active) PrimaryDark else TextMain,
-            )
-            Spacer(Modifier.height(2.dp))
+        Column(Modifier.padding(14.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    title,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = if (active) PrimaryDark else TextMain,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                if (active) {
+                    Spacer(Modifier.width(6.dp))
+                    Pill("当前", PrimaryDark, Color.White)
+                }
+            }
+            Spacer(Modifier.height(4.dp))
             Text(detail, style = MaterialTheme.typography.labelSmall, color = TextMuted)
         }
     }

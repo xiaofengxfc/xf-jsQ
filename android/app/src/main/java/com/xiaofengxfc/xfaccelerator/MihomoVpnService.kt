@@ -1,4 +1,4 @@
-﻿package com.xiaofengxfc.xfaccelerator
+package com.xiaofengxfc.xfaccelerator
 
 import android.app.Notification
 import android.app.NotificationChannel
@@ -11,6 +11,7 @@ import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.util.Log
+import androidx.core.content.ContextCompat
 
 class MihomoVpnService : VpnService() {
     companion object {
@@ -49,6 +50,8 @@ class MihomoVpnService : VpnService() {
 
     private var vpnInterface: ParcelFileDescriptor? = null
     private var started = false
+    /** 当前这一轮连接的范围（global / rule / game），用于判断是否要按新模式重建。 */
+    private var activeScope = ""
     /** 本次连接的范围文案（全局加速 / 仅加速 N 个游戏），和节点名一起拼成通知文本。 */
     private var scopeText = ""
     private var lastNotificationText = ""
@@ -104,6 +107,7 @@ class MihomoVpnService : VpnService() {
 
     private fun scopeLabel(scope: String): String {
         val region = AppController.activeRegion
+        if (scope == "rule") return "规则代理"
         if (scope != "game") return "全局加速"
         val base = "仅加速 " + GameScanner.selected(this, AppController.prefs).size + " 个游戏"
         // 通知栏写上区服：从控制中心就能看出现在加速的是亚服还是美服。
@@ -123,14 +127,43 @@ class MihomoVpnService : VpnService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val action = intent?.action ?: ACTION_START
         // 范围跟着这次启动走：代理页/磁贴传 global，游戏页传 game，不再读设置项。
-        val scope = if (intent?.getStringExtra(EXTRA_SCOPE) == "game") "game" else "global"
+        val scope = when (intent?.getStringExtra(EXTRA_SCOPE)) {
+            "game" -> "game"
+            "rule" -> "rule"
+            else -> "global"
+        }
         Log.i(TAG, "onStartCommand action=" + action + " scope=" + scope)
         if (action == ACTION_STOP) {
             stopVpn()
             return START_NOT_STICKY
         }
-        if (started) return START_NOT_STICKY
+        if (started) {
+            // 同范围重复启动直接忽略；换范围（全局 ↔ 规则 ↔ 单游戏）就先停掉再按新范围重建。
+            if (scope == activeScope) return START_NOT_STICKY
+            AppController.log("切换加速模式: " + scopeLabel(activeScope) + " → " + scopeLabel(scope))
+            // 隧道会短暂消失：告诉健康检查别把这当成掉线。
+            AppController.restarting = true
+            stopVpn(silent = true)
+            Thread {
+                // 等旧内核退出、端口与 TUN 释放，否则新内核会撞端口或启动超时。
+                try {
+                    Thread.sleep(1800)
+                } catch (_: InterruptedException) {
+                    return@Thread
+                }
+                runCatching {
+                    ContextCompat.startForegroundService(
+                        this,
+                        Intent(this, MihomoVpnService::class.java)
+                            .setAction(ACTION_START)
+                            .putExtra(EXTRA_SCOPE, scope),
+                    )
+                }
+            }.apply { isDaemon = true; name = "xf-restart-vpn" }.start()
+            return START_NOT_STICKY
+        }
         started = true
+        activeScope = scope
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(NOTIFICATION_ID, buildNotification("正在连接…"), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         } else {
@@ -177,7 +210,7 @@ class MihomoVpnService : VpnService() {
      */
     private fun applyScope(builder: Builder, scope: String) {
         if (scope != "game") {
-            AppController.log("加速范围: 全局")
+            AppController.log("加速范围: " + if (scope == "rule") "规则" else "全局")
             excludeSelf(builder)
             return
         }
@@ -222,6 +255,7 @@ class MihomoVpnService : VpnService() {
         val closing = vpnInterface
         vpnInterface = null
         started = false
+        activeScope = ""
         lastNotificationText = ""
         if (instance === this) instance = null
         if (!silent) notifyState("disconnected", "已断开")

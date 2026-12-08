@@ -1,10 +1,10 @@
-//! 首页：连接状态、实时速率、加速范围。
+//! 首页：连接状态 + 两种加速模式（全局代理 / 规则代理）。
 
 use super::{now_ms, truncate, Snapshot, XfApp};
 use crate::engine::AccelTarget;
 use crate::theme::*;
 use eframe::egui;
-use egui::{RichText, Vec2};
+use egui::{Color32, RichText, Vec2};
 
 pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
     let connected = snapshot.map(|item| item.connected).unwrap_or(false);
@@ -27,8 +27,12 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                 .and_then(|row| row.latency)
         })
     });
+    let busy = app.busy();
+    let rule_active = snapshot.map(|item| item.rule).unwrap_or(false);
+    let global_active =
+        connected && !rule_active && snapshot.map(|item| item.scope_global).unwrap_or(true);
 
-    // ---------------------------------------------------------------- 主卡片
+    // ---------------------------------------------------------------- 状态卡
     card(ui, 20.0, |ui| {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
@@ -38,7 +42,7 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                         ui.add_space(4.0);
                         let target = snapshot
                             .map(|item| item.target_label.clone())
-                            .unwrap_or_else(|| "全局加速".to_string());
+                            .unwrap_or_else(|| "全局代理".to_string());
                         pill(ui, &target, PRIMARY, PRIMARY_SOFT);
                     }
                 });
@@ -54,8 +58,9 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                     ui.add_space(2.0);
                     ui.label(
                         RichText::new(format!(
-                            "出口节点 · {}",
-                            xf_core::catalog::format_latency(latency)
+                            "出口节点 · {} · {}",
+                            xf_core::catalog::format_latency(latency),
+                            net
                         ))
                         .size(12.5)
                         .color(MUTED),
@@ -65,7 +70,7 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                         RichText::new(if node_count == 0 {
                             "还没有导入订阅".to_string()
                         } else {
-                            "点右侧按钮开始加速".to_string()
+                            "选一种加速模式即可开始".to_string()
                         })
                         .size(19.0)
                         .strong()
@@ -80,37 +85,68 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                 }
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let busy = app.op_busy.load(std::sync::atomic::Ordering::SeqCst);
-                let label = if connected {
-                    "停止加速"
-                } else {
-                    "开始加速"
-                };
-                let button =
-                    egui::Button::new(RichText::new(label).size(14.0).color(egui::Color32::WHITE))
-                        .fill(if connected {
-                            DANGER
-                        } else if busy {
-                            egui::Color32::from_rgb(0xB4, 0xC6, 0xEC)
-                        } else {
-                            PRIMARY
-                        })
-                        .stroke(egui::Stroke::NONE)
-                        .rounding(egui::Rounding::same(10.0))
-                        .min_size(Vec2::new(112.0, 38.0));
-                if ui.add_enabled(!busy, button).clicked() {
-                    if connected {
+                if connected {
+                    let button = egui::Button::new(
+                        RichText::new("停止加速")
+                            .size(14.0)
+                            .color(egui::Color32::WHITE),
+                    )
+                    .fill(DANGER)
+                    .stroke(egui::Stroke::NONE)
+                    .rounding(egui::Rounding::same(10.0))
+                    .min_size(Vec2::new(104.0, 36.0));
+                    if ui.add_enabled(!busy, button).clicked() {
                         app.disconnect();
-                    } else {
-                        app.connect(AccelTarget::Global);
                     }
-                }
-                ui.add_space(8.0);
-                if ghost_button(ui, "测速", !busy && connected).clicked() {
-                    app.measure();
                 }
             });
         });
+    });
+
+    ui.add_space(12.0);
+
+    // ---------------------------------------------------------------- 模式选择
+    card(ui, 20.0, |ui| {
+        section_title(ui, "加速模式");
+        ui.add_space(2.0);
+        hint(
+            ui,
+            "点一下模式就开始加速；已连接时点另一种会切换并重建连接。",
+        );
+        ui.add_space(14.0);
+        let width = (ui.available_width() - 12.0) / 2.0;
+        ui.horizontal(|ui| {
+            let global_card = mode_card(
+                ui,
+                width,
+                "全局代理",
+                "所有流量都走节点，适合浏览器、商店与整机代理",
+                global_active,
+                !busy && node_count > 0,
+                "无论域名是什么，全部交给节点",
+            );
+            ui.add_space(12.0);
+            let rule_card = mode_card(
+                ui,
+                width,
+                "规则代理",
+                "国内地址与 Steam 下载直连，其余走节点",
+                connected && rule_active,
+                !busy && node_count > 0,
+                "按规则分流：GEOIP,CN 直连，其余走节点",
+            );
+            // 点模式卡就直接建连：这里才是界面唯一的「开始加速」入口。
+            if global_card.clicked() && !busy && node_count > 0 && !global_active {
+                app.connect(AccelTarget::Global);
+            }
+            if rule_card.clicked() && !busy && node_count > 0 && !(connected && rule_active) {
+                app.connect(AccelTarget::Rule);
+            }
+        });
+        if node_count == 0 {
+            ui.add_space(10.0);
+            hint(ui, "先导入订阅：没有节点时两种模式都不可用。");
+        }
     });
 
     ui.add_space(12.0);
@@ -144,7 +180,7 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                 if index > 0 {
                     ui.add_space(12.0);
                     let (rect, _) =
-                        ui.allocate_exact_size(Vec2::new(1.0, 38.0), egui::Sense::hover());
+                        ui.allocate_exact_size(Vec2::new(1.0_f32, 38.0), egui::Sense::hover());
                     ui.painter().rect_filled(rect, egui::Rounding::ZERO, BORDER);
                     ui.add_space(12.0);
                 }
@@ -159,83 +195,49 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
             }
         });
     });
+}
 
-    ui.add_space(12.0);
-
-    // ---------------------------------------------------------------- 加速范围
-    card(ui, 18.0, |ui| {
-        section_title(ui, "加速范围");
-        ui.add_space(2.0);
-        hint(
-            ui,
-            "全局加速让整台机器走代理；单游戏加速只放行那一款游戏的流量。",
-        );
-        ui.add_space(12.0);
-        let scope_global = snapshot.map(|item| item.scope_global).unwrap_or(true);
-        ui.horizontal(|ui| {
-            for (global, title, detail) in [
-                (true, "全局加速", "整机流量走节点，适合浏览器与商店"),
-                (false, "单游戏加速", "只加速选中的游戏，其余直连"),
-            ] {
-                let active = connected && scope_global == global;
-                let width = (ui.available_width() - 12.0) / 2.0;
-                let response = egui::Frame::none()
-                    .fill(if active { PRIMARY_SOFT } else { SURFACE_SOFT })
-                    .stroke(egui::Stroke::new(
-                        1.0_f32,
-                        if active { PRIMARY } else { BORDER },
-                    ))
-                    .rounding(egui::Rounding::same(12.0))
-                    .inner_margin(egui::Margin::same(14.0))
-                    .show(ui, |ui| {
-                        ui.set_width(width - 30.0);
-                        ui.label(RichText::new(title).size(14.0).strong().color(if active {
-                            PRIMARY_DARK
-                        } else {
-                            TEXT
-                        }));
-                        ui.add_space(2.0);
-                        ui.label(RichText::new(detail).size(12.0).color(MUTED));
-                    })
-                    .response;
-                if response.interact(egui::Sense::click()).clicked() {
-                    if global {
-                        if !connected || !scope_global {
-                            app.connect(AccelTarget::Global);
-                        }
-                    } else {
-                        app.page = super::Page::Library;
-                    }
-                }
-            }
-        });
-    });
-
-    if node_count == 0 {
-        ui.add_space(12.0);
-        card(ui, 18.0, |ui| {
+/// 一张可点的模式卡：选中态用主色描边 + 浅蓝底。
+fn mode_card(
+    ui: &mut egui::Ui,
+    width: f32,
+    title: &str,
+    detail: &str,
+    active: bool,
+    enabled: bool,
+    hover: &str,
+) -> egui::Response {
+    let fill = if active {
+        PRIMARY_SOFT
+    } else if enabled {
+        SURFACE_SOFT
+    } else {
+        Color32::from_rgb(0xF7, 0xF8, 0xFB)
+    };
+    let stroke = if active { PRIMARY } else { BORDER };
+    let response = egui::Frame::none()
+        .fill(fill)
+        .stroke(egui::Stroke::new(1.0_f32, stroke))
+        .rounding(egui::Rounding::same(14.0))
+        .inner_margin(egui::Margin::same(16.0))
+        .show(ui, |ui| {
+            ui.set_width(width - 34.0);
             ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new("先导入订阅，才能加速")
-                            .size(14.0)
-                            .strong()
-                            .color(TEXT),
-                    );
-                    ui.add_space(2.0);
-                    hint(
-                        ui,
-                        "订阅里带着节点列表；导入一次之后每 5 分钟会自动重新测速。",
-                    );
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if primary_button(ui, "去导入订阅", true).clicked() {
-                        app.page = super::Page::Subscriptions;
-                    }
-                });
+                ui.label(RichText::new(title).size(15.0).strong().color(if active {
+                    PRIMARY_DARK
+                } else {
+                    TEXT
+                }));
+                if active {
+                    ui.add_space(6.0);
+                    pill(ui, "当前", PRIMARY_DARK, SURFACE);
+                }
             });
-        });
-    }
+            ui.add_space(4.0);
+            ui.label(RichText::new(detail).size(12.0).color(MUTED));
+        })
+        .response;
+    response.interact(egui::Sense::click()).on_hover_text(hover)
 }
 
 /// 字节速率：界面上只出现 B/s、KB/s、MB/s 三档，不显示小数。

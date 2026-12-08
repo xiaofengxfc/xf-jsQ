@@ -255,7 +255,7 @@ pub fn link_button(ui: &mut Ui, text: &str, color: Color32) -> Response {
 }
 
 /// 左侧导航项：选中项用浅蓝底 + 左侧竖条，不做边框。
-pub fn nav_item(ui: &mut Ui, label: &str, active: bool) -> Response {
+pub fn nav_item(ui: &mut Ui, label: &str, active: bool, badge: Option<&str>) -> Response {
     let width = ui.available_width();
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 38.0), egui::Sense::click());
     let bg = if active {
@@ -280,6 +280,23 @@ pub fn nav_item(ui: &mut Ui, label: &str, active: bool) -> Response {
     let galley = ui.painter().layout_no_wrap(label.to_string(), font, color);
     let pos = rect.left_center() + Vec2::new(16.0, -galley.size().y / 2.0);
     ui.painter().galley(pos, galley, color);
+    // 右侧数量角标：节点/订阅这类列表一眼能看出有多少条。
+    if let Some(text) = badge {
+        let badge_font = FontId::new(11.0, FontFamily::Proportional);
+        let badge_color = if active { PRIMARY_DARK } else { FAINT };
+        let badge_galley = ui
+            .painter()
+            .layout_no_wrap(text.to_string(), badge_font, badge_color);
+        let right = rect.right() - 14.0;
+        ui.painter().galley(
+            egui::Pos2::new(
+                right - badge_galley.size().x,
+                rect.center().y - badge_galley.size().y / 2.0,
+            ),
+            badge_galley,
+            badge_color,
+        );
+    }
     response
 }
 
