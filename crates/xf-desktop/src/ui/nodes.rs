@@ -131,20 +131,31 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
-                                let (fg, bg) = match row.latency {
-                                    Some(value) if value < 100.0 => (SUCCESS, SUCCESS_SOFT),
-                                    Some(value) if value < 200.0 => (WARN, WARN_SOFT),
-                                    Some(_) => (DANGER, DANGER_SOFT),
-                                    None => (MUTED, SURFACE_SOFT),
-                                };
                                 // 定宽：延迟数字长短不一，不定宽整列就跟着抖。
-                                pill_fixed(
-                                    ui,
-                                    &xf_core::catalog::format_latency(row.latency),
-                                    fg,
-                                    bg,
-                                    64.0,
-                                );
+                                // 测过但没通写「不可用」，没测过只写「--」——两者混在一起
+                                // 会让人以为测速坏了。
+                                let (label, fg, bg) = match row.latency {
+                                    Some(value) if value < 100.0 => (
+                                        xf_core::catalog::format_latency(row.latency),
+                                        SUCCESS,
+                                        SUCCESS_SOFT,
+                                    ),
+                                    Some(value) if value < 200.0 => (
+                                        xf_core::catalog::format_latency(row.latency),
+                                        WARN,
+                                        WARN_SOFT,
+                                    ),
+                                    Some(_) => (
+                                        xf_core::catalog::format_latency(row.latency),
+                                        DANGER,
+                                        DANGER_SOFT,
+                                    ),
+                                    None if row.tested => {
+                                        ("不可用".to_string(), DANGER, DANGER_SOFT)
+                                    }
+                                    None => ("--".to_string(), FAINT, SURFACE_SOFT),
+                                };
+                                pill_fixed(ui, &label, fg, bg, 64.0);
                                 ui.add_space(4.0);
                                 ui.vertical(|ui| {
                                     ui.spacing_mut().item_spacing.y = 3.0;

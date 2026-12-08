@@ -111,7 +111,7 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                                     .show(ui, |ui| {
                                         ui.set_width(ui.available_width());
                                         ui.horizontal(|ui| {
-                                            letter_tile(ui, &game.name, &game.short, 30.0);
+                                            game_tile(app, ui, game, 30.0);
                                             ui.add_space(2.0);
                                             ui.vertical(|ui| {
                                                 ui.label(
@@ -167,6 +167,18 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
     });
 }
 
+/// 游戏图标：有官方封面就画封面（居中裁成方形），没有才退回首字母色块。
+fn game_tile(app: &mut XfApp, ui: &mut egui::Ui, game: &Game, size: f32) {
+    let ctx = ui.ctx().clone();
+    let px = (size * ctx.pixels_per_point()).round().max(16.0) as u32;
+    if let Some(texture) = app.icons.texture(&ctx, &game.icon, px) {
+        let sized = egui::load::SizedTexture::new(texture.id(), Vec2::splat(size));
+        ui.add(egui::Image::new(sized).rounding(egui::Rounding::same(size * 0.28)));
+        return;
+    }
+    letter_tile(ui, &game.name, &game.short, size);
+}
+
 fn show_stage(
     app: &mut XfApp,
     ui: &mut egui::Ui,
@@ -204,7 +216,7 @@ fn show_stage(
         // 左栏的高度是固定的，右侧舞台跟着撑满，两块卡片底部才不会一高一低。
         ui.set_min_height(ui.available_height());
         ui.horizontal(|ui| {
-            letter_tile(ui, &game.name, &game.short, 64.0);
+            game_tile(app, ui, game, 64.0);
             ui.add_space(6.0);
             ui.vertical(|ui| {
                 ui.label(bold(&game.name, 21.0, TEXT));

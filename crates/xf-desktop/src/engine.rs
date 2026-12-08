@@ -20,10 +20,12 @@ use xf_core::settings::Settings;
 use xf_core::usage::UsageStats;
 use xf_mihomo::client::CoreClient;
 use xf_mihomo::process::{reap_stale, CoreProcess};
-use xf_win::ports::pick_free_port;
+use xf_win::ports::{pick_free_port, pick_free_udp_port};
 
 const MEASURE_CONCURRENCY: usize = 8;
 const READY_TIMEOUT: Duration = Duration::from_secs(20);
+/// 失败的节点补测一次：机场侧偶发丢包很常见，一次失败不代表线路不可用。
+const MEASURE_RETRY_TIMEOUT_MS: u64 = 8000;
 
 /// 建连的目标：全局代理、规则代理，或者只放行一款游戏（含它该走的区服节点）。
 #[derive(Debug, Clone, Default)]
@@ -192,6 +194,47 @@ fn settings_for_target(settings: &Settings, target: &AccelTarget, secret: &str) 
     config
 }
 
+/// 一批节点并发测速：每批 `MEASURE_CONCURRENCY` 个，一批测完再下一批。
+async fn measure_batch(
+    client: &CoreClient,
+    url: &str,
+    names: &[String],
+    timeout_ms: u64,
+) -> Vec<NodeLatency> {
+    let mut results = Vec::with_capacity(names.len());
+    for chunk in names.chunks(MEASURE_CONCURRENCY) {
+        let mut tasks = tokio::task::JoinSet::new();
+        for name in chunk {
+            let client = client.clone();
+            let url = url.to_string();
+            let name = name.clone();
+            tasks.spawn(async move {
+                let value = client.proxy_delay(&name, &url, timeout_ms).await.ok();
+                NodeLatency {
+                    name,
+                    avg: value.map(|delay| delay as f64),
+                }
+            });
+        }
+        while let Some(joined) = tasks.join_next().await {
+            if let Ok(item) = joined {
+                results.push(item);
+            }
+        }
+    }
+    results
+}
+
+/// 日志里只留一小截节点名：一行里塞几十个全名没有可读性。
+fn short_name(name: &str) -> String {
+    const MAX: usize = 16;
+    if name.chars().count() <= MAX {
+        return name.to_string();
+    }
+    let head: String = name.chars().take(MAX - 1).collect();
+    format!("{head}…")
+}
+
 pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -302,6 +345,16 @@ impl Engine {
             if let Some(dir) = exe.parent() {
                 candidates.push(dir.join("core"));
                 candidates.push(dir.join("resources").join("core"));
+                // 开发时 exe 在 target/debug 或 target/release，内核库在仓库根的 core/：
+                // 往上找三层就能碰到，否则本地跑永远「找不到内核」，一点加速就失败。
+                let mut current = dir;
+                for _ in 0..3 {
+                    let Some(parent) = current.parent() else {
+                        break;
+                    };
+                    candidates.push(parent.join("core"));
+                    current = parent;
+                }
             }
         }
         candidates.push(self.store.user_dir().join("core"));
@@ -358,7 +411,19 @@ impl Engine {
             pick_free_port(&[config_settings.mixed_port, 27890, 27891, 7891, 7892]);
         config_settings.control_port =
             pick_free_port(&[config_settings.control_port, 29090, 29091, 9091, 9092]);
-        if config_settings.mixed_port == 0 || config_settings.control_port == 0 {
+        // DNS 监听端口被别的 Clash / 上次残留的内核占住时，内核照样起得来，
+        // 但域名类节点全部解析失败——表现就是"部分节点测速不通"。
+        config_settings.dns_port = pick_free_udp_port(&[
+            config_settings.dns_port,
+            xf_core::config::DEFAULT_DNS_PORT,
+            1054,
+            11053,
+            21053,
+        ]);
+        if config_settings.mixed_port == 0
+            || config_settings.control_port == 0
+            || config_settings.dns_port == 0
+        {
             return Err("没有可用的本地端口".to_string());
         }
 
@@ -473,6 +538,7 @@ impl Engine {
     /// 并发测速。返回测通了多少个节点。
     ///
     /// 进度写进 `SharedStatus`：一轮几十秒，界面要能边测边刷「12/178」。
+    /// 第一次失败的节点会补测一次：机场侧偶发丢包很常见，一次 504 不代表线路不可用。
     pub async fn measure_all(&mut self, timeout_ms: u64) -> Result<usize, String> {
         let client = self
             .client
@@ -482,36 +548,54 @@ impl Engine {
         let url = self.settings.test_url.clone();
         let names: Vec<String> = self.nodes.iter().map(|node| node.name.clone()).collect();
         self.shared.begin_test(names.len());
-        let mut results: Vec<NodeLatency> = Vec::new();
-        for chunk in names.chunks(MEASURE_CONCURRENCY) {
-            let mut tasks = tokio::task::JoinSet::new();
-            for name in chunk {
-                let client = client.clone();
-                let url = url.clone();
-                let name = name.clone();
-                tasks.spawn(async move {
-                    let value = client.proxy_delay(&name, &url, timeout_ms).await.ok();
-                    NodeLatency {
-                        name,
-                        avg: value.map(|delay| delay as f64),
-                    }
-                });
-            }
-            while let Some(joined) = tasks.join_next().await {
-                if let Ok(item) = joined {
-                    results.push(item);
+
+        let mut results = measure_batch(&client, &url, &names, timeout_ms).await;
+        self.shared.tested.store(results.len(), Ordering::SeqCst);
+        self.shared.alive.store(
+            results.iter().filter(|item| item.avg.is_some()).count(),
+            Ordering::SeqCst,
+        );
+
+        let failed: Vec<String> = results
+            .iter()
+            .filter(|item| item.avg.is_none())
+            .map(|item| item.name.clone())
+            .collect();
+        if !failed.is_empty() {
+            let retried = measure_batch(
+                &client,
+                &url,
+                &failed,
+                timeout_ms.max(MEASURE_RETRY_TIMEOUT_MS),
+            )
+            .await;
+            for item in retried {
+                if let Some(existing) = results.iter_mut().find(|row| row.name == item.name) {
+                    existing.avg = item.avg;
                 }
             }
-            self.shared.tested.store(results.len(), Ordering::SeqCst);
             self.shared.alive.store(
                 results.iter().filter(|item| item.avg.is_some()).count(),
                 Ordering::SeqCst,
             );
         }
+
         let alive = results.iter().filter(|item| item.avg.is_some()).count();
+        let dead: Vec<String> = results
+            .iter()
+            .filter(|item| item.avg.is_none())
+            .map(|item| short_name(&item.name))
+            .collect();
         self.latencies = results;
         self.shared.end_test();
         self.push_log("info", &format!("测速完成: {alive}/{} 可用", names.len()));
+        if !dead.is_empty() {
+            let shown: Vec<String> = dead.iter().take(3).cloned().collect();
+            self.push_log(
+                "warn",
+                &format!("{} 个节点补测后仍不通：{}", dead.len(), shown.join("、")),
+            );
+        }
         Ok(alive)
     }
 
@@ -538,7 +622,17 @@ impl Engine {
             pick_free_port(&[config_settings.mixed_port, 27890, 27891, 7891, 7892]);
         config_settings.control_port =
             pick_free_port(&[config_settings.control_port, 29090, 29091, 9091, 9092]);
-        if config_settings.mixed_port == 0 || config_settings.control_port == 0 {
+        config_settings.dns_port = pick_free_udp_port(&[
+            config_settings.dns_port,
+            xf_core::config::DEFAULT_DNS_PORT,
+            1054,
+            11053,
+            21053,
+        ]);
+        if config_settings.mixed_port == 0
+            || config_settings.control_port == 0
+            || config_settings.dns_port == 0
+        {
             return Err("没有可用的本地端口".to_string());
         }
         let built = build_config(&self.nodes, TunnelMode::System, &config_settings)?;

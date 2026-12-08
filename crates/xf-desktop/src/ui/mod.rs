@@ -73,6 +73,8 @@ pub struct NodeRow {
     pub server: String,
     pub region: String,
     pub latency: Option<f64>,
+    /// 这一轮测过没有：测过但没通要显示「不可用」，没测过只显示「--」。
+    pub tested: bool,
 }
 
 /// 引擎状态的一次快照。
@@ -202,6 +204,9 @@ pub struct XfApp {
     /// 更新检查。
     pub update_busy: Arc<AtomicBool>,
 
+    /// 游戏库图标纹理（按路径与像素尺寸缓存）。
+    pub icons: crate::game_icon::GameIcons,
+
     /// 开发者自检：逐页截图（`--capture <目录>`）。
     capture: Option<capture::Capture>,
 
@@ -255,6 +260,7 @@ impl XfApp {
             op_busy: Arc::new(AtomicBool::new(false)),
             sub_busy: Arc::new(AtomicBool::new(false)),
             update_busy: Arc::new(AtomicBool::new(false)),
+            icons: crate::game_icon::GameIcons::new(),
             capture: None,
             shutdown: None,
 
@@ -776,6 +782,7 @@ impl XfApp {
                     &node.name,
                 )),
                 latency: latencies.get(node.name.as_str()).copied().flatten(),
+                tested: latencies.contains_key(node.name.as_str()),
             })
             .collect();
         let connected_since = guard.connected_since();
