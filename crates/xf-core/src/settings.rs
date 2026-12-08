@@ -106,7 +106,8 @@ impl Settings {
             };
             let raw = number.as_f64().unwrap_or(0.0);
             let clamped = if raw.is_finite() {
-                raw.max(0.0).min(expected.as_f64().unwrap_or(0.0).max(0.0) * 1000.0)
+                raw.max(0.0)
+                    .min(expected.as_f64().unwrap_or(0.0).max(0.0) * 1000.0)
             } else {
                 0.0
             };

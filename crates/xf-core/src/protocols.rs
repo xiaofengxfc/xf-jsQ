@@ -988,10 +988,7 @@ fn normalize_ss(out: &mut ProxyMap) -> Result<(), String> {
         return Err(format!("不支持的 cipher: {name}"));
     }
     if name.starts_with("2022-blake3-") {
-        let password = out
-            .get("password")
-            .map(value_to_string)
-            .unwrap_or_default();
+        let password = out.get("password").map(value_to_string).unwrap_or_default();
         let required = if name.contains("aes-128") { 16 } else { 32 };
         let decoded = STANDARD.decode(password.trim()).ok();
         if decoded.map(|bytes| bytes.len()) != Some(required) {

@@ -639,9 +639,7 @@ impl Engine {
         if let Some(name) = chosen.clone() {
             match client.select("GAME", &name).await {
                 Ok(()) => self.push_log("info", &format!("当前线路: {name}")),
-                Err(error) => {
-                    self.push_log("warn", &format!("选择线路 {name} 失败: {error}"))
-                }
+                Err(error) => self.push_log("warn", &format!("选择线路 {name} 失败: {error}")),
             }
         }
         self.selected = chosen;
@@ -1389,10 +1387,7 @@ impl Engine {
                     Err(error) => {
                         // 别就这么停在「已断开」：上一个内核的端口/网卡可能还没放开，
                         // 隔几秒按同一份参数再试一次（仍受恢复次数上限约束）。
-                        self.push_log(
-                            "error",
-                            &format!("自动恢复失败，8 秒后重试: {error}"),
-                        );
+                        self.push_log("error", &format!("自动恢复失败，8 秒后重试: {error}"));
                         self.recovery.finish();
                         self.retry_at = now + xf_core::session::RECOVER_RETRY_MS;
                     }
@@ -1562,9 +1557,7 @@ mod tests {
             .map(|item| item.as_nanos())
             .unwrap_or(0);
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let store = DataStore::at(
-            std::env::temp_dir().join(format!("xf-engine-{stamp}-{seq}")),
-        );
+        let store = DataStore::at(std::env::temp_dir().join(format!("xf-engine-{stamp}-{seq}")));
         let nodes: Vec<ProxyNode> = names
             .iter()
             .enumerate()

@@ -40,17 +40,25 @@ fn group(config: &xf_core::config::MihomoConfig, name: &str) -> Vec<String> {
 #[test]
 fn duplicate_node_names_are_made_unique() {
     let nodes = vec![
-        node_from(json!({"name": "香港 01", "type": "ss", "server": "1.1.1.1", "port": 8388, "cipher": "aes-128-gcm", "password": "p"})),
-        node_from(json!({"name": "香港 01", "type": "ss", "server": "2.2.2.2", "port": 8388, "cipher": "aes-128-gcm", "password": "p"})),
+        node_from(
+            json!({"name": "香港 01", "type": "ss", "server": "1.1.1.1", "port": 8388, "cipher": "aes-128-gcm", "password": "p"}),
+        ),
+        node_from(
+            json!({"name": "香港 01", "type": "ss", "server": "2.2.2.2", "port": 8388, "cipher": "aes-128-gcm", "password": "p"}),
+        ),
     ];
-    let built = build_config(&nodes, TunnelMode::System, &ConfigSettings::default()).expect("应生成成功");
+    let built =
+        build_config(&nodes, TunnelMode::System, &ConfigSettings::default()).expect("应生成成功");
     let unique = names(&built.config);
     assert_eq!(unique.len(), 2);
     assert_ne!(unique[0], unique[1], "重名节点必须改名: {unique:?}");
     // 分组引用的是改名后的名字，否则内核会报 proxy not found。
     let referenced = group(&built.config, "GAME");
     for name in &unique {
-        assert!(referenced.contains(name), "GAME 组缺少 {name}: {referenced:?}");
+        assert!(
+            referenced.contains(name),
+            "GAME 组缺少 {name}: {referenced:?}"
+        );
     }
 }
 
@@ -58,10 +66,15 @@ fn duplicate_node_names_are_made_unique() {
 #[test]
 fn node_names_cannot_collide_with_group_names() {
     let nodes = vec![
-        node_from(json!({"name": "AUTO", "type": "ss", "server": "1.1.1.1", "port": 8388, "cipher": "aes-128-gcm", "password": "p"})),
-        node_from(json!({"name": "GAME", "type": "ss", "server": "2.2.2.2", "port": 8388, "cipher": "aes-128-gcm", "password": "p"})),
+        node_from(
+            json!({"name": "AUTO", "type": "ss", "server": "1.1.1.1", "port": 8388, "cipher": "aes-128-gcm", "password": "p"}),
+        ),
+        node_from(
+            json!({"name": "GAME", "type": "ss", "server": "2.2.2.2", "port": 8388, "cipher": "aes-128-gcm", "password": "p"}),
+        ),
     ];
-    let built = build_config(&nodes, TunnelMode::System, &ConfigSettings::default()).expect("应生成成功");
+    let built =
+        build_config(&nodes, TunnelMode::System, &ConfigSettings::default()).expect("应生成成功");
     for name in names(&built.config) {
         assert_ne!(name, "AUTO");
         assert_ne!(name, "GAME");
@@ -143,17 +156,19 @@ fn https_proxy_nodes_enable_tls() {
 /// 加密方式大小写不统一、或是内核不认识的名字，都会让整份配置失败。
 #[test]
 fn shadowsocks_cipher_is_normalized_or_rejected() {
-    let ok = sanitize_proxy(&Map::from_iter([(
-        "type".to_string(),
-        Value::String("ss".to_string()),
-    )]
-    .into_iter()
-    .chain(Map::from_iter([
-        ("server".to_string(), Value::String("1.2.3.4".to_string())),
-        ("port".to_string(), json!(8388)),
-        ("cipher".to_string(), Value::String("AES-256-GCM".to_string())),
-        ("password".to_string(), Value::String("p".to_string())),
-    ]))))
+    let ok = sanitize_proxy(&Map::from_iter(
+        [("type".to_string(), Value::String("ss".to_string()))]
+            .into_iter()
+            .chain(Map::from_iter([
+                ("server".to_string(), Value::String("1.2.3.4".to_string())),
+                ("port".to_string(), json!(8388)),
+                (
+                    "cipher".to_string(),
+                    Value::String("AES-256-GCM".to_string()),
+                ),
+                ("password".to_string(), Value::String("p".to_string())),
+            ])),
+    ))
     .expect("大小写不同的合法加密方式应被接受");
     assert_eq!(
         ok.get("cipher").and_then(Value::as_str),
@@ -164,7 +179,10 @@ fn shadowsocks_cipher_is_normalized_or_rejected() {
         ("type".to_string(), Value::String("ss".to_string())),
         ("server".to_string(), Value::String("1.2.3.4".to_string())),
         ("port".to_string(), json!(8388)),
-        ("cipher".to_string(), Value::String("rc4-md5-xxx".to_string())),
+        (
+            "cipher".to_string(),
+            Value::String("rc4-md5-xxx".to_string()),
+        ),
     ];
     bad.push(("password".to_string(), Value::String("p".to_string())));
     assert!(
@@ -190,7 +208,10 @@ fn reality_short_id_is_validated() {
     };
     assert!(sanitize_proxy(&build("")).is_ok());
     assert!(sanitize_proxy(&build("0123abcd")).is_ok());
-    assert!(sanitize_proxy(&build("zzzz")).is_err(), "非十六进制应被拒绝");
+    assert!(
+        sanitize_proxy(&build("zzzz")).is_err(),
+        "非十六进制应被拒绝"
+    );
     assert!(
         sanitize_proxy(&build("0123456789abcdef0123")).is_err(),
         "超长 short-id 应被拒绝"
@@ -300,8 +321,16 @@ fn shadowsocks_2022_requires_a_proper_key() {
         proxy
     };
     // 16 字节密钥配 aes-128 合法；配 aes-256 需要 32 字节。
-    assert!(sanitize_proxy(&build("2022-blake3-aes-128-gcm", "AAAAAAAAAAAAAAAAAAAAAA==")).is_ok());
-    assert!(sanitize_proxy(&build("2022-blake3-aes-256-gcm", "AAAAAAAAAAAAAAAAAAAAAA==")).is_err());
+    assert!(sanitize_proxy(&build(
+        "2022-blake3-aes-128-gcm",
+        "AAAAAAAAAAAAAAAAAAAAAA=="
+    ))
+    .is_ok());
+    assert!(sanitize_proxy(&build(
+        "2022-blake3-aes-256-gcm",
+        "AAAAAAAAAAAAAAAAAAAAAA=="
+    ))
+    .is_err());
     assert!(sanitize_proxy(&build("2022-blake3-aes-128-gcm", "plain-password")).is_err());
 }
 
@@ -324,7 +353,9 @@ fn profile_domains_and_processes_with_commas_are_dropped() {
     };
     let rules = build_rules(&settings);
     assert!(rules.iter().any(|rule| rule == "PROCESS-NAME,cs2.exe,GAME"));
-    assert!(rules.iter().any(|rule| rule == "DOMAIN-SUFFIX,example.com,GAME"));
+    assert!(rules
+        .iter()
+        .any(|rule| rule == "DOMAIN-SUFFIX,example.com,GAME"));
     for rule in &rules {
         assert!(!rule.contains(",,GAME"), "空字段拼出非法规则: {rule}");
         assert!(!rule.contains("bad,domain"), "含逗号的域名没被丢掉: {rule}");

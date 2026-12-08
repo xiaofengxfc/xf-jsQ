@@ -360,9 +360,7 @@ fn run_ui(options: Options) {
             eprintln!("检测到上次未还原的系统代理，已还原");
         }
         Ok(false) => {}
-        Err(error) => {
-            store.append_app_log(&format!("[proxy] 还原上次遗留的系统代理失败: {error}"))
-        }
+        Err(error) => store.append_app_log(&format!("[proxy] 还原上次遗留的系统代理失败: {error}")),
     }
     let boot_settings = store.load_settings();
     let engine = Engine::new(store.clone());
@@ -417,8 +415,14 @@ fn run_ui(options: Options) {
         "XF Accelerator",
         native_options,
         Box::new(move |context| {
-            let mut app =
-                ui::XfApp::new(engine, runtime, shared, boot_settings, tray, ui_store.clone());
+            let mut app = ui::XfApp::new(
+                engine,
+                runtime,
+                shared,
+                boot_settings,
+                tray,
+                ui_store.clone(),
+            );
             app.install_fonts(&context.egui_ctx);
             if let Some(dir) = capture_dir.clone() {
                 app.start_capture(dir);

@@ -344,10 +344,7 @@ fn quarantine(path: &Path, reason: &str) {
         if let Some(dir) = path.parent() {
             xf_core::logging::log_line(
                 &dir.join("app.log"),
-                &format!(
-                    "[store] {reason}，已另存为 {}",
-                    backup.display()
-                ),
+                &format!("[store] {reason}，已另存为 {}", backup.display()),
                 xf_core::logging::DEFAULT_MAX_BYTES,
             );
         }
