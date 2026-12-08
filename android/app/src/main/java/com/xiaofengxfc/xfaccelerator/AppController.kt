@@ -334,6 +334,9 @@ object AppController {
                 JSONObject()
                     .put("autoSelect", prefs.autoSelect)
                     .put("autoInterval", prefs.autoInterval)
+                    // 设置页的测速地址输入框靠这一项回填；以前漏了它，输入框永远是空的，
+                    // 用户一点保存就把自己填过的地址清成了空串。
+                    .put("testUrl", prefs.testUrl)
                     .put("gamePackages", org.json.JSONArray(pickedGames))
                     .put("gameRegion", savedRegion)
                     .put("pinned", prefs.pinnedNode)
@@ -455,7 +458,9 @@ object AppController {
             prefs.subscriptionUrl = clean
             NodeStore.saveSubscriptions(appContext, subscriptions)
             if (wasConnected) {
-                runCatching { disconnect() }
+                // 必须走服务的停止路径：只调 disconnect() 会留下一个没有出口的 TUN（全机断网），
+                // 而且服务的 started 仍为 true，用户之后点连接会被当成"重复启动"直接忽略。
+                stopCurrentSession()
                 lastError = "订阅已更新，请重新连接"
                 log("订阅已更新，当前连接已断开，请重新连接", "info")
             }
@@ -474,12 +479,19 @@ object AppController {
     fun removeSubscription(id: Int): JSONObject {
         if (busy != null) throw IllegalStateException("有任务正在进行，请稍后")
         val target = subscriptions.firstOrNull { it.id == id } ?: throw IllegalArgumentException("订阅不存在")
+        // 连接中删订阅：内核还跑着旧配置，界面却已经是新列表，之后选路会对着
+        // 内核里不存在的节点名发指令并静默失败（显示 A 线、实际走 B 线）。断开让用户重连。
+        val wasConnected = connected
         synchronized(subscriptions) { subscriptions.remove(target) }
         rebuildNodes()
         latencies.clear()
         selected = null
         prefs.selectedNode = ""
         NodeStore.saveSubscriptions(appContext, subscriptions)
+        if (wasConnected) {
+            stopCurrentSession()
+            lastError = "订阅已删除，当前连接已断开，请重新连接"
+        }
         log("已删除订阅: " + target.name + "，剩余 " + subscriptions.size + " 个订阅 / " + nodes.size + " 个节点")
         return statusJson()
     }
@@ -878,6 +890,34 @@ object AppController {
             try { NativeProcess.reap(pid) } catch (_: Exception) {}
             tunnelPid = 0
         }
+    }
+
+    /**
+     * 停掉当前这一条连接，优先走 VpnService 的停止路径。
+     *
+     * 内核、tun2socks 和 TUN 是三件东西：只停前两个而把 VpnService 留着，系统里那条
+     * 0.0.0.0/0 的路由还在，流量继续涌进没人读的 fd——表现是整机断网；而且服务的
+     * started 仍为 true，用户点连接会被当成"重复启动"直接忽略，只能切模式才恢复。
+     */
+    private fun stopCurrentSession() {
+        if (MihomoVpnService.requestStop()) return
+        runCatching { disconnect() }
+    }
+
+    /** 连接代际的只读快照：服务层在发起停止前记下它，收尾时据此判断这次停止是否已经过期。 */
+    fun generation(): Int = connectGeneration
+
+    /**
+     * 只在自己这一代还有效时断开。
+     *
+     * stopVpn 的收尾跑在后台线程，最坏要几秒；这期间用户可能已经重新连上。那种情况下
+     * disconnect() 会把新内核和新隧道一起杀回去（tunnelPid 与 MihomoManager 的 pid 都是
+     * 共享字段），界面于是显示"已断开"而连接其实刚建好，或者反过来。
+     */
+    @Synchronized
+    fun disconnectIfCurrent(expected: Int) {
+        if (expected != connectGeneration) return
+        disconnect()
     }
 
     /**

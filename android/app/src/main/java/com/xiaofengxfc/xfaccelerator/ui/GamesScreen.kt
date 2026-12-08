@@ -45,6 +45,13 @@ fun GamesScreen(state: XfUiState) {
         keyword.isEmpty() || it.name.lowercase().contains(keyword) || it.category.lowercase().contains(keyword)
     }
     val snapshot = state.snapshot
+    // 区服默认值：上次给这款游戏选的那个（并且还在它的区服列表里），否则用第一个。
+    // 以前这里直接取 firstOrNull()，导致记住的区服永远读不出来，还会在点「只加速这款」
+    // 时把第一个区服重新写回去——用户上次选的亚服就这么被国服顶掉了。
+    val rememberedRegion = snapshot?.gameRegion.orEmpty()
+    val defaultRegion = selected?.let { game ->
+        game.regions.firstOrNull { it.id == rememberedRegion }?.id ?: game.regions.firstOrNull()?.id
+    }
     val acceleratingThis = snapshot?.connected == true &&
         snapshot.scopeGlobal.not() &&
         selected != null &&
@@ -103,8 +110,7 @@ fun GamesScreen(state: XfUiState) {
                         Spacer(Modifier.height(14.dp))
                         SectionTitle("区服")
                         Spacer(Modifier.height(8.dp))
-                        val activeRegion = regionId
-                            ?: state.snapshot?.let { selected.regions.firstOrNull()?.id }
+                        val activeRegion = regionId ?: defaultRegion
                         // 一行两个：区服名都不短，三个挤一行会截断得看不出区别。
                         selected.regions.chunked(2).forEach { pair ->
                             Row(
@@ -141,8 +147,7 @@ fun GamesScreen(state: XfUiState) {
                         } else {
                             Button(
                                 onClick = {
-                                    val region = regionId ?: selected.regions.firstOrNull()?.id
-                                    state.connect("game", selected.id, region)
+                                    state.connect("game", selected.id, regionId ?: defaultRegion)
                                 },
                                 enabled = !busy && !snapshot?.nodes.isNullOrEmpty(),
                                 shape = RoundedCornerShape(12.dp),

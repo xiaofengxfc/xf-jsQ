@@ -2,8 +2,10 @@ package com.xiaofengxfc.xfaccelerator
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
@@ -70,9 +72,51 @@ object UpdateManager {
     private var pendingInstallFile: File? = null
     private var pendingInstallInfo: UpdateInfo? = null
     private var retryScheduled = false
+    private var receiver: BroadcastReceiver? = null
 
+    /**
+     * 界面接上，同时把下载服务的进度广播接起来。
+     *
+     * 进度和结果都是 UpdateDownloadService 用 sendBroadcast 发出来的，而广播**不会**投递到
+     * Activity 的 intent——ComposeActivity.handleUpdateIntent 那种写法只对 startActivity 带过来的
+     * action 有效。以前没有这个动态注册的接收器，onProgress / onDownloaded 一次都跑不到：
+     * 进度框停在 0% 且不可取消，下载完了也不会拉起系统安装器。
+     */
     fun attach(activity: Activity) {
         activityRef = WeakReference(activity)
+        if (receiver != null) return
+        val stateReceiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                val current = activityRef?.get() ?: return
+                when (intent?.action) {
+                    ACTION_PROGRESS -> intent?.let { onProgress(it) }
+                    ACTION_DONE -> intent?.let { onDownloaded(current, it) }
+                    ACTION_ERROR -> intent?.let { onDownloadFailed(current, it) }
+                }
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(ACTION_PROGRESS)
+            addAction(ACTION_DONE)
+            addAction(ACTION_ERROR)
+        }
+        try {
+            ContextCompat.registerReceiver(activity, stateReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+            receiver = stateReceiver
+        } catch (error: Exception) {
+            Log.w(TAG, "注册更新广播失败", error)
+        }
+    }
+
+    /** 界面销毁时注销：Activity 已经没了还留着注册会漏接收器。 */
+    fun detach() {
+        val current = receiver ?: return
+        receiver = null
+        try {
+            activityRef?.get()?.unregisterReceiver(current)
+        } catch (_: Exception) {
+        }
+        activityRef = null
     }
 
     fun statusJson(): JSONObject {

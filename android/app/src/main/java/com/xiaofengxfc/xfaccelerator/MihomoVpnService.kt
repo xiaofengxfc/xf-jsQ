@@ -39,17 +39,41 @@ class MihomoVpnService : VpnService() {
             instance?.refreshNode(node)
         }
 
-        /** 自愈失败时由 AppController 调用：把 VPN 彻底停掉，别让界面显示"已加速"却没网。 */
-        fun requestStop() {
-            val current = instance ?: return
+        /**
+         * 自愈失败、订阅变更时由 AppController 调用：把 VPN 彻底停掉，别让界面显示"已加速"却没网。
+         *
+         * 返回 false 表示此刻没有运行中的服务实例，调用方要自己走 [AppController.disconnect]。
+         * 只停内核和 tun2socks 而不关 VpnService，会留下一个没有出口的 TUN：所有流量继续被
+         * 塞进没人读的 fd，整机断网，而且服务的 started 仍为 true，同范围重连会被直接忽略。
+         */
+        fun requestStop(): Boolean {
+            val current = instance ?: return false
             android.os.Handler(android.os.Looper.getMainLooper()).post {
                 runCatching { current.stopVpn(silent = true) }
             }
+            return true
         }
     }
 
     private var vpnInterface: ParcelFileDescriptor? = null
     private var started = false
+    /**
+     * 已经有人在收尾了。
+     *
+     * establish 跑在后台线程，用户完全可能在接口还没建好时就按了停止：那时 stopVpn 读到的
+     * vpnInterface 还是 null，谁都不会去关那个 fd。建立线程必须自己看这个标记再决定丢弃。
+     */
+    @Volatile
+    private var stopping = false
+    /**
+     * 本实例进入停止流程时记下的连接代际，-1 表示还没走过 stopVpn。
+     *
+     * 留着它是为了 onDestroy：stopSelf() 之后、onDestroy 送达之前，完全可能又收到一次
+     * ACTION_START 并在**同一个实例**上建起新连接（代际已经 +1）。那时 onDestroy 若拿
+     * 当前代际去断言"还该断开"，就会把刚连上的新隧道拆掉——所以要用停止当时的那一代。
+     */
+    @Volatile
+    private var stopGeneration = -1
     /** 当前这一轮连接的范围（global / rule / game），用于判断是否要按新模式重建。 */
     private var activeScope = ""
     /** 本次连接的范围文案（全局加速 / 仅加速 N 个游戏），和节点名一起拼成通知文本。 */
@@ -164,6 +188,11 @@ class MihomoVpnService : VpnService() {
         }
         started = true
         activeScope = scope
+        // 新一轮启动：把上一轮可能残留的"正在停止"标记清掉，否则下面 establish 之后
+        // 会把刚建好的 TUN 当成过期连接关掉。代际也一起清：这一轮如果没走 stopVpn
+        // 就被系统销毁，onDestroy 要按当前代际收尾，不能被上一轮的数字挡住。
+        stopping = false
+        stopGeneration = -1
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(NOTIFICATION_ID, buildNotification("正在连接…"), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         } else {
@@ -181,6 +210,12 @@ class MihomoVpnService : VpnService() {
                 applyScope(builder, scope)
                 val iface = builder.establish()
                     ?: throw IllegalStateException("VPN 建立失败，请检查是否允许了 VPN 权限")
+                // 建接口期间用户可能已经按了停止：此时 stopVpn 拿到的 vpnInterface 还是 null，
+                // 没人会关这个 fd。继续往下走会留下一条没有人读的 TUN（整机断网），必须自己关掉。
+                if (stopping || !started) {
+                    runCatching { iface.close() }
+                    return@Thread
+                }
                 // detachFd 把 TUN fd 的所有权直接交给 mihomo，避免 ParcelFileDescriptor 生命周期干扰。
                 val tunFd = iface.detachFd()
                 vpnInterface = ParcelFileDescriptor.adoptFd(tunFd)
@@ -252,6 +287,10 @@ class MihomoVpnService : VpnService() {
         // AppController.disconnect() 要等 tun2socks 与内核退出，最坏会同步阻塞约 3.7 秒。
         // onStartCommand / onDestroy 都跑在主线程（也就是 WebView 的 UI 线程），
         // 直接在这里等会让整个界面卡住、还可能 ANR：先把收尾丢到后台线程。
+        // 记下发起停止时的连接代际：收尾线程跑完时用它判断这期间用户有没有已经重新连上。
+        val generation = AppController.generation()
+        stopGeneration = generation
+        stopping = true
         val closing = vpnInterface
         vpnInterface = null
         started = false
@@ -262,7 +301,7 @@ class MihomoVpnService : VpnService() {
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
         Thread {
-            try { AppController.disconnect() } catch (_: Exception) {}
+            try { AppController.disconnectIfCurrent(generation) } catch (_: Exception) {}
             try { closing?.close() } catch (_: Exception) {}
         }.apply { isDaemon = true; name = "xf-stop-vpn" }.start()
     }
@@ -274,6 +313,13 @@ class MihomoVpnService : VpnService() {
 
     override fun onDestroy() {
         // 同样是主线程：把「等子进程退出」的部分丢到后台，本方法立即返回。
+        // 代际用停止当时记下的那一个（没走过 stopVpn 就用当前值）：期间可能已经有人在
+        // 这个实例上重新连上了，拿当前代际会误判成"还该断开"，把新隧道拆掉。
+        // 注意只管 disconnect 这一侧：这里的 close() 关的是父进程这份句柄，
+        // tun2socks 拿着的是 fork 前 dup 出来的那一份，隧道不会因此断。
+        val recorded = stopGeneration
+        val generation = if (recorded >= 0) recorded else AppController.generation()
+        stopping = true
         val closing = vpnInterface
         vpnInterface = null
         started = false
@@ -281,7 +327,7 @@ class MihomoVpnService : VpnService() {
         if (instance === this) instance = null
         try { closing?.close() } catch (_: Exception) {}
         Thread {
-            try { AppController.disconnect() } catch (_: Exception) {}
+            try { AppController.disconnectIfCurrent(generation) } catch (_: Exception) {}
         }.apply { isDaemon = true; name = "xf-destroy-vpn" }.start()
         super.onDestroy()
     }

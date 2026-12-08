@@ -51,6 +51,8 @@ data class StatusSnapshot(
     val autoSelect: Boolean,
     val interval: Int,
     val testUrl: String,
+    /// 上次给「正在加速的那款游戏」选的区服 id；空串表示还没选过。
+    val gameRegion: String,
     val mixedPort: Int,
     val download: Long,
     val upload: Long,
@@ -160,6 +162,7 @@ fun readStatus(): StatusSnapshot {
         autoSelect = settings?.optBoolean("autoSelect", true) ?: true,
         interval = settings?.optInt("autoInterval", 60) ?: 60,
         testUrl = settings?.optString("testUrl").orEmpty(),
+        gameRegion = settings?.optString("gameRegion").orEmpty(),
         mixedPort = settings?.optInt("mixedPort", 7890) ?: 7890,
         download = status.optJSONObject("stats")?.optLong("download", 0L) ?: 0L,
         upload = status.optJSONObject("stats")?.optLong("upload", 0L) ?: 0L,

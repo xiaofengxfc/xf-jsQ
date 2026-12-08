@@ -96,6 +96,12 @@ class ComposeActivity : ComponentActivity() {
         super.onStop()
     }
 
+    /** 界面销毁时把更新广播的接收器一起摘掉，别留一个指向已死 Activity 的注册。 */
+    override fun onDestroy() {
+        UpdateManager.detach()
+        super.onDestroy()
+    }
+
     /** 下载完成 / 失败的通知点进来时，统一在这里分发。 */
     private fun handleUpdateIntent(intent: Intent?) {
         when (intent?.action) {

@@ -84,6 +84,24 @@ class UpdateDownloadService : Service() {
             .build()
     }
 
+    private fun failedNotification(message: String): Notification {
+        val intent = Intent(this, ComposeActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        val pending = PendingIntent.getActivity(this, 3, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Notification.Builder(this, CHANNEL_ID)
+        } else {
+            @Suppress("DEPRECATION")
+            Notification.Builder(this)
+        }
+        return builder
+            .setContentTitle("XF Accelerator 更新下载失败")
+            .setContentText(message)
+            .setSmallIcon(R.drawable.ic_stat_xf)
+            .setContentIntent(pending)
+            .setAutoCancel(true)
+            .build()
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val url = intent?.getStringExtra("url") ?: ""
         val name = intent?.getStringExtra("name") ?: "xf-accelerator-update.apk"
@@ -166,9 +184,11 @@ class UpdateDownloadService : Service() {
                         .putExtra(UpdateManager.EXTRA_VERSION, version)
                         .putExtra(UpdateManager.EXTRA_NOTES, notes)
                 )
+                // 先撤掉前台通知再发"已下载"：两者用同一个 id，反过来写会把刚发的通知立刻删掉，
+                // 用户就完全看不到下载已经完成。
+                stopForeground(STOP_FOREGROUND_REMOVE)
                 val manager = getSystemService(NotificationManager::class.java)
                 manager.notify(NOTIFICATION_ID, doneNotification(version))
-                stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return
             } catch (error: Exception) {
@@ -179,6 +199,11 @@ class UpdateDownloadService : Service() {
         val message = lastError?.message ?: "下载失败"
         sendBroadcast(Intent(UpdateManager.ACTION_ERROR).setPackage(packageName).putExtra(UpdateManager.EXTRA_MESSAGE, message))
         stopForeground(STOP_FOREGROUND_REMOVE)
+        // 界面不在前台时只有通知栏能告诉用户下载失败了，别只发一条没人收的广播。
+        try {
+            getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, failedNotification(message))
+        } catch (_: Exception) {
+        }
         stopSelf()
     }
 
