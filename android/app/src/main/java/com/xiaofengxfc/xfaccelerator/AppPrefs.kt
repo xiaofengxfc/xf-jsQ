@@ -36,7 +36,7 @@ class AppPrefs(context: Context) {
         get() = prefs.getInt("autoInterval", 60)
         set(value) = prefs.edit().putInt("autoInterval", value).apply()
 
-    /** 全量测速间隔（秒）：定期重新扫一遍全部节点，用于自动选路。 */
+    /** 后台批量测速间隔（秒）：每轮测一批候选（当前线路 + 没测过的 + 最优 + 轮转补足）。 */
     var fullTestInterval: Int
         get() = prefs.getInt("fullTestInterval", 300)
         set(value) = prefs.edit().putInt("fullTestInterval", value).apply()

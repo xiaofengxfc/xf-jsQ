@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process";
 import { PROJECT_ROOT, MihomoCore, corePath, isAdmin } from "./core.js";
 import { fetchSubscription } from "./subscription.js";
 import { buildMihomoConfig, renderMihomoConfig } from "./config.js";
-import { measureAll, AutoSelector, BACKUP_TEST_URLS, allProbesFailed, mergeProbeResult } from "./latency.js";
+import { measureAll, AutoSelector, BACKUP_TEST_URLS, allProbesFailed, mergeProbeResult, planTestBatch } from "./latency.js";
 import { backupSystemProxy, clearSystemProxy, getSystemProxy, setSystemProxy } from "./systemproxy.js";
 import { browseForExecutable, findSteamApp, launchSteam, launchSteamGame, resolveSteamRoot, steamInfo } from "./steam.js";
 import { gameLibraryMethods } from "./app-games.js";
@@ -78,6 +78,12 @@ export function normalizeTestUrl(value) {
 
 /** 连接成功后的静默期：这段时间内不做后台全量测速，先把刚建立的连接让给用户。 */
 const FULL_TEST_GRACE_MS = 90000;
+
+/**
+ * 后台一轮测速的规模。每轮只测这么多条（当前线路 + 没测过的 + 历史最优 + 轮转补足），
+ * 而不是把 178 个节点全扫一遍：绝大多数探测只是在重新确认"这条已知很慢"。
+ */
+const TEST_BATCH_SIZE = 40;
 
 /**
  * 自动测速的调度：游戏正在跑时不做全量扫描（只探当前线路）；
@@ -178,6 +184,8 @@ export class AcceleratorApp {
     this.autoRunning = false;
     this.testProgress = { running: false, tested: 0, total: 0, alive: 0, startedAt: null };
     this.testedNodes = new Set();
+    // 后台批量测速的轮转游标：每轮从上次停下的位置继续，保证全表会被慢慢覆盖。
+    this.testBatchCursor = 0;
     this.lastFullTestAt = 0;
     // 全量测速的最早开始时刻：刚连上时先让连接跑一会儿，别一建连就扫 178 个节点。
     this.fullTestNotBefore = 0;
@@ -463,6 +471,7 @@ export class AcceleratorApp {
   /** 订阅换了以后旧的测速进度/全量测速时间都不再适用。 */
   resetTestState() {
     this.testedNodes.clear();
+    this.testBatchCursor = 0;
     this.lastFullTestAt = 0;
     this.testProgress = { running: false, tested: 0, total: 0, alive: 0, startedAt: null };
   }
@@ -613,34 +622,14 @@ export class AcceleratorApp {
       };
       const results = await measureAll(this.core, targets, {
         url: testTargets[0],
+        // 主目标测不通的节点在自己的并发位里换备选目标补测，
+        // 不再等整轮结束再重排一轮：一百多个节点时那段空等会让总耗时翻倍。
+        fallbackUrls: testTargets.slice(1),
         samples,
         timeout,
         concurrency,
         onResult: record,
       });
-      // 测不通的节点换备选目标补测：单样本失败经常只是握手抖动，
-      // 而"主目标这条线走不通"更常见（节点本身没问题，能带走别的流量）。
-      for (const fallback of testTargets.slice(1)) {
-        if (this.core.startedAt !== coreAtStart) break;
-        const pending = results.filter((item) => item.avg === null);
-        if (!pending.length) break;
-        const retryTargets = pending
-          .map((item) => this.nodes.find((node) => node.name === item.name))
-          .filter(Boolean);
-        if (!retryTargets.length) break;
-        const retries = await measureAll(this.core, retryTargets, {
-          url: fallback,
-          samples: 1,
-          timeout: Math.max(timeout, 7000),
-          // 补测并发压低：全量失败时几十上百个节点一起重测，高并发只会继续超时。
-          concurrency: Math.min(6, retryTargets.length),
-        });
-        for (const retry of retries) {
-          const index = results.findIndex((item) => item.name === retry.name);
-          if (index !== -1) results[index] = retry;
-          record(retry);
-        }
-      }
       // 预热/后台测速途中用户点了「开始加速」会重启内核，这一轮往返全部作废。
       if (this.core.startedAt !== coreAtStart) {
         this.log("测速期间内核重新加载，本轮结果作废");
@@ -669,7 +658,9 @@ export class AcceleratorApp {
       this.lastTestAt = new Date().toISOString();
       const aliveCount = finalResults.filter((item) => item.avg !== null).length;
       const fastest = finalResults.find((item) => item.avg !== null);
-      this.log("测速完成: " + aliveCount + "/" + finalResults.length + " 个节点可用" + (fastest ? "，最快 " + fastest.avg + "ms" : ""));
+      // 后台轮只测一批：写明"本轮多少条"，否则「38/40 可用」会被当成整份订阅的结论。
+      const scope = Array.isArray(names) && names.length ? "（本轮 " + finalResults.length + " 条）" : "";
+      this.log("测速完成: " + aliveCount + "/" + finalResults.length + " 个节点可用" + (fastest ? "，最快 " + fastest.avg + "ms" : "") + scope);
       const currentResult = this.selected ? finalResults.find((item) => item.name === this.selected) : null;
       if (!this.connected && (!currentResult || currentResult.avg === null)) {
         const best = finalResults.find((item) => item.avg !== null);
@@ -703,7 +694,15 @@ export class AcceleratorApp {
     const decision = this.selector.update(usable, { gameRunning });
     this.lastDecision = { ...decision, at: new Date().toISOString(), region: this.activeRegion?.id || null };
     if (decision.changed) {
-      await this.core.select("GAME", decision.name);
+      try {
+        await this.core.select("GAME", decision.name);
+      } catch (error) {
+        // 切换指令没发出去（内核重启/接口报错）：把选择器退回实际在用的线路，
+        // 否则它会认为已经切过去了，下一轮 best === current 再也不会重试。
+        this.selector.revert(decision.from, decision.name);
+        this.log("切换线路失败: " + error.message, "error");
+        return { ...decision, changed: false };
+      }
       this.selected = decision.name;
       this.settings.selectedNode = decision.name;
       writeJson(SETTINGS_FILE, this.settings);
@@ -810,7 +809,10 @@ export class AcceleratorApp {
         ? this.nodes.filter((node) => this.activeRegionNodes.includes(node.name))
         : this.nodes;
       const requested = options.node && pool.some((node) => node.name === options.node) ? options.node : null;
-      const remembered = this.selected && pool.some((node) => node.name === this.selected) ? this.selected : null;
+      // 断开时会清 selected，但用户手动锁定过线路：重连要继续用他挑的那条，
+      // 不能借"它当时不是最快"把它换掉，然后带着 pinned 再也不允许自动纠正。
+      const preferred = this.selected || (this.settings.pinnedNode ? this.settings.selectedNode : "");
+      const remembered = preferred && pool.some((node) => node.name === preferred) ? preferred : null;
       // 没有指定节点时：先看实测最快的，再避开最近失效过的节点。
       const target = requested || remembered || this.fastestNodeName(pool) || this.pickRecoveryNode(null, pool) || pool[0]?.name || this.nodes[0].name;
       await this.core.select("GAME", target);
@@ -973,7 +975,9 @@ export class AcceleratorApp {
         writeJson(SETTINGS_FILE, this.settings);
         this.log("启动就绪，已自动选择 " + best.name + " (" + best.avg + "ms)", "switch");
       }
-      this.lastFullTestAt = Date.now();
+      // 只在真的测完一轮时记时间：测速期间用户点了加速会换内核，这一轮结果作废
+      // （results 为空），记了时间反而把下一次全量测速推迟五分钟。
+      if (results.length) this.lastFullTestAt = Date.now();
     } catch (error) {
       this.log("启动自动测速失败: " + error.message, "error");
     } finally {
@@ -1105,7 +1109,16 @@ export class AcceleratorApp {
           this.log("当前有流量在跑，后台全量测速稍后再做");
           return;
         }
-        await this.testNodes(null, { silent: true, samples: 1 });
+        const batch = planTestBatch({
+          nodes: this.nodes.map((node) => node.name),
+          latencies: this.latencies,
+          testedNodes: this.testedNodes,
+          current: this.selected,
+          limit: TEST_BATCH_SIZE,
+          cursor: this.testBatchCursor,
+        });
+        this.testBatchCursor = batch.cursor;
+        await this.testNodes(batch.names, { silent: true, samples: 1 });
         this.lastFullTestAt = Date.now();
         return;
       }
@@ -1133,7 +1146,7 @@ export class AcceleratorApp {
     }
   }
 
-  /** 自动测速的轻量轮：只重测当前线路，再用已有数据重新评估是否该切换。 */
+  /** 自动测速的轻量轮：重测当前线路，顺手刷新最优候选，再重新评估是否该切换。 */
   async probeCurrentNode() {
     const name = this.selected || this.fastestNodeName() || this.nodes[0]?.name;
     if (!name || !this.core.running) return;
@@ -1151,6 +1164,7 @@ export class AcceleratorApp {
       }
       return;
     }
+    await this.probeCandidateNodes();
     if (this.settings.autoSelect && !this.settings.pinnedNode) {
       const pool = this.regionPool();
       const known = this.nodes
@@ -1159,6 +1173,42 @@ export class AcceleratorApp {
         .filter((item) => item && item.avg !== null);
       if (known.length) await this.applyDecision(known);
     }
+  }
+
+  /**
+   * 影子采样：轻量轮除了当前线路，再顺手探一两条最优候选。
+   *
+   * 以前换线判断拿的是候选几分钟前的历史延迟，和当前线路的实时值根本不是一个时刻：
+   * 真快了 50ms 的候选被旧数据拖住，已经变慢的候选又靠旧数据排在前面。
+   * 每轮多两次探测的代价，换的是"当前 vs 候选"同一时刻的对照。
+   */
+  async probeCandidateNodes(limit = 2) {
+    if (!this.core.running) return [];
+    const pool = this.regionPool();
+    const candidates = [...this.latencies.entries()]
+      .filter(([name, item]) => name !== this.selected && item && item.avg != null)
+      .filter(([name]) => !this.deadNodes?.has?.(name))
+      .filter(([name]) => !pool || pool.has(name))
+      .sort((left, right) => Number(left[1].score ?? left[1].avg) - Number(right[1].score ?? right[1].avg))
+      .slice(0, Math.max(0, Number(limit) || 0))
+      .map(([name]) => name);
+    if (!candidates.length) return [];
+    await Promise.all(candidates.map(async (name) => {
+      try {
+        const delay = await this.probeNodeDelay(name, 4000);
+        this.recordLatency(name, delay);
+      } catch (error) {
+        // 候选探不通不改写旧数据：只有当前线路失效才换线，
+        // 候选的一次失败交给连续两次确认（与整轮测速同一口径）。
+        this.latencies.set(name, mergeProbeResult(this.latencies.get(name), {
+          name,
+          avg: null,
+          errors: [String(error?.message || error)],
+        }));
+        this.testedNodes.add(name);
+      }
+    }));
+    return candidates;
   }
 
 

@@ -1,4 +1,5 @@
 import test from "node:test";
+import "./setup.mjs";
 import assert from "node:assert/strict";
 import { AcceleratorApp, shouldRunFullTest, upgradeSettings } from "../src/app.js";
 
@@ -57,11 +58,17 @@ function schedulingApp(overrides = {}) {
     settings: { fullTestInterval: 300, autoSelect: true, pinnedNode: false },
     lastFullTestAt: 0,
     fullTestNotBefore: 0,
+    testBatchCursor: 0,
+    selected: "n0",
+    nodes: Array.from({ length: 178 }, (_, index) => ({ name: "n" + index })),
+    latencies: new Map(),
+    testedNodes: new Set(),
     fullRuns: 0,
     probes: 0,
+    testedNames: null,
     acceleratedGameRunning: () => false,
     networkBusy: async () => false,
-    testNodes: async () => { app.fullRuns += 1; return []; },
+    testNodes: async (names) => { app.fullRuns += 1; app.testedNames = names; return []; },
     probeCurrentNode: async () => { app.probes += 1; },
     log: () => {},
   };
@@ -80,6 +87,36 @@ test("没流量且到了间隔才做全量测速", async () => {
   await AcceleratorApp.prototype.autoRound.call(app);
   assert.equal(app.fullRuns, 1);
   assert.equal(app.probes, 0);
+});
+
+test("后台这一轮只测一批候选，不把 178 个节点全扫一遍", async () => {
+  const app = schedulingApp();
+  await AcceleratorApp.prototype.autoRound.call(app);
+  assert.equal(app.testedNames.length, 40, "每轮固定规模的一批");
+  assert.ok(app.testedNames.includes("n0"), "当前线路每轮都要测");
+  assert.ok(!app.testedNames.includes("n177"), "排在后面的节点这一轮不测，靠轮转覆盖");
+});
+
+test("批次轮转：连续几轮下来没被选中的节点也会轮到", async () => {
+  let app = null;
+  app = schedulingApp({
+    testedNodes: new Set(Array.from({ length: 40 }, (_, index) => "n" + index)),
+    latencies: new Map(Array.from({ length: 40 }, (_, index) => ["n" + index, { name: "n" + index, avg: 60 + index, score: 60 + index }])),
+    testNodes: async (names) => {
+      app.fullRuns += 1;
+      app.testedNames = names;
+      for (const name of names) app.testedNodes.add(name);
+      return [];
+    },
+  });
+  const seen = new Set();
+  for (let round = 0; round < 6; round += 1) {
+    await AcceleratorApp.prototype.autoRound.call(app);
+    for (const name of app.testedNames) seen.add(name);
+    app.lastFullTestAt = 0;
+  }
+  assert.ok(seen.size > 40, "多轮之后要覆盖到初始 40 条以外的节点");
+  assert.ok(seen.has("n177"), "轮转一直走到表尾");
 });
 
 test("静默期内只探当前线路，不做全量", async () => {

@@ -14,9 +14,9 @@ use xf_core::session::{
 const MINUTE: i64 = 60_000;
 
 fn latency(name: &str, avg: Option<f64>) -> NodeLatency {
-    NodeLatency {
-        name: name.to_string(),
-        avg,
+    match avg {
+        Some(value) => NodeLatency::sample(name, value),
+        None => NodeLatency::unmeasured(name),
     }
 }
 

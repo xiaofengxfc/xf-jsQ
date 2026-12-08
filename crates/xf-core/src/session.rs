@@ -289,10 +289,179 @@ pub fn pick_recovery_node(
 
 // ---------------------------------------------------------------- 换线
 
+/// 一条线路的测速记录。
+///
+/// 除了平均延迟还要留着抖动与丢包：只按平均值排序会偏爱"偶尔很快、经常抽"的线路，
+/// 游戏里就是延迟忽高忽低。`score` 是三者合成的结果，选路一律按它排。
 #[derive(Debug, Clone, PartialEq)]
 pub struct NodeLatency {
     pub name: String,
     pub avg: Option<f64>,
+    pub jitter: f64,
+    /// 最近若干次探测里失败的比例（0–1）。
+    pub loss: f64,
+    /// 综合分；没有可用结果时是无穷大，这样它永远排在可用线路后面。
+    pub score: f64,
+    /// 已经并进统计的样本数。
+    pub samples: u32,
+    /// 上一个原始样本：抖动按相邻样本差算，不拿它跟均值比。
+    pub last: Option<f64>,
+}
+
+impl NodeLatency {
+    /// 还没有任何测量结果。
+    pub fn unmeasured(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            avg: None,
+            jitter: 0.0,
+            loss: 1.0,
+            score: f64::INFINITY,
+            samples: 0,
+            last: None,
+        }
+    }
+
+    /// 一次探测的原始结果：没有历史可比，抖动与丢包都按 0 算。
+    pub fn sample(name: impl Into<String>, delay: f64) -> Self {
+        let value = delay.max(1.0);
+        Self {
+            name: name.into(),
+            avg: Some(value),
+            jitter: 0.0,
+            loss: 0.0,
+            score: value,
+            samples: 1,
+            last: Some(value),
+        }
+    }
+}
+
+/// 新样本在历史里的权重：既跟得上变化，又不会被单次抖动带跑。
+pub const LATENCY_SAMPLE_ALPHA: f64 = 0.4;
+
+/// 综合分：延迟 + 抖动 + 丢包。
+pub fn score_of(avg: f64, jitter: f64, loss: f64) -> f64 {
+    (avg + jitter * 1.5 + loss * 800.0).round()
+}
+
+/// 把一次成功探测并进已有统计（心跳、影子采样、测速结果都走这里）。
+///
+/// 以前是整条覆盖：一次探测就把上一轮的抖动、丢包惩罚抹成单点值，于是"刚被探过"的
+/// 线路在排序时总显得比真实水平更好，换线判断跟着抖。偏离历史三倍以上时不加权：
+/// 那不是抖动，是线路换了状态，旧均值已经不代表现在。
+pub fn merge_latency(previous: Option<&NodeLatency>, name: &str, delay: f64) -> NodeLatency {
+    let value = delay.max(1.0);
+    let Some(prior) = previous.filter(|item| item.avg.is_some()) else {
+        return NodeLatency::sample(name, value);
+    };
+    let prior_avg = prior.avg.unwrap_or(value).max(1.0);
+    let ratio = value / prior_avg;
+    if ratio >= 3.0 || ratio <= 1.0 / 3.0 {
+        return NodeLatency::sample(name, value);
+    }
+    let alpha = LATENCY_SAMPLE_ALPHA;
+    let avg = (prior_avg * (1.0 - alpha) + value * alpha).round();
+    let last = prior.last.unwrap_or(prior_avg);
+    let jitter = (prior.jitter * (1.0 - alpha) + (value - last).abs() * alpha).round();
+    // 成功一次不代表一直稳：历史丢包按同一系数衰减，而不是直接清零。
+    let loss = (prior.loss * (1.0 - alpha) * 100.0).round() / 100.0;
+    NodeLatency {
+        name: name.to_string(),
+        avg: Some(avg),
+        jitter,
+        loss,
+        score: score_of(avg, jitter, loss),
+        samples: (prior.samples + 1).min(50),
+        last: Some(value),
+    }
+}
+
+/// 后台一轮测速测哪些节点，返回（这一批的名字, 下一次的游标）。
+///
+/// 以前每轮把全部节点扫一遍，绝大多数探测只是把"已经知道很慢"的线路再确认一次。
+/// 这里按价值排序取一批：当前线路 → 没测过的 → 历史最优的一批 → 游标轮转的其余节点。
+/// 没被选中的下一轮会轮到，全表仍然能被覆盖，但每轮开销只剩一小部分。
+pub fn plan_test_batch(
+    names: &[String],
+    latencies: &[NodeLatency],
+    current: Option<&str>,
+    limit: usize,
+    cursor: usize,
+) -> (Vec<String>, usize) {
+    let cap = limit.max(1);
+    if cap >= names.len() {
+        return (names.to_vec(), 0);
+    }
+    let measured = |name: &str| latencies.iter().find(|row| row.name == name);
+    let score_of_name = |name: &str| measured(name).map(|row| row.score);
+    let mut out: Vec<String> = Vec::with_capacity(cap);
+    let mut seen: Vec<String> = Vec::with_capacity(cap);
+    // 只收表里真实存在、且还没被选中的节点：满了就不再收。
+    fn push(
+        name: Option<&str>,
+        names: &[String],
+        cap: usize,
+        out: &mut Vec<String>,
+        seen: &mut Vec<String>,
+    ) {
+        let Some(name) = name else { return };
+        if !names.iter().any(|item| item == name)
+            || seen.iter().any(|item| item == name)
+            || out.len() >= cap
+        {
+            return;
+        }
+        seen.push(name.to_string());
+        out.push(name.to_string());
+    }
+    // 当前线路每轮都测：换不换线首先看它此刻怎么样。
+    push(current, names, cap, &mut out, &mut seen);
+    // 没测过的节点优先：不知道好不好，比刷新一条已知很慢的旧数据更值。
+    for name in names {
+        if measured(name).is_none() {
+            push(Some(name.as_str()), names, cap, &mut out, &mut seen);
+        }
+    }
+    // 历史最优的一批：自动选路真正会比较的候选。
+    let mut ranked: Vec<&String> = names
+        .iter()
+        .filter(|name| measured(name).is_some())
+        .collect();
+    ranked.sort_by(|left, right| {
+        score_of_name(left)
+            .unwrap_or(f64::INFINITY)
+            .partial_cmp(&score_of_name(right).unwrap_or(f64::INFINITY))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let best_quota = cap.div_ceil(2);
+    let mut added_best = 0;
+    for name in ranked {
+        if added_best >= best_quota || out.len() >= cap {
+            break;
+        }
+        if seen.iter().any(|item| item == name) {
+            continue;
+        }
+        push(Some(name.as_str()), names, cap, &mut out, &mut seen);
+        added_best += 1;
+    }
+    // 其余的按游标轮转：测不通的、很久没测的线路都靠这里被重新发现。
+    let rest: Vec<&String> = names
+        .iter()
+        .filter(|name| !seen.iter().any(|item| item == *name))
+        .collect();
+    let mut next = cursor;
+    if !rest.is_empty() {
+        let take = cap.saturating_sub(out.len());
+        let start = next % rest.len();
+        for index in 0..take.min(rest.len()) {
+            let name = rest[(start + index) % rest.len()];
+            push(Some(name.as_str()), names, cap, &mut out, &mut seen);
+        }
+        next = (start + take) % rest.len();
+    }
+    (out, next)
 }
 
 /// 换到一条实测可用、延迟最低的线路。
@@ -316,9 +485,8 @@ pub fn pick_switch_target(
         })
         .collect();
     candidates.sort_by(|left, right| {
-        left.avg
-            .unwrap_or(f64::INFINITY)
-            .partial_cmp(&right.avg.unwrap_or(f64::INFINITY))
+        left.score
+            .partial_cmp(&right.score)
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     candidates.first().map(|node| node.name.clone())
@@ -527,7 +695,8 @@ pub fn test_order(
         latencies
             .iter()
             .find(|row| row.name == name)
-            .and_then(|row| row.avg)
+            .filter(|row| row.avg.is_some())
+            .map(|row| row.score)
     };
     let mut ordered = names.to_vec();
     // sort_by 是稳定排序：延迟相同或都没测过的节点保持订阅原顺序。
@@ -551,9 +720,8 @@ pub fn fastest_node(nodes: &[NodeLatency], allowed: Option<&[String]>) -> Option
             None => true,
         })
         .min_by(|left, right| {
-            left.avg
-                .unwrap_or(f64::INFINITY)
-                .partial_cmp(&right.avg.unwrap_or(f64::INFINITY))
+            left.score
+                .partial_cmp(&right.score)
                 .unwrap_or(std::cmp::Ordering::Equal)
         })
         .map(|node| node.name.clone())

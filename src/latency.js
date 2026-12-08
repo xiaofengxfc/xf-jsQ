@@ -19,6 +19,11 @@ export function tcpPing(host, port, timeout = 3000) {
   });
 }
 
+/** 综合分：延迟 + 抖动 + 丢包。测速统计与单次探测都走这里，免得两处各算一套。 */
+export function scoreOf(avg, jitter = 0, loss = 0) {
+  return Math.round(Number(avg) + Number(jitter || 0) * 1.5 + Number(loss || 0) * 800);
+}
+
 function stats(values, failures, samples) {
   if (!values.length) {
     return { min: null, avg: null, max: null, jitter: null, loss: 1, score: Number.POSITIVE_INFINITY };
@@ -32,13 +37,14 @@ function stats(values, failures, samples) {
     for (let index = 1; index < values.length; index += 1) total += Math.abs(values[index] - values[index - 1]);
     jitter = Math.round(total / (values.length - 1));
   }
+  const ratio = failures / Math.max(1, samples);
   return {
     min,
     avg,
     max,
     jitter,
-    loss: Number((failures / samples).toFixed(2)),
-    score: Math.round(avg + jitter * 1.5 + (failures / samples) * 800),
+    loss: Number(ratio.toFixed(2)),
+    score: scoreOf(avg, jitter, ratio),
   };
 }
 
@@ -71,7 +77,11 @@ export function mergeProbeResult(previous, result, options = {}) {
   const confirmed = failStreak >= confirmFailures;
   // 只有「上一轮还能用、这次没测通」才先留着：本来就测不通的节点该照实标不可用。
   const keepPrevious = !confirmed && prior && prior.avg != null;
-  const base = keepPrevious ? { ...prior } : { ...(result || {}) };
+  // 保留上一轮的 avg 只用于界面展示；score 必须作废，否则这条"这次根本没测通"的节点
+  // 会带着旧分数继续参与排序，被自动选路当成最快线路切过去。
+  const base = keepPrevious
+    ? { ...prior, score: Number.POSITIVE_INFINITY }
+    : { ...(result || {}) };
   return {
     ...base,
     failStreak,
@@ -79,26 +89,178 @@ export function mergeProbeResult(previous, result, options = {}) {
   };
 }
 
+/**
+ * 把一次成功探测并进已有测速统计（心跳、影子采样都走这里）。
+ *
+ * 以前是整条覆盖：一次探测就把上一轮的 jitter、丢包惩罚抹成单点值，
+ * 于是"刚被探过"的节点在按 score 排序时总显得比真实水平更好，换线判断跟着抖。
+ * 用指数加权：新样本占 alpha，历史占 1-alpha，既跟得上变化又不会被单次抖动带跑。
+ * 但偏离历史 3 倍以上时不加权——那不是抖动，是线路换了状态，旧统计已经不代表现在。
+ */
+export function mergeLatency(previous, value, options = {}) {
+  const alpha = Math.min(0.9, Math.max(0.05, Number(options.alpha) || 0.4));
+  const prior = previous && previous.avg != null ? previous : null;
+  const delay = Math.max(1, Math.round(Number(value) || 0));
+  const identity = {};
+  for (const key of ["name", "type", "server", "port"]) {
+    if (options[key] != null) identity[key] = options[key];
+  }
+  const sampledAt = new Date().toISOString();
+  const fresh = {
+    samples: 1,
+    min: delay,
+    avg: delay,
+    max: delay,
+    jitter: 0,
+    loss: 0,
+    score: delay,
+    last: delay,
+    entryMs: null,
+    failStreak: 0,
+    lastError: null,
+    sampledAt,
+  };
+  if (!prior) return { ...identity, ...fresh };
+  const priorAvg = Number(prior.avg);
+  // 一下子快了/慢了三倍：按单次样本重开，否则"线路突然变好"要好几轮才排得上去。
+  const ratio = delay / priorAvg;
+  if (ratio >= 3 || ratio <= 1 / 3) return { ...prior, ...identity, ...fresh };
+  const avg = Math.round(priorAvg * (1 - alpha) + delay * alpha);
+  // 抖动取与上一个样本的差（RTP 口径），而不是与均值比：均值本身在跟着样本走，
+  // 用它算会把"线路整体变了一次"记成一长串抖动。
+  const deviation = Math.abs(delay - Number(prior.last ?? priorAvg));
+  const jitter = Math.round((Number(prior.jitter) || 0) * (1 - alpha) + deviation * alpha);
+  // 成功一次不代表一直稳：历史丢包按同一系数衰减，而不是直接清零。
+  const loss = Math.round((Number(prior.loss) || 0) * (1 - alpha) * 100) / 100;
+  // min/max 是"最近的波动区间"：跟着样本滑动，不取历史极值（否则时间一长就永远是 0 和峰值）。
+  const low = Math.round((Number(prior.min) || priorAvg) * (1 - alpha) + Math.min(delay, priorAvg) * alpha);
+  const high = Math.round((Number(prior.max) || priorAvg) * (1 - alpha) + Math.max(delay, priorAvg) * alpha);
+  return {
+    ...prior,
+    ...identity,
+    samples: Math.min(50, (Number(prior.samples) || 1) + 1),
+    min: low,
+    avg,
+    max: high,
+    jitter,
+    loss,
+    score: scoreOf(avg, jitter, loss),
+    last: delay,
+    entryMs: null,
+    failStreak: 0,
+    lastError: null,
+    sampledAt,
+  };
+}
+
+/**
+ * 后台一轮测速测哪些节点。
+ *
+ * 以前每轮把全部节点扫一遍（178 个），绝大多数探测只是把"已经知道很慢"的节点再确认一次。
+ * 现在按价值排序取一批：当前线路 → 没测过的 → 历史最优的一批 → 游标轮转的其余节点。
+ * 未被选中的节点下一轮会轮到，全表仍然能被覆盖，但每轮开销只剩一小部分。
+ */
+export function planTestBatch(options = {}) {
+  const nodes = Array.isArray(options.nodes) ? options.nodes.filter(Boolean) : [];
+  const latencies = options.latencies || null;
+  const testedNodes = options.testedNodes || null;
+  const limit = Math.max(1, Number(options.limit) || 40);
+  const current = options.current || null;
+  const score = (name) => {
+    const item = latencies && typeof latencies.get === "function" ? latencies.get(name) : null;
+    if (!item || item.avg == null) return null;
+    const value = Number(item.score ?? item.avg);
+    return Number.isFinite(value) ? value : Number(item.avg);
+  };
+  const isTested = (name) => Boolean(testedNodes && typeof testedNodes.has === "function" && testedNodes.has(name));
+  if (limit >= nodes.length) return { names: [...nodes], cursor: 0, full: true };
+
+  const names = [];
+  const seen = new Set();
+  const push = (name) => {
+    if (!name || seen.has(name) || names.length >= limit) return;
+    seen.add(name);
+    names.push(name);
+  };
+
+  // 1. 当前线路每轮都测：换不换线首先看它此刻怎么样。
+  if (current && nodes.includes(current)) push(current);
+  // 2. 从没测过的节点优先：不知道好不好，比刷新一条已知很慢的旧数据更值。
+  for (const name of nodes) {
+    if (!isTested(name)) push(name);
+  }
+  // 3. 历史最优的一批：自动选路真正会比较的候选。
+  const best = nodes
+    .filter((name) => score(name) != null)
+    .sort((left, right) => score(left) - score(right));
+  const bestQuota = Math.max(2, Math.ceil(limit / 2));
+  let pickedBest = 0;
+  for (const name of best) {
+    if (pickedBest >= bestQuota) break;
+    if (seen.has(name)) continue;
+    push(name);
+    pickedBest += 1;
+  }
+  // 4. 其余的按游标轮转：测不通的、很久没测的节点都靠这里被重新发现。
+  const rest = nodes.filter((name) => !seen.has(name));
+  let cursor = Math.max(0, Number(options.cursor) || 0);
+  if (rest.length) {
+    const take = Math.max(0, limit - names.length);
+    const start = cursor % rest.length;
+    for (let index = 0; index < take && index < rest.length; index += 1) {
+      push(rest[(start + index) % rest.length]);
+    }
+    cursor = (start + take) % rest.length;
+  }
+  return { names, cursor, full: false };
+}
+
 export async function measureNode(core, node, options = {}) {
   const samples = Math.max(1, Number(options.samples) || 3);
   const url = options.url || "https://www.gstatic.com/generate_204";
   const timeout = Number(options.timeout) || 5000;
+  // 主目标之外的备选目标在同一轮里补测：以前是整轮测完再重排一轮，
+  // 一百多个节点里坏掉的那批会把总耗时翻倍，现在它们占着各自的并发位就够了。
+  const fallbackUrls = (Array.isArray(options.fallbackUrls) ? options.fallbackUrls : [])
+    .filter((item) => item && item !== url);
   const values = [];
   const errors = [];
+  const noteError = (error) => {
+    if (errors.length < 3) errors.push(String(error?.message || error || "超时"));
+  };
+  let attempts = 0;
   let failures = 0;
   for (let index = 0; index < samples; index += 1) {
+    attempts += 1;
     try {
       values.push(await core.proxyDelay(node.name, url, timeout));
     } catch (error) {
       failures += 1;
-      if (errors.length < 3) errors.push(String(error?.message || error || "超时"));
+      noteError(error);
+      // 第一个样本就超时，后面的样本基本也一样：继续等只会把并发位占满好几秒。
+      // "这次没通"由上层判定（连续两轮失败才标不可用），这里不重复确认。
+      if (options.failFast !== false) break;
     }
   }
-  const result = stats(values, failures, samples);
+  let measured = attempts;
+  if (!values.length) {
+    for (const fallback of fallbackUrls) {
+      try {
+        values.push(await core.proxyDelay(node.name, fallback, Math.max(timeout, 7000)));
+        failures = 0;
+        measured = 1;
+        errors.length = 0;
+        break;
+      } catch (error) {
+        noteError(error);
+      }
+    }
+  }
+  const result = stats(values, failures, measured);
   // entryMs 只用于界面展示"接入机房握手有多快"，绝不参与打分：
   // 同机场的多个节点常常共用同一个 CDN 入口 IP，TCP 握手对所有节点几乎一样，
   // 加了它反而会把真正走不通的线路排到前面。
-  return { name: node.name, type: node.type, server: node.server, port: node.port, samples, entryMs: null, ...result, errors };
+  return { name: node.name, type: node.type, server: node.server, port: node.port, samples: measured, entryMs: null, ...result, errors };
 }
 
 export async function measureAll(core, nodes, options = {}) {
@@ -133,6 +295,10 @@ export class AutoSelector {
   // update() 只读取 avg/jitter/loss/score；score 完全由真实代理往返推导。
   constructor(options = {}) {
     this.margin = Number(options.margin) || 20;
+    // 相对领先门槛：只有绝对毫秒时，两条高延迟线路差 30ms 也会被当成"值得换"，
+    // 可那只是 7% 的改善，换来的却是正在跑的对局被拆一次。
+    const ratio = Number(options.ratio);
+    this.ratio = Number.isFinite(ratio) && ratio >= 0 ? Math.min(0.9, ratio) : 0.2;
     this.confirm = Math.max(1, Number(options.confirm) || 2);
     // 换一次线等于把正在跑的会话全部重来（游戏里就是掉线），所以自动换线要冷却与回头门槛。
     this.cooldownMs = Number(options.cooldownMs) || 90000;
@@ -167,9 +333,27 @@ export class AutoSelector {
     this.pruneLeft(now);
   }
 
-  /** 领先门槛：刚换走的线路回头要 1.5 倍。 */
-  thresholdFor(name, now) {
-    return this.recentlyLeft(name, now) ? this.margin * this.backoffFactor : this.margin;
+  /**
+   * 换线门槛：绝对领先和相对领先都要够。
+   * 只看绝对毫秒时，60→85ms（差 25ms）就会换线——这点差别在游戏里根本感觉不到；
+   * 而 400→430ms（同样差 30ms）其实只改善 7%，换一次线却要拆掉正在跑的会话。
+   * 刚换走的线路回头两个门槛一起提高，避免来回横跳。
+   */
+  thresholdsFor(name, now) {
+    const factor = this.recentlyLeft(name, now) ? this.backoffFactor : 1;
+    return {
+      gain: this.margin * factor,
+      ratio: Math.min(0.8, this.ratio * factor),
+    };
+  }
+
+  /** 候选要赢多少才算值得换。 */
+  worthSwitching(currentResult, best, now) {
+    const lead = currentResult.score - best.score;
+    const base = Math.abs(currentResult.score);
+    const relative = base > 0 ? lead / base : 0;
+    const need = this.thresholdsFor(best.name, now);
+    return lead >= need.gain && relative >= need.ratio;
   }
 
   recentlyLeft(name, now) {
@@ -209,11 +393,12 @@ export class AutoSelector {
     const currentResult = usable.find((item) => item.name === this.current);
     if (!currentResult) {
       // 当前线路没有可用数据（探测失败/没测过）：这是"救"，不受冷却和确认限制。
+      // 但也要记下"从哪条线换走的"，否则救援换线后回头门槛对这条线路不生效。
       this.candidate = null;
-      return this.pick(best, null, "rescue", { now });
+      return this.pick(best, this.current, "rescue", { now });
     }
     const gain = currentResult.score - best.score;
-    if (gain < this.thresholdFor(best.name, now)) {
+    if (!this.worthSwitching(currentResult, best, now)) {
       this.candidate = null;
       return { changed: false, current: this.current, best, hold: "not-worth" };
     }
@@ -244,5 +429,17 @@ export class AutoSelector {
     const decision = { changed: true, name: best.name, from, reason, best };
     if (gain != null) decision.gain = gain;
     return decision;
+  }
+
+  /**
+   * 切换指令没发出去（内核重启、接口报错）：把状态退回实际在用的线路。
+   * 不退回的话选择器会认为已经在新线路上，之后 best === current 再也不会重试。
+   */
+  revert(from, attempted) {
+    this.current = from || null;
+    this.candidate = null;
+    this.lastSwitchAt = 0;
+    if (from) this.left.delete(from);
+    if (attempted) this.left.delete(attempted);
   }
 }

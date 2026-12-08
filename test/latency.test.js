@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { measureNode, measureAll, AutoSelector, allProbesFailed, mergeProbeResult, BACKUP_TEST_URLS } from "../src/latency.js";
+import { measureNode, measureAll, AutoSelector, allProbesFailed, mergeProbeResult, mergeLatency, planTestBatch, BACKUP_TEST_URLS } from "../src/latency.js";
 
 function fakeCore(delays) {
   return {
@@ -120,3 +120,110 @@ test("备选测速目标与主目标不同，且都是 generate_204", () => {
   assert.ok(BACKUP_TEST_URLS.every((url) => /\/generate_204$/.test(url)));
   assert.ok(!BACKUP_TEST_URLS.includes("https://www.gstatic.com/generate_204"));
 });
+
+test("首样本超时就放弃这条节点，不把剩下的样本一个个等完", async () => {
+  const core = fakeCore({});
+  const result = await measureNode(core, { name: "dead", type: "vless", server: "1.1.1.1", port: 443 }, { samples: 3 });
+  // 死节点在旧逻辑里要串行等满 3 个超时，手动测速一百多个节点时是主要耗时。
+  assert.equal(core.calls.length, 1);
+  assert.equal(result.avg, null);
+  assert.equal(result.loss, 1);
+  assert.equal(result.samples, 1);
+});
+
+test("主目标不通时在自己的并发位里换备选目标补测", async () => {
+  const calls = [];
+  const core = {
+    async proxyDelay(name, url) {
+      calls.push([name, url]);
+      if (url === "https://primary.example/generate_204") throw new Error("超时");
+      return 90;
+    },
+  };
+  const result = await measureNode(core, { name: "a", type: "vless" }, {
+    samples: 2,
+    url: "https://primary.example/generate_204",
+    fallbackUrls: ["https://backup.example/generate_204"],
+  });
+  assert.equal(result.avg, 90, "主目标走不通不代表节点不可用");
+  assert.equal(result.loss, 0);
+  assert.deepEqual(calls, [
+    ["a", "https://primary.example/generate_204"],
+    ["a", "https://backup.example/generate_204"],
+  ]);
+});
+
+test("单次探测按权重并入统计，不抹掉抖动与丢包惩罚", () => {
+  const first = mergeLatency(null, 100, { name: "a" });
+  assert.equal(first.avg, 100);
+  assert.equal(first.score, 100);
+  assert.equal(first.samples, 1);
+
+  const second = mergeLatency(first, 200, { name: "a" });
+  // 新样本权重 0.4：100*0.6 + 200*0.4。
+  assert.equal(second.avg, 140);
+  assert.ok(second.jitter > 0, "两次差 100ms，抖动要留下来");
+  assert.ok(second.score > second.avg, "抖动要计入综合分");
+  assert.equal(second.samples, 2);
+
+  // 上一轮有 50% 丢包：成功一次只按同一系数衰减，不是直接清零。
+  const flaky = { name: "b", avg: 100, jitter: 0, loss: 0.5, score: 500, samples: 2 };
+  const recovered = mergeLatency(flaky, 100, { name: "b" });
+  assert.equal(recovered.loss, 0.3);
+  assert.ok(recovered.loss > 0, "一次成功不代表一直稳");
+  assert.equal(recovered.failStreak, 0);
+});
+
+test("单次探测比历史快三倍以上时直接重开统计，不让旧均值拖住换线", () => {
+  const stale = { name: "c", avg: 300, jitter: 0, loss: 0, score: 300, samples: 3, last: 300 };
+  const fresh = mergeLatency(stale, 50, { name: "c" });
+  // 300 → 50 是线路换了状态，不是抖动：还按 0.4 加权要五轮才追得上，换线会迟到好几分钟。
+  assert.equal(fresh.avg, 50);
+  assert.equal(fresh.score, 50);
+  assert.equal(fresh.jitter, 0);
+});
+
+test("抖动按相邻样本的差算，稳定下来后不会一直累加", () => {
+  let record = mergeLatency(null, 200, { name: "d" });
+  record = mergeLatency(record, 100, { name: "d" });
+  const jumped = record.jitter;
+  assert.ok(jumped > 0, "200 → 100 这一次要记成抖动");
+  record = mergeLatency(record, 100, { name: "d" });
+  const second = record.jitter;
+  record = mergeLatency(record, 100, { name: "d" });
+  assert.ok(second < jumped && record.jitter < second, "样本稳定后抖动要收敛");
+  assert.ok(record.avg > 100 && record.avg < 160, "均值朝新水平逼近，不是一步到位");
+});
+
+test("后台批次：当前线路 + 没测过的 + 历史最优，规模受 limit 限制", () => {
+  const nodes = Array.from({ length: 100 }, (_, index) => "n" + index);
+  const latencies = new Map(nodes.slice(0, 90).map((name, index) => [name, { avg: 60 + index, score: 60 + index }]));
+  const testedNodes = new Set(nodes.slice(0, 90));
+  const batch = planTestBatch({ nodes, latencies, testedNodes, current: "n50", limit: 20 });
+  assert.equal(batch.names.length, 20);
+  assert.equal(batch.names[0], "n50", "当前线路最先测");
+  for (const name of nodes.slice(90)) assert.ok(batch.names.includes(name), "没测过的节点优先");
+  assert.equal(batch.full, false);
+});
+
+test("节点数不超过一批时仍然做全量测速", () => {
+  const nodes = ["a", "b", "c"];
+  const batch = planTestBatch({ nodes, latencies: new Map(), testedNodes: new Set(), current: "a", limit: 40 });
+  assert.equal(batch.full, true);
+  assert.deepEqual(batch.names, nodes);
+});
+
+test("批次轮转覆盖全表：每轮补足不同的一批，多轮之后全部轮到", () => {
+  const nodes = Array.from({ length: 100 }, (_, index) => "n" + index);
+  const latencies = new Map(nodes.map((name, index) => [name, { avg: 60 + index, score: 60 + index }]));
+  const testedNodes = new Set(nodes);
+  const seen = new Set();
+  let cursor = 0;
+  for (let round = 0; round < 40; round += 1) {
+    const batch = planTestBatch({ nodes, latencies, testedNodes, current: "n0", limit: 10, cursor });
+    cursor = batch.cursor;
+    for (const name of batch.names) seen.add(name);
+  }
+  assert.equal(seen.size, 100, "轮转要把整张表都覆盖到");
+});
+

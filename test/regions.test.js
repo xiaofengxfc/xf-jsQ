@@ -1,4 +1,5 @@
 import test from "node:test";
+import "./setup.mjs";
 import assert from "node:assert/strict";
 import {
   nodeRegion, nodeRegionLabel, regionCandidates, regionPlan, gameRegionsFor, pickRegion,

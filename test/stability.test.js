@@ -1,4 +1,5 @@
 import test from "node:test";
+import "./setup.mjs";
 import assert from "node:assert/strict";
 import { AcceleratorApp } from "../src/app.js";
 import { networkFingerprint } from "../src/network.js";
@@ -225,4 +226,43 @@ test("连接稳定两分钟后把自愈额度还回去，避免偶发重建把�
   app.lastRecoverAt = Date.now() - 5000;
   await app.checkHealth();
   assert.equal(app.recoverCount, 4);
+});
+
+test("轻量轮顺带刷新最优候选，换线判断不再用几分钟前的旧数据", async () => {
+  const app = makeApp();
+  app.latencies = new Map([
+    ["A", { name: "A", avg: 120, score: 120 }],
+    ["B", { name: "B", avg: 80, score: 80 }],
+    ["C", { name: "C", avg: 90, score: 90 }],
+  ]);
+  app.selected = "A";
+  app.core = { running: true, proxyDelay: async (name) => ({ A: 118, B: 60, C: 95 }[name]) };
+  const probed = await app.probeCandidateNodes();
+  assert.deepEqual(probed, ["B", "C"], "只探最优的两条候选，不动当前线路");
+  assert.ok(app.latencies.get("B").avg < 80, "候选的实时延迟要并进统计");
+});
+
+test("候选探不通不改写旧数据，也不会把当前线路判死", async () => {
+  const app = makeApp();
+  app.latencies = new Map([
+    ["A", { name: "A", avg: 120, score: 120 }],
+    ["B", { name: "B", avg: 80, score: 80 }],
+  ]);
+  app.nodeFailures = 0;
+  app.core = { running: true, proxyDelay: async () => { throw new Error("超时"); } };
+  await app.probeCandidateNodes();
+  assert.equal(app.latencies.get("B").avg, 80, "一次没测通先留着上一轮结果");
+  assert.equal(app.latencies.get("B").failStreak, 1);
+  assert.equal(app.deadNodes.size, 0);
+  assert.equal(app.nodeFailures, 0, "候选失败不该算到当前线路上");
+});
+
+test("心跳探到的延迟并入统计，不把上一轮的抖动与丢包抹平", () => {
+  const app = makeApp();
+  app.latencies = new Map([["A", { name: "A", avg: 100, jitter: 30, loss: 0.2, score: 500, samples: 3 }]]);
+  app.recordLatency("A", 140);
+  const record = app.latencies.get("A");
+  assert.ok(record.avg > 100 && record.avg < 140, "按权重收敛，不是直接取 140");
+  assert.ok(record.jitter > 0, "抖动不能被一次探测清零");
+  assert.ok(record.loss > 0, "丢包惩罚不能被一次成功抹掉");
 });

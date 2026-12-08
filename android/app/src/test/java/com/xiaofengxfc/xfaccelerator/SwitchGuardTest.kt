@@ -103,4 +103,20 @@ class SwitchGuardTest {
             guard.decide("A", 100, "B", 75, minute + 2000)
         )
     }
+
+    @Test
+    fun theConfirmGapFollowsTheProbeInterval() {
+        val base = 1_000_000L
+        // 默认（60 秒间隔）：30 秒时的第二次提及还不算"第二轮"。
+        val slow = SwitchGuard()
+        assertEquals(SwitchGuard.Hold.UNCONFIRMED, slow.decide("A", 200, "B", 60, base))
+        assertEquals(SwitchGuard.Hold.UNCONFIRMED, slow.decide("A", 200, "B", 60, base + 30_000))
+
+        // 间隔调到 30 秒：门槛降到 22 秒，两轮凑得上，候选才能真的换过去。
+        val fast = SwitchGuard()
+        fast.setConfirmGap(30_000)
+        assertEquals(SwitchGuard.Hold.UNCONFIRMED, fast.decide("A", 200, "B", 60, base))
+        assertEquals(SwitchGuard.Hold.UNCONFIRMED, fast.decide("A", 200, "B", 60, base + 10_000))
+        assertNull(fast.decide("A", 200, "B", 60, base + 30_000))
+    }
 }

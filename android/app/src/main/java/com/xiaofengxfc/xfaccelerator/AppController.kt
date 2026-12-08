@@ -10,8 +10,8 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import kotlin.math.roundToInt
 
-data class NodeLatency(val avg: Int, val entryMs: Int? = null)
 data class LogEntry(val time: String, val level: String, val line: String)
 
 object AppController {
@@ -36,6 +36,12 @@ object AppController {
     private const val FAIL_CONFIRM_ROUNDS = 2
 
     /**
+     * 后台一轮测速的规模。只测这么多条（当前线路 + 没测过的 + 历史最优 + 轮转补足），
+     * 而不是把 178 个节点全扫一遍：绝大多数探测只是在重新确认"这条已知很慢"。
+     */
+    private const val TEST_BATCH_SIZE = 40
+
+    /**
      * 当前线路连续探测失败多少轮才整体重建。
      *
      * 心跳每 10 秒一轮，3 轮（以前的值）意味着只要节点抖 30 秒就重建一次内核，
@@ -56,6 +62,9 @@ object AppController {
 
     /** 选线互斥：测速线程谁先空出来谁选，同一时刻只能有一个在切线路。 */
     private val selectLock = Any()
+
+    /** 测速互斥：静默轮与手动轮不能同时跑（两套线程池会互相覆盖延迟与进度）。 */
+    private val testStartLock = Any()
 
     /**
      * 主目标之外的备选测速目标：同一个节点对不同域名可达性差别很大
@@ -122,6 +131,8 @@ object AppController {
         private set
     @Volatile private var testing = false
     @Volatile private var lastFullTestAt = 0L
+    /** 后台批量测速的轮转游标：每轮从上次停下的位置继续，保证全表会被慢慢覆盖。 */
+    @Volatile private var testBatchCursor = 0
     private val testedNodes: MutableSet<String> = java.util.Collections.synchronizedSet(HashSet<String>())
     @Volatile private var testProgress: TestProgress? = null
     private data class TestProgress(val running: Boolean, val tested: Int, val total: Int, val alive: Int, val startedAt: Long)
@@ -129,6 +140,9 @@ object AppController {
     private var lastLatencyProbeAt = 0L
     @Volatile private var appVisible = false
     private var autoLoop: Thread? = null
+
+    /** 当前测速循环实际使用的间隔：设置里改间隔后要据此判断是否需要重建循环。 */
+    private var autoLoopSeconds = 0
 
     /** 自动换线的稳定策略：连续确认、冷却、回头门槛（见 [SwitchGuard]）。 */
     private val switchGuard = SwitchGuard()
@@ -384,7 +398,7 @@ object AppController {
         Thread {
             try {
                 val delay = probeDelay(name, 5000)
-                latencies[name] = NodeLatency(delay, null)
+                latencies[name] = Latency.merge(latencies[name], delay)
             } catch (_: Exception) {
             } finally {
                 latencyProbeRunning = false
@@ -394,7 +408,7 @@ object AppController {
 
     fun bestNode(pool: List<ProxyNode> = nodes): String? {
         return pool
-            .mapNotNull { node -> latencies[node.name]?.avg?.takeIf { it > 0 }?.let { node.name to it } }
+            .mapNotNull { node -> latencies[node.name]?.takeIf { it.avg > 0 }?.let { node.name to it.score } }
             .minByOrNull { it.second }
             ?.first
     }
@@ -434,6 +448,8 @@ object AppController {
 
     fun importSubscription(url: String): JSONObject {
         if (busy != null) throw IllegalStateException("有任务正在进行，请稍后")
+        // 测速进行中换订阅会把内核配置换掉，在飞的探测全部失败、进度也会被搅乱。
+        if (testing) throw IllegalStateException("正在测速，请稍后")
         setBusy("subscription")
         lastError = null
         try {
@@ -457,6 +473,7 @@ object AppController {
             }
             rebuildNodes()
             latencies.clear()
+            testBatchCursor = 0
             // 已连接时不能只清空选中：内核还在跑旧配置、旧线路，
             // 界面却显示「自动选择」，之后自动选路与手动选节点都会对不上而静默失败。
             // 先把连接断开，让用户重连到新节点列表。
@@ -486,6 +503,7 @@ object AppController {
 
     fun removeSubscription(id: Int): JSONObject {
         if (busy != null) throw IllegalStateException("有任务正在进行，请稍后")
+        if (testing) throw IllegalStateException("正在测速，请稍后")
         val target = subscriptions.firstOrNull { it.id == id } ?: throw IllegalArgumentException("订阅不存在")
         // 连接中删订阅：内核还跑着旧配置，界面却已经是新列表，之后选路会对着
         // 内核里不存在的节点名发指令并静默失败（显示 A 线、实际走 B 线）。断开让用户重连。
@@ -518,39 +536,56 @@ object AppController {
         log("测速内核已启动")
     }
 
-    fun testNodes(quiet: Boolean = false): JSONObject {
-        if (!quiet) {
-            if (busy != null) throw IllegalStateException("有任务正在进行，请稍后")
-            setBusy("test")
+    fun testNodes(quiet: Boolean = false, names: List<String> = emptyList()): JSONObject {
+        if (!quiet && busy != null) throw IllegalStateException("有任务正在进行，请稍后")
+        // 静默轮与手动轮不能同时跑：两套线程池会互相覆盖延迟与进度，还各自选一次线。
+        val started = synchronized(testStartLock) {
+            if (testing) {
+                false
+            } else {
+                testing = true
+                true
+            }
         }
+        if (!started) {
+            if (quiet) return statusJson()
+            throw IllegalStateException("测速正在进行，请稍后")
+        }
+        if (!quiet) setBusy("test")
         lastError = null
-        if (quiet && testing) return statusJson()
-        testing = true
         val startedAt = System.currentTimeMillis()
-        val total = nodes.size
+        // names 为空表示全表测速（手动点「测速」）；后台轮传的是这一批的候选。
+        val targets = if (names.isEmpty()) {
+            nodes.toList()
+        } else {
+            val wanted = names.toHashSet()
+            nodes.filter { it.name in wanted }
+        }
+        val total = targets.size
         testProgress = TestProgress(true, 0, total, 0, startedAt)
         try {
             if (nodes.isEmpty()) throw IllegalStateException("请先导入订阅")
+            if (targets.isEmpty()) throw IllegalStateException("没有匹配的节点")
             if (!connected) ensureTestCore()
             val finished = java.util.concurrent.atomic.AtomicInteger(0)
             val alive = java.util.concurrent.atomic.AtomicInteger(0)
-            // 这一轮测不通的节点先记下来，补测（换目标）之后再结算是否真的不可用。
+            // 这一轮测不通的节点：等整批跑完再结算是否真的不可用。
             val failedNames = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
-            val targets = testTargets()
-            val firstTarget = targets.first()
             // 按「上次最快的在前」提交，全部任务一次铺满线程池：测速速度不变，
             // 每测完一批就选一次线——多节点订阅不必等整轮几十秒跑完才自动选择。
-            val tasks = orderForTest(nodes).map { node ->
+            val tasks = orderForTest(targets).map { node ->
                 executor.submit {
                     try {
                         // 延迟只采信内核的真实往返：同一机场多个节点常共用接入 IP，
                         // TCP 握手对所有节点几乎一样，拿它当延迟会选出走不通的线路。
-                        val delay = MihomoManager.proxyDelay(node.name, firstTarget, 5000)
-                        latencies[node.name] = NodeLatency(delay, tcpPing(node.server, node.port))
+                        // probeDelay 在同一个并发位里就会换备选目标补测：
+                        // 以前是整批跑完再排队补测一遍，坏节点多时总耗时要翻倍。
+                        val delay = probeDelay(node.name, 5000)
+                        latencies[node.name] = Latency.merge(latencies[node.name], delay, tcpPing(node.server, node.port))
                         failStreaks.remove(node.name)
                         alive.incrementAndGet()
                     } catch (_: Exception) {
-                        // 先不动旧结果：一次没测通不等于不可用，等换目标补测后再结算。
+                        // 先不动旧结果：一次没测通不等于不可用，等这一轮结束再结算。
                         failedNames.add(node.name)
                     } finally {
                         testedNodes.add(node.name)
@@ -563,28 +598,6 @@ object AppController {
                 }
             }
             tasks.forEach { it.get() }
-            // 主目标测不通的节点换备选目标补测：单次失败常常只是握手抖动，
-            // 而「这个域名从这条线路走不通」更常见——节点本身能带走别的流量。
-            for (fallback in targets.drop(1)) {
-                if (failedNames.isEmpty()) break
-                val pending = nodes.filter { it.name in failedNames }
-                if (pending.isEmpty()) break
-                val retries = pending.map { node ->
-                    executor.submit {
-                        try {
-                            val delay = MihomoManager.proxyDelay(node.name, fallback, 7000)
-                            latencies[node.name] = NodeLatency(delay, null)
-                            failStreaks.remove(node.name)
-                            failedNames.remove(node.name)
-                            alive.incrementAndGet()
-                        } catch (_: Exception) {
-                        } finally {
-                            testProgress = TestProgress(true, total, total, alive.get(), startedAt)
-                        }
-                    }
-                }
-                retries.forEach { it.get() }
-            }
             // 一轮里所有节点都没测通：问题在测速这一侧（目标不可达/刚重建内核/断网），
             // 不是这些节点全坏了，保留上一轮结果，不能刷成一屏「不可用」。
             if (total > 1 && alive.get() == 0) {
@@ -600,7 +613,10 @@ object AppController {
             applyAutoSelection()
             lastTestAt = System.currentTimeMillis()
             lastFullTestAt = lastTestAt
-            log("测速完成: " + latencies.size + "/" + nodes.size + " 个节点可用")
+            log(
+                "测速完成: " + latencies.size + "/" + nodes.size + " 个节点可用" +
+                    if (names.isEmpty()) "" else "（本轮 " + total + " 条）"
+            )
             testProgress = TestProgress(false, total, total, latencies.size, startedAt)
             return statusJson()
         } catch (error: Exception) {
@@ -619,22 +635,18 @@ object AppController {
         if (!prefs.autoSelect || prefs.pinnedNode) return
         val best = bestNode(poolNodes()) ?: return
         if (best == selected) return
-        val bestAvg = latencies[best]?.avg ?: return
-        val currentAvg = selected?.let { latencies[it]?.avg }
-        if (connected) {
-            // 已连接时换线就是拆掉正在跑的对局：过稳定策略（连续确认 + 冷却 + 回头门槛），
-            // 不是"谁快就换谁"。后台每轮测速都切一次线，游戏里就是连着掉线。
-            val hold = switchGuard.decide(selected, currentAvg, best, bestAvg, System.currentTimeMillis())
-            if (hold != null) {
-                logSwitchHold(hold, best, bestAvg)
-                return
-            }
-        } else if (currentAvg != null) {
-            // 没连接时换线只是改偏好，但仍然不为几毫秒反复改。
-            val gain = currentAvg - bestAvg
-            if (gain < SwitchGuard.MIN_GAIN_MS || gain < currentAvg * SwitchGuard.MIN_GAIN_RATIO) return
+        val bestLatency = latencies[best] ?: return
+        // 稳定策略按综合分比（抖动与丢包也算进去）；日志里仍然显示真实延迟。
+        val bestScore = bestLatency.score.roundToInt()
+        val currentScore = selected?.let { latencies[it]?.score?.roundToInt() }
+        // 未连接时也走同一套稳定策略：影子采样每轮都会刷新候选，只比幅度的话
+        // 几条相差不多的线路会一分钟换一个偏好（日志里就是来回跳）。
+        val hold = switchGuard.decide(selected, currentScore, best, bestScore, System.currentTimeMillis())
+        if (hold != null) {
+            logSwitchHold(hold, best, bestLatency.avg)
+            return
         }
-        switchTo(best, bestAvg)
+        switchTo(best, bestLatency.avg)
     }
 
     /** 「暂缓换线」只记一次同类日志：每轮测速刷一行会把真正有用的日志挤掉。 */
@@ -648,9 +660,18 @@ object AppController {
     /** 立刻切到这条线路（该不该切由调用方判断）。 */
     private fun switchTo(name: String, avg: Int) {
         val from = selected
+        if (connected) {
+            // 切换失败就不能改状态：否则界面显示走新线路、内核其实还在旧线路上，
+            // 而且下一轮 applyAutoSelection 会因为 best == selected 直接放弃。
+            try {
+                MihomoManager.select("GAME", name)
+            } catch (error: Exception) {
+                log("切换线路失败: " + (error.message ?: error.toString()), "error")
+                return
+            }
+        }
         selected = name
         prefs.selectedNode = name
-        if (connected) runCatching { MihomoManager.select("GAME", name) }
         // 换过线就进入冷却：刚换完立刻又换，等于把连接连着重置两次。
         switchGuard.recordSwitch(from, System.currentTimeMillis())
         lastSwitchHold = null
@@ -666,8 +687,8 @@ object AppController {
      */
     internal fun orderForTest(list: List<ProxyNode>): List<ProxyNode> {
         val knownFirst = Comparator<ProxyNode> { left, right ->
-            val a = latencies[left.name]?.avg
-            val b = latencies[right.name]?.avg
+            val a = latencies[left.name]?.score
+            val b = latencies[right.name]?.score
             when {
                 a != null && b != null -> a.compareTo(b)
                 a != null -> -1
@@ -678,7 +699,7 @@ object AppController {
         return list.sortedWith(knownFirst)
     }
 
-    /** 轻量轮：只重测当前线路，再用已有数据决定是否切换。 */
+    /** 轻量轮：重测当前线路，顺手刷新最优候选，再决定是否切换。 */
     private fun probeCurrentNode() {
         val candidates = poolNodes()
         val name = selected?.takeIf { current -> candidates.any { it.name == current } }
@@ -687,13 +708,84 @@ object AppController {
             ?: return
         try {
             val delay = probeDelay(name, 5000)
-            latencies[name] = NodeLatency(delay, null)
+            latencies[name] = Latency.merge(latencies[name], delay)
             testedNodes.add(name)
             lastTestAt = System.currentTimeMillis()
-            applyAutoSelection()
         } catch (_: Exception) {
             // 探测失败不改旧数据，下一轮再试。
+            return
         }
+        probeCandidateNodes()
+        applyAutoSelection()
+    }
+
+    /**
+     * 影子采样：轻量轮除了当前线路，再顺手探一两条最优候选。
+     *
+     * 以前换线判断拿的是候选几分钟前的旧延迟，和当前线路的实时值根本不是同一时刻：
+     * 真快了 50ms 的候选被旧数据拖住，已经变慢的候选又靠旧数据排在前面。
+     * 多两次探测的代价，换的是"当前 vs 候选"同一时刻的对照。
+     */
+    internal fun probeCandidateNodes(limit: Int = 2): List<String> {
+        if (limit <= 0) return emptyList()
+        val poolNames = poolNodes().map { it.name }.toHashSet()
+        val candidates = latencies.entries
+            .filter { it.key != selected && it.key in poolNames }
+            .sortedBy { it.value.score }
+            .take(limit)
+            .map { it.key }
+        if (candidates.isEmpty()) return emptyList()
+        val tasks = candidates.map { name ->
+            name to executor.submit(
+                java.util.concurrent.Callable { runCatching { probeDelay(name, 4000) }.getOrNull() }
+            )
+        }
+        for ((name, task) in tasks) {
+            val delay = try {
+                task.get()
+            } catch (_: Exception) {
+                null
+            }
+            if (delay != null) {
+                latencies[name] = Latency.merge(latencies[name], delay)
+                testedNodes.add(name)
+            } else {
+                // 候选一次没测通不改旧数据：连续确认交给整轮测速里的 failStreak 结算。
+                failStreaks[name] = (failStreaks[name] ?: 0) + 1
+            }
+        }
+        return candidates
+    }
+
+    /**
+     * 到点就测一批候选，否则只探当前线路。
+     * 自动循环和回到前台补测都走这里：两处各写一套判定很容易走偏。
+     */
+    private fun runScheduledRound() {
+        val fullInterval = maxOf(60, prefs.fullTestInterval)
+        val due = System.currentTimeMillis() - lastFullTestAt >= fullInterval * 1000L
+        if (!due) {
+            probeCurrentNode()
+            return
+        }
+        testBatch(quiet = true)
+    }
+
+    /**
+     * 测一批候选：当前线路 + 没测过的 + 历史最优 + 游标轮转的那部分。
+     * 不再每个间隔都全量测 178 个节点：绝大多数探测只是在重新确认"这条已知很慢"。
+     */
+    private fun testBatch(quiet: Boolean) {
+        val plan = Latency.planBatch(
+            names = nodes.map { it.name },
+            latencies = latencies,
+            tested = testedNodes,
+            current = selected,
+            limit = TEST_BATCH_SIZE,
+            cursor = testBatchCursor,
+        )
+        testBatchCursor = plan.cursor
+        testNodes(quiet = quiet, names = plan.names)
     }
 
     /**
@@ -701,10 +793,15 @@ object AppController {
      * 之前只在启动时测一次，界面上的延迟会一直停在打开应用那一刻。
      */
     fun startAutoLoop() {
-        // 已经在跑就不要重复开线程，否则每次回到前台都会多出一条计时器。
-        if (autoLoop?.isAlive == true) return
         if (nodes.isEmpty()) return
         val seconds = maxOf(15, prefs.autoInterval)
+        // 已经在跑就不重复开线程；但间隔改了要按新间隔重建，
+        // 否则改完设置要等开关一次自动选择（或切后台再回来）才生效。
+        if (autoLoop?.isAlive == true && autoLoopSeconds == seconds) return
+        stopAutoLoop()
+        autoLoopSeconds = seconds
+        // 确认门槛跟着间隔走：间隔调到 30 秒时，还要求隔 45 秒才算两轮就永远凑不满。
+        switchGuard.setConfirmGap(seconds * 1000L)
         autoLoop = Thread {
             try {
                 while (!Thread.currentThread().isInterrupted) {
@@ -713,11 +810,7 @@ object AppController {
                     // 已连接时后台也要刷新延迟；未连接时只在界面前台才测，避免空转耗电。
                     if (!connected && !appVisible) continue
                     try {
-                        // 不再每个间隔都全量测 178 个节点：只探当前线路，
-                        // 全量扫描按 fullTestInterval 定期做（默认 5 分钟）。
-                        val fullInterval = maxOf(60, prefs.fullTestInterval)
-                        val due = System.currentTimeMillis() - lastFullTestAt >= fullInterval * 1000L
-                        if (due) testNodes(quiet = true) else probeCurrentNode()
+                        runScheduledRound()
                     } catch (_: Exception) {
                     }
                 }
@@ -730,6 +823,7 @@ object AppController {
     fun stopAutoLoop() {
         autoLoop?.interrupt()
         autoLoop = null
+        autoLoopSeconds = 0
     }
 
     fun onAppForeground() {
@@ -741,8 +835,7 @@ object AppController {
             runCatching {
                 Thread.sleep(600)
                 if (testing || busy != null) return@runCatching
-                val fullInterval = maxOf(60, prefs.fullTestInterval)
-                if (System.currentTimeMillis() - lastFullTestAt >= fullInterval * 1000L) testNodes(quiet = true) else probeCurrentNode()
+                runScheduledRound()
             }
         }.apply { isDaemon = true }.start()
     }
@@ -780,6 +873,9 @@ object AppController {
         setBusy("connect")
         // 新连接开始：之前在跑的自愈线程一律作废。
         connectGeneration += 1
+        // 建连期间可能被停止/切模式打断（断开线程会再 +1）：每一步长操作之后都要核对，
+        // 过期的这次不能再改状态，否则会出现"界面显示已加速、内核和 TUN 其实已经没了"。
+        val generation = connectGeneration
         connecting = true
         activeScope = when (scope) {
             "game" -> "game"
@@ -818,9 +914,11 @@ object AppController {
                 ruleMode = activeScope == "rule",
             )
             MihomoManager.start(config, 0)
+            if (generation != connectGeneration) return
             coreVersion = MihomoManager.version()
             vpnTunFd = tunFd
             startTunnel(tunFd)
+            if (generation != connectGeneration) return
             connectedAt = System.currentTimeMillis()
             connected = true
             connecting = false
@@ -828,7 +926,10 @@ object AppController {
             switchGuard.reset()
             lastSwitchHold = null
             prefs.selectedNode = selected ?: ""
-            if (selected != null) runCatching { MihomoManager.select("GAME", selected!!) }
+            if (selected != null) {
+                runCatching { MihomoManager.select("GAME", selected!!) }
+                    .onFailure { log("初始选线失败: " + (it.message ?: it.toString()), "error") }
+            }
             if (gameId != null && region != null) {
                 prefs.setRegionFor(gameId, region.id)
                 log(
@@ -856,14 +957,19 @@ object AppController {
             Thread {
                 runCatching {
                     Thread.sleep(1500)
-                    if (connected && !testing && busy == null) testNodes(quiet = true)
+                    if (connected && !testing && busy == null) testBatch(quiet = true)
                 }
             }.apply { isDaemon = true }.start()
             // 连上以后要有人盯着：内核被杀、线路失效、切网络都要能自愈。
             startHealthLoop()
             watchNetwork()
         } catch (error: Exception) {
+            // 已经过期（期间用户断开或重新连接）：状态归新的那一次，这里什么都不碰。
+            if (generation != connectGeneration) return
             stopTunnel()
+            // 内核可能已经拉起来了（失败发生在建隧道这一步）：不停掉会留下一个
+            // 占着端口的野内核，下次连接直接撞端口。
+            runCatching { MihomoManager.stop() }
             connected = false
             connectedAt = 0L
             connecting = false
@@ -1082,7 +1188,7 @@ object AppController {
         val name = selected ?: return
         try {
             val delay = probeDelay(name, 5000)
-            latencies[name] = NodeLatency(delay, null)
+            latencies[name] = Latency.merge(latencies[name], delay)
             testedNodes.add(name)
             lastTestAt = System.currentTimeMillis()
             healthFailures = 0
@@ -1111,7 +1217,7 @@ object AppController {
         val next = latencies.entries
             .filter { it.key != selected && it.value.avg > 0 }
             .filter { pool == null || pool.contains(it.key) }
-            .minByOrNull { it.value.avg } ?: return false
+            .minByOrNull { it.value.score } ?: return false
         return try {
             MihomoManager.select("GAME", next.key)
             val from = selected
@@ -1357,7 +1463,11 @@ object AppController {
         if (body.has("subscriptionUrl")) prefs.subscriptionUrl = body.optString("subscriptionUrl", prefs.subscriptionUrl)
         if (body.has("githubToken")) prefs.githubToken = body.optString("githubToken", prefs.githubToken)
         if (body.has("testUrl")) prefs.testUrl = body.optString("testUrl", prefs.testUrl)
-        if (body.has("autoInterval")) prefs.autoInterval = maxOf(15, body.optInt("autoInterval", prefs.autoInterval))
+        if (body.has("autoInterval")) {
+            prefs.autoInterval = maxOf(15, body.optInt("autoInterval", prefs.autoInterval))
+            // 间隔改了就按新间隔重建循环（同一个值不会重复开线程）。
+            startAutoLoop()
+        }
         if (body.has("autoSelect")) {
             if (prefs.autoSelect) startAutoLoop() else stopAutoLoop()
         }

@@ -87,3 +87,41 @@ test("当前线路没有可用数据时直接救回来，不等冷却", () => {
   assert.equal(rescue.changed, true);
   assert.equal(rescue.name, "C");
 });
+
+test("高延迟线路上领先不到 20% 就不换，绝对差再多也一样", () => {
+  const selector = new AutoSelector({ margin: 20, confirm: 1 });
+  selector.update([row("A", 400), row("B", 900)]);
+  // 差 30ms 看着够了，其实只改善 7.5%：换一次线要拆掉正在跑的会话，不值得。
+  const held = selector.update([row("A", 400), row("B", 370)]);
+  assert.equal(held.changed, false);
+  assert.equal(held.hold, "not-worth");
+  // 同样 30ms 绝对差，在 100ms 的线路上是 30%：这值得换。
+  const swapped = selector.update([row("A", 100), row("B", 70)]);
+  assert.equal(swapped.changed, true);
+  assert.equal(swapped.name, "B");
+});
+
+test("绝对领先够了但相对领先不够时仍然保持", () => {
+  const selector = new AutoSelector({ margin: 20, confirm: 1 });
+  selector.update([row("A", 120), row("B", 300)]);
+  // 60 → 55 只快 8%，绝对差 5ms 也不够；这条断言锁的是"两个门槛都要过"。
+  const small = selector.update([row("A", 60), row("B", 55)]);
+  assert.equal(small.changed, false);
+  assert.equal(small.hold, "not-worth");
+  // 45ms 时绝对差 15ms 仍不到 20ms，同样不换。
+  const borderline = selector.update([row("A", 60), row("B", 45)]);
+  assert.equal(borderline.changed, false);
+  assert.equal(borderline.hold, "not-worth");
+});
+
+test("刚换走的线路回头时，相对门槛也一起提高", () => {
+  const selector = new AutoSelector({ margin: 20, confirm: 1 });
+  const base = 1_000_000;
+  selector.update([row("A", 60), row("B", 500)], { now: base });
+  assert.equal(selector.update([row("A", 500), row("B", 60)], { now: base + 1000 }).changed, true);
+  // 回到 A（200→150）：绝对差 50ms 已经过了 30ms 的回头门槛，但只快 25%，不到 30%。
+  const held = selector.update([row("A", 150), row("B", 200)], { now: base + 100_000 });
+  assert.equal(held.changed, false);
+  assert.equal(held.hold, "not-worth");
+});
+

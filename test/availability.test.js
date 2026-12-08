@@ -1,4 +1,5 @@
 import test from "node:test";
+import "./setup.mjs";
 import assert from "node:assert/strict";
 import { AcceleratorApp, DEFAULT_SETTINGS, normalizeTestUrl } from "../src/app.js";
 import { BACKUP_TEST_URLS } from "../src/latency.js";

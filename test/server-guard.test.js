@@ -4,7 +4,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { rejectForeignRequest, createServer } from "../src/server.js";
+// 数据目录在模块加载时就定下来了，所以整个文件共用一个临时目录，逐条写入不同的 nodes.json。
+// 必须在 import 之前设好：server.js 会连带加载 app.js，静态 import 会在任何语句之前执行，
+// 那时 XF_DATA_DIR 还没设，app.js 就把数据目录定成了仓库里的 data/——
+// 结果是单测往真实数据目录写 settings.json，而自己写进临时目录的 nodes.json 反而没人读。
+const DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "xf-nodes-"));
+process.env.XF_DATA_DIR = DATA_DIR;
+const { rejectForeignRequest, createServer } = await import("../src/server.js");
+const { AcceleratorApp } = await import("../src/app.js");
 
 const request = (headers) => ({ headers });
 
@@ -29,11 +36,6 @@ test("用 --host 0.0.0.0 在局域网里打开时，IP 形式的 Host 仍然放�
   assert.equal(rejectForeignRequest(request({ host: "192.168.1.5:8787" })), null);
   assert.equal(rejectForeignRequest(request({ host: "192.168.1.5:8787", origin: "http://192.168.1.5:8787" })), null);
 });
-
-// 数据目录在模块加载时就定下来了，所以整个文件共用一个临时目录，逐条写入不同的 nodes.json。
-const DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "xf-nodes-"));
-process.env.XF_DATA_DIR = DATA_DIR;
-const { AcceleratorApp } = await import("../src/app.js");
 
 function startWith(nodesJson) {
   fs.writeFileSync(path.join(DATA_DIR, "nodes.json"), JSON.stringify(nodesJson), "utf8");

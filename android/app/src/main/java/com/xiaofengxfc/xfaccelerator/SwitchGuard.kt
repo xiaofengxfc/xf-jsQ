@@ -10,7 +10,16 @@ package com.xiaofengxfc.xfaccelerator
  * 规则与电脑端 xf-core 的 `SwitchGuard` 同源（那边还多一条"游戏正在跑时保持线路"，
  * 手机端拿不到前台游戏的进程状态，只能靠冷却与连续确认把抖动压下去）。
  */
-class SwitchGuard {
+class SwitchGuard(
+    /**
+     * 同一个候选两次确认之间的最小间隔。
+     *
+     * 默认 45 秒是为 60 秒测速间隔定的：一轮里分批选路（每 16 条一次）不能被当成两轮。
+     * 但手机端间隔可以调到 30 秒，比这个门槛还短——那时两轮永远凑不满确认，
+     * 候选再好也换不过去。所以它跟着实际测速间隔缩放（见 [setConfirmGap]）。
+     */
+    private var confirmGapMs: Long = CONFIRM_GAP_MS,
+) {
     /** 自动换线被暂缓的原因。写进日志，用户才知道不是没测、是故意没换。 */
     enum class Hold(val reason: String) {
         /** 领先幅度不够：换线只会把连接重置一遍。 */
@@ -30,6 +39,15 @@ class SwitchGuard {
     /** 最近被换走的线路（名字 → 时刻）。 */
     private val left = HashMap<String, Long>()
     private var candidate: Candidate? = null
+
+    /**
+     * 按当前测速间隔调整确认门槛：取间隔的 3/4，最多 45 秒、最少 15 秒。
+     * 30 秒间隔 → 22 秒（两轮能确认），60 秒间隔 → 45 秒（和以前一致）。
+     */
+    @Synchronized
+    fun setConfirmGap(intervalMs: Long) {
+        confirmGapMs = (intervalMs * 3 / 4).coerceIn(15_000L, CONFIRM_GAP_MS)
+    }
 
     /** 新连接/断开：冷却与候选都清零。 */
     @Synchronized
@@ -99,7 +117,7 @@ class SwitchGuard {
         val current = candidate
         if (current != null && current.name == name) {
             // 同一次测速里的多次选路（每批一次、轮次结束一次）不算两轮。
-            if (now - current.lastAt >= CONFIRM_GAP_MS) {
+            if (now - current.lastAt >= confirmGapMs) {
                 current.rounds += 1
                 current.lastAt = now
             }

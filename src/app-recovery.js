@@ -1,6 +1,6 @@
 // 连接自愈：心跳检查、换线、救援测速、整体重建、内核退出与网络切换。
 // 从 app.js 拆出来，只保留连接生命周期所需的方法，便于单独阅读和测试。
-import { measureAll } from "./latency.js";
+import { measureAll, mergeLatency } from "./latency.js";
 import { DATA_DIR, SETTINGS_FILE, writeJson } from "./app-store.js";
 import { clearSystemProxy } from "./systemproxy.js";
 
@@ -9,22 +9,13 @@ export const recoveryMethods = {
 recordLatency(name, delay) {
   const previous = this.latencies.get(name) || {};
   const source = this.nodes.find((node) => node.name === name) || previous;
-  this.latencies.set(name, {
-    ...previous,
+  // 单次探测只是又一个样本，并入已有统计；整条覆盖会把上一轮的 jitter 与丢包惩罚抹平。
+  this.latencies.set(name, mergeLatency(previous, delay, {
     name,
     type: source.type,
     server: source.server,
     port: source.port,
-    samples: 1,
-    min: delay,
-    avg: delay,
-    max: delay,
-    jitter: 0,
-    loss: 0,
-    score: delay,
-    entryMs: null,
-    sampledAt: new Date().toISOString(),
-  });
+  }));
   this.testedNodes.add(name);
   this.lastTestAt = new Date().toISOString();
 },
@@ -87,13 +78,15 @@ async rescueByMeasuring(limit = 10) {
     .filter(([name]) => !regionPool || regionPool.has(name))
     .sort((left, right) => left[1].avg - right[1].avg)
     .map(([name]) => name);
-  // 优先用已测过的、且不在此前判定失效名单里的节点；全都不行就退回整表（区服内）。
+  const all = this.nodes.map((node) => node.name).filter((name) => !regionPool || regionPool.has(name));
+  // 优先用已测过、且不在此前判定失效名单里的节点；全都不行就换一批整表里还没试过的。
+  // 以前这里写成 measured 非空就用 measured，结果已知节点全判死后每次救援都反复测同一批
+  // 死节点，表里没测过的大多数永远轮不到，只能整体重建、耗光自愈次数。
+  const alive = all.filter((name) => name !== this.selected && !this.deadNodes.has(name));
   const fresh = measured.filter((name) => !this.deadNodes.has(name));
-  const all = this.nodes
-    .map((node) => node.name)
-    .filter((name) => !regionPool || regionPool.has(name));
-  const pool = fresh.length ? fresh : measured.length ? measured : all;
-  const targets = pool.filter((name) => name !== this.selected).slice(0, limit);
+  const untested = alive.filter((name) => !measured.includes(name));
+  const pool = fresh.length ? fresh : untested.length ? untested : alive;
+  const targets = pool.slice(0, limit);
   if (!targets.length) return false;
   try {
     const picked = this.nodes.filter((node) => targets.includes(node.name));
@@ -163,6 +156,9 @@ async recover(reason) {
       global: this.globalProxy,
       gameId: this.activeGame?.id,
     }) };
+    // 按"现在正在用的线路"重连：建连时记下的那一条可能已经被手动换线或自动选路替换，
+    // 照旧参数重连会把用户刚选的线路悄悄换掉，界面上"已锁定"的线路也对不上。
+    if (this.selected) options.node = this.selected;
     // 线路本身坏了就换一条重建，别按原节点再来一次（那样只会继续失败）。
     if (/线路/.test(String(reason))) {
       options.node = this.pickRecoveryNode() || "";
