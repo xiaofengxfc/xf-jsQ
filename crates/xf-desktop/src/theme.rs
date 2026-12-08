@@ -188,9 +188,9 @@ pub fn pill(ui: &mut Ui, text: &str, fg: Color32, bg: Color32) -> Response {
 /// 带圆点半的状态标签，比纯文字更容易一眼看出连接与否。
 pub fn status_pill(ui: &mut Ui, connected: bool) -> Response {
     let (fg, bg, text) = if connected {
-        (SUCCESS, SUCCESS_SOFT, "加速中")
+        (SUCCESS, SUCCESS_SOFT, "代理中")
     } else {
-        (MUTED, Color32::from_rgb(0xF0, 0xF2, 0xF7), "未加速")
+        (MUTED, Color32::from_rgb(0xF0, 0xF2, 0xF7), "未代理")
     };
     let font = FontId::new(12.0, FontFamily::Proportional);
     let galley = ui.painter().layout_no_wrap(text.to_string(), font, fg);

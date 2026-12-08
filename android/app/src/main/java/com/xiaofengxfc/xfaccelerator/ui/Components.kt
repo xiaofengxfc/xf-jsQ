@@ -86,9 +86,9 @@ fun Pill(text: String, fg: Color, bg: Color, modifier: Modifier = Modifier) {
 @Composable
 fun StatusPill(connected: Boolean, connecting: Boolean = false, modifier: Modifier = Modifier) {
     val text = when {
-        connected -> "加速中"
+        connected -> "代理中"
         connecting -> "连接中"
-        else -> "未加速"
+        else -> "未代理"
     }
     val fg = when {
         connected -> Success
@@ -258,7 +258,7 @@ private fun NavIcon(key: String, tint: Color) {
             join = androidx.compose.ui.graphics.StrokeJoin.Round,
         )
         when (key) {
-            // 加速：外圈 + 中间的闪电。
+            // 代理：外圈 + 中间的闪电。
             "home" -> {
                 drawCircle(color = tint, radius = w * 0.43f, style = stroke)
                 val bolt = androidx.compose.ui.graphics.Path().apply {

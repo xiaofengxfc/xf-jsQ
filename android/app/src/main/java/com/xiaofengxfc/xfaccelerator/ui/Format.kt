@@ -20,6 +20,17 @@ fun formatTotalDuration(ms: Long): String {
     return if (hours > 0) "$hours 小时 $rest 分钟" else "$rest 分钟"
 }
 
+fun formatRate(bytesPerSecond: Long): String {
+    val kb = 1024.0
+    val mb = kb * 1024
+    val value = bytesPerSecond.toDouble()
+    return when {
+        value >= mb -> String.format(Locale.US, "%.1f MB/s", value / mb)
+        value >= kb -> String.format(Locale.US, "%.0f KB/s", value / kb)
+        else -> String.format(Locale.US, "%.0f B/s", value)
+    }
+}
+
 fun formatLatency(value: Int?): String = if (value == null || value <= 0) "--" else "$value ms"
 
 fun formatBytes(value: Long): String {

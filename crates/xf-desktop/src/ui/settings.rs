@@ -27,7 +27,7 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                 );
                 ui.end_row();
 
-                ui.label(RichText::new("加速模式").size(13.0).color(MUTED));
+                ui.label(RichText::new("接管方式").size(13.0).color(MUTED));
                 ui.horizontal(|ui| {
                     for (tun, title, detail) in [
                         (false, "系统代理", "不用管理员权限，浏览器与商店先走"),

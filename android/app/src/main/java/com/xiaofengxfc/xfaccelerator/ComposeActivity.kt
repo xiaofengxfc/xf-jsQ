@@ -45,7 +45,7 @@ import com.xiaofengxfc.xfaccelerator.ui.XfUiState
 import kotlinx.coroutines.delay
 
 /**
- * 应用入口：加速、游戏、节点、设置四页，外加全局的提示条。
+ * 应用入口：代理、游戏、节点、设置四页，外加全局的提示条。
  *
  * 界面只读 [AppController] 的状态、只调它导出的动作；VPN 授权与
  * 前台服务的生命周期仍由平台代码负责。
@@ -98,7 +98,7 @@ class ComposeActivity : ComponentActivity() {
 }
 
 private val navEntries = listOf(
-    NavEntry("home", "加速"),
+    NavEntry("home", "代理"),
     NavEntry("games", "游戏"),
     NavEntry("nodes", "节点"),
     NavEntry("settings", "设置"),
@@ -116,7 +116,7 @@ private fun AppShell(activity: ComponentActivity, connectOnOpen: Boolean) {
         if (result.resultCode == android.app.Activity.RESULT_OK) {
             state.onPermissionGranted()
         } else {
-            state.showMessage("未授权 VPN，无法加速")
+            state.showMessage("未授权 VPN，无法开启代理")
         }
     }
     state.onNeedPermission = { intent -> permissionLauncher.launch(intent) }

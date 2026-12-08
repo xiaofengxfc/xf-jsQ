@@ -70,7 +70,7 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                         RichText::new(if node_count == 0 {
                             "还没有导入订阅".to_string()
                         } else {
-                            "选一种加速模式即可开始".to_string()
+                            "选一种代理模式即可开始".to_string()
                         })
                         .size(19.0)
                         .strong()
@@ -87,7 +87,7 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if connected {
                     let button = egui::Button::new(
-                        RichText::new("停止加速")
+                        RichText::new("停止代理")
                             .size(14.0)
                             .color(egui::Color32::WHITE),
                     )
@@ -107,11 +107,11 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
 
     // ---------------------------------------------------------------- 模式选择
     card(ui, 20.0, |ui| {
-        section_title(ui, "加速模式");
+        section_title(ui, "代理模式");
         ui.add_space(2.0);
         hint(
             ui,
-            "点一下模式就开始加速；已连接时点另一种会切换并重建连接。",
+            "点一下模式就开始代理；已连接时点另一种会切换并重建连接。",
         );
         ui.add_space(14.0);
         let width = (ui.available_width() - 12.0) / 2.0;
@@ -159,11 +159,11 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
             for (index, (value, label)) in [
                 (
                     xf_core::catalog::format_duration(session_ms),
-                    "本次已加速".to_string(),
+                    "本次已代理".to_string(),
                 ),
                 (
                     xf_core::catalog::format_total_duration(total_ms),
-                    "累计加速".to_string(),
+                    "累计代理".to_string(),
                 ),
                 (
                     rate(snapshot.map(|item| item.down_bps).unwrap_or(0)),

@@ -123,7 +123,7 @@ object UpdateManager {
                     if (manual) {
                         AlertDialog.Builder(activity)
                             .setTitle("检查更新失败")
-                            .setMessage(lastError + "\n\n如果仓库是私有的，请到设置里填写只读 GitHub Token；也可以先连接全局加速后重试。")
+                            .setMessage(lastError + "\n\n如果仓库是私有的，请到设置里填写只读 GitHub Token；也可以先开启全局代理后重试。")
                             .setPositiveButton("知道了", null)
                             .show()
                     } else {
@@ -322,7 +322,7 @@ object UpdateManager {
     private fun showDownloadError(activity: Activity, message: String, info: UpdateInfo?) {
         AlertDialog.Builder(activity)
             .setTitle("下载失败")
-            .setMessage(message + "\n\n请检查网络；如果 GitHub 无法直连，请先连接全局加速后重试。")
+            .setMessage(message + "\n\n请检查网络；如果 GitHub 无法直连，请先开启全局代理后重试。")
             .setNegativeButton("取消", null)
             .setPositiveButton("重试") { _, _ ->
                 if (info != null) startDownload(activity, info)

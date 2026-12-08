@@ -881,7 +881,7 @@ object AppController {
             unwatchNetwork()
             // 断开后不再需要后台测速；界面在前台时保留循环继续刷新延迟。
             if (!appVisible) stopAutoLoop()
-            log("加速已断开")
+            log("代理已停止")
         }
     }
 

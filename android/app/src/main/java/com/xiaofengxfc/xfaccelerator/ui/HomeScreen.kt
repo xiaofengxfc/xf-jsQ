@@ -62,13 +62,13 @@ fun HomeScreen(state: XfUiState, onGoGames: () -> Unit) {
     ) {
         item {
             Column {
-                Text("加速", style = MaterialTheme.typography.headlineMedium)
+                Text("代理", style = MaterialTheme.typography.headlineMedium)
                 Spacer(Modifier.height(4.dp))
                 Hint(
                     when {
                         connected -> "连接正常，状态每 1.5 秒刷新"
-                        snapshot?.nodes.isNullOrEmpty() -> "先在设置页导入订阅，再选加速模式"
-                        else -> "选一种加速模式即可开始，规则代理按域名分流"
+                        snapshot?.nodes.isNullOrEmpty() -> "先在设置页导入订阅，再选代理模式"
+                        else -> "选一种代理模式即可开始，规则代理按域名分流"
                     },
                 )
             }
@@ -93,7 +93,7 @@ fun HomeScreen(state: XfUiState, onGoGames: () -> Unit) {
                     text = when {
                         connected -> snapshot?.selected ?: "自动选择中"
                         state.busyLabel != null -> state.busyLabel ?: "正在连接…"
-                        else -> "点下方模式开始加速"
+                        else -> "点下方模式开始代理"
                     },
                     style = MaterialTheme.typography.titleLarge,
                     maxLines = 2,
@@ -116,7 +116,7 @@ fun HomeScreen(state: XfUiState, onGoGames: () -> Unit) {
                         colors = ButtonDefaults.buttonColors(containerColor = Danger),
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier.fillMaxWidth(),
-                    ) { Text("停止加速") }
+                    ) { Text("停止代理") }
                 }
             }
         }
@@ -124,9 +124,9 @@ fun HomeScreen(state: XfUiState, onGoGames: () -> Unit) {
         // ---------------------------------------------------------- 加速模式
         item {
             SectionCard {
-                SectionTitle("加速模式")
+                SectionTitle("代理模式")
                 Spacer(Modifier.height(4.dp))
-                Hint("点一下模式就会开始加速；已连接时点另一个模式会切换并重建连接。")
+                Hint("点一下模式就会开始代理；已连接时点另一个模式会切换并重建连接。")
                 Spacer(Modifier.height(12.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     ModeOption(
@@ -153,7 +153,7 @@ fun HomeScreen(state: XfUiState, onGoGames: () -> Unit) {
         item {
             SectionCard {
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    StatBlock(formatDuration(sessionMs), "本次已加速", Modifier.weight(1f))
+                    StatBlock(formatDuration(sessionMs), "本次已代理", Modifier.weight(1f))
                     Box(
                         Modifier
                             .width(1.dp)
@@ -165,25 +165,26 @@ fun HomeScreen(state: XfUiState, onGoGames: () -> Unit) {
                         "已测速节点",
                         Modifier.weight(1f),
                     )
+                }
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 10.dp)
+                        .height(1.dp)
+                        .background(Border),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    StatBlock(formatRate(state.downRate), "下行", Modifier.weight(1f))
                     Box(
                         Modifier
                             .width(1.dp)
                             .height(38.dp)
                             .background(Border),
                     )
-                    StatBlock(
-                        formatLatency(
-                            snapshot?.nodes
-                                ?.firstOrNull { it.name == snapshot.selected }
-                                ?.latency,
-                        ),
-                        "当前线路延迟",
-                        Modifier.weight(1f),
-                    )
+                    StatBlock(formatRate(state.upRate), "上行", Modifier.weight(1f))
                 }
             }
         }
-
         if (snapshot?.lastError != null) {
             item {
                 SectionCard {

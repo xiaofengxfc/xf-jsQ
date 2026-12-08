@@ -25,7 +25,7 @@ import androidx.core.content.ContextCompat
 class MihomoTileService : TileService() {
     companion object {
         private const val TAG = "XFTile"
-        private const val LABEL = "XF 加速"
+        private const val LABEL = "XF 代理"
         private const val PENDING_TIMEOUT_MS = 3000L
 
         // 磁贴状态完全来自本进程内的 AppController / MihomoManager，不需要额外持久化：
@@ -65,8 +65,8 @@ class MihomoTileService : TileService() {
                     attempt++
                     render()
                     when (state) {
-                        "connected" -> if (action == "connect") toast("加速已开启")
-                        "disconnected" -> if (action == "stop") toast("已停止加速")
+                        "connected" -> if (action == "connect") toast("代理已开启")
+                        "disconnected" -> if (action == "stop") toast("已停止代理")
                         "error" -> if (action == "connect") {
                             toast("连接失败：" + (message ?: "未知原因").replace('\n', ' ').take(30))
                         }
@@ -131,14 +131,14 @@ class MihomoTileService : TileService() {
         }
         val kernelUp = MihomoManager.running
         if (AppController.connected && kernelUp) {
-            toast("正在停止加速服务…")
+            toast("正在停止代理服务…")
             beginPending("stop")
             stopVpnService()
             return
         }
         if (AppController.connected) {
             // 内核已经不在了但状态没清干净：先断开，下一次点击就是干净的重连。
-            toast("正在停止加速服务…")
+            toast("正在停止代理服务…")
             beginPending("stop")
             stopVpnService()
             return
@@ -156,7 +156,7 @@ class MihomoTileService : TileService() {
         }
         // 启动内核要几秒，先立刻告诉用户"正在启动服务"，
         // 不然点完磁贴只有副标题变化，看起来像没响应。
-        toast("正在启动加速服务…")
+        toast("正在启动代理服务…")
         beginPending("connect")
         if (!startVpnService()) {
             pending = null
@@ -277,7 +277,7 @@ class MihomoTileService : TileService() {
                 state = Tile.STATE_ACTIVE
                 // 按区服加速时把区服也写上：磁贴副标题能看出正在加速哪个服。
                 val region = AppController.activeRegion?.name
-                subtitle = "加速中 · " + (if (region != null) region + " · " else "") + (AppController.selected ?: "自动选择")
+                subtitle = "代理中 · " + (if (region != null) region + " · " else "") + (AppController.selected ?: "自动选择")
             }
             interrupted -> {
                 state = Tile.STATE_INACTIVE
@@ -293,7 +293,7 @@ class MihomoTileService : TileService() {
             }
             else -> {
                 state = Tile.STATE_INACTIVE
-                subtitle = "未加速"
+                subtitle = "未代理"
             }
         }
 

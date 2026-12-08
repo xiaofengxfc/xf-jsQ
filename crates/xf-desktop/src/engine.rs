@@ -154,6 +154,44 @@ pub struct Engine {
     proxy_applied: bool,
 }
 
+/// 按连接目标算出内核配置参数。
+///
+/// 抽成纯函数是为了能在单元测试里直接断言三种模式生成的规则，不必真的起内核。
+fn settings_for_target(settings: &Settings, target: &AccelTarget, secret: &str) -> ConfigSettings {
+    let mut config = ConfigSettings::from_settings(settings);
+    config.secret = secret.to_string();
+    match target {
+        AccelTarget::Global => {
+            // 全局代理就是「一条不漏」：把设置里的国内直连也压掉。
+            config.global_proxy = true;
+            config.split_china = false;
+            config.profile = None;
+            config.region_nodes = Vec::new();
+        }
+        AccelTarget::Rule => {
+            // 规则代理：国内域名与 Steam 下载直连，其余走节点。
+            //
+            // 这里不用 `split_china`（它带 `GEOIP,CN,DIRECT`）：那条规则要求内核
+            // 先拿到 GeoIP 数据库，机器上没有 mmdb 时内核会现场下载并卡到启动超时
+            // （`.probe/verify-desktop-modes.ps1` 实测复现过）。域名清单不依赖数据库。
+            config.global_proxy = true;
+            config.split_china = false;
+            config.platform.extra_direct_rules = xf_core::config::cn_direct_rules();
+            config.profile = None;
+            config.region_nodes = Vec::new();
+        }
+        AccelTarget::Game {
+            profile,
+            region_nodes,
+        } => {
+            config.global_proxy = false;
+            config.profile = profile.clone();
+            config.region_nodes = region_nodes.clone();
+        }
+    }
+    config
+}
+
 pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -297,19 +335,6 @@ impl Engine {
         self.connect_scoped(tunnel, target).await
     }
 
-    /// 兼容旧调用：`global=false` 表示只按游戏分流（没有指定游戏时不分流任何流量）。
-    pub async fn connect(&mut self, tunnel: TunnelMode, global: bool) -> Result<(), String> {
-        let target = if global {
-            AccelTarget::Global
-        } else {
-            AccelTarget::Game {
-                profile: None,
-                region_nodes: Vec::new(),
-            }
-        };
-        self.connect_scoped(tunnel, target).await
-    }
-
     /// 连上：挑空闲端口 → 写配置 → 清残留 → 拉起内核 → 等接口就绪 → 测速选路。
     pub async fn connect_scoped(
         &mut self,
@@ -326,32 +351,7 @@ impl Engine {
         }
         let exe = self.core_exe()?;
         self.mode = tunnel;
-        let mut config_settings = ConfigSettings::from_settings(&self.settings);
-        config_settings.secret = self.secret.clone();
-        match &target {
-            AccelTarget::Global => {
-                // 全局代理就是「一条不漏」：把设置里的国内直连也压掉。
-                config_settings.global_proxy = true;
-                config_settings.split_china = false;
-                config_settings.profile = None;
-                config_settings.region_nodes = Vec::new();
-            }
-            AccelTarget::Rule => {
-                // 规则代理：国内地址 / Steam 下载直连，其余走节点。
-                config_settings.global_proxy = true;
-                config_settings.split_china = true;
-                config_settings.profile = None;
-                config_settings.region_nodes = Vec::new();
-            }
-            AccelTarget::Game {
-                profile,
-                region_nodes,
-            } => {
-                config_settings.global_proxy = false;
-                config_settings.profile = profile.clone();
-                config_settings.region_nodes = region_nodes.clone();
-            }
-        }
+        let mut config_settings = settings_for_target(&self.settings, &target, &self.secret);
         // 端口被占（常见于上次异常退出留下的内核）时自动换端口，
         // 拦住用户只会让"系统代理/加速"看起来彻底不可用。
         config_settings.mixed_port =
@@ -1028,7 +1028,7 @@ impl Engine {
         self.shared.end_test();
         self.shared.clear_traffic();
         self.traffic_totals = None;
-        self.push_log("info", "已断开");
+        self.push_log("info", "已停止代理");
         Ok(())
     }
 
@@ -1068,4 +1068,67 @@ pub enum HealthOutcome {
     Failed,
     /// 连续失败到阈值，该重建连接了。
     NeedsRecovery,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xf_core::config::build_rules;
+
+    fn base_settings() -> Settings {
+        Settings::parse("{}")
+    }
+
+    /// 全局代理：除私网与直连例外外全部走节点，不做国内分流。
+    #[test]
+    fn global_target_routes_everything_through_the_node() {
+        let config = settings_for_target(&base_settings(), &AccelTarget::Global, "s3cret");
+        let rules = build_rules(&config);
+        assert_eq!(rules.last().map(String::as_str), Some("MATCH,GAME"));
+        assert!(
+            !rules.iter().any(|rule| rule.starts_with("GEOIP,CN")),
+            "全局代理不该带国内直连规则: {rules:?}"
+        );
+    }
+
+    /// 规则代理：国内地址直连，其余走节点。
+    #[test]
+    fn rule_target_directs_domestic_traffic() {
+        let config = settings_for_target(&base_settings(), &AccelTarget::Rule, "s3cret");
+        let rules = build_rules(&config);
+        assert!(
+            rules.iter().any(|rule| rule == "DOMAIN-SUFFIX,cn,DIRECT"),
+            "规则代理缺少国内直连: {rules:?}"
+        );
+        assert!(
+            !rules.iter().any(|rule| rule.starts_with("GEOIP,CN")),
+            "规则代理不该依赖 GeoIP 数据库: {rules:?}"
+        );
+        assert_eq!(rules.last().map(String::as_str), Some("MATCH,GAME"));
+    }
+
+    /// 单游戏：只放行这款游戏的进程与域名，其余直连。
+    #[test]
+    fn game_target_only_routes_the_selected_game() {
+        let target = AccelTarget::Game {
+            profile: Some(GameProfile {
+                id: "cs2".to_string(),
+                name: "CS2".to_string(),
+                processes: vec!["cs2.exe".to_string()],
+                dirs: Vec::new(),
+                domains: vec!["steampowered.com".to_string()],
+            }),
+            region_nodes: vec!["香港 01".to_string()],
+        };
+        let config = settings_for_target(&base_settings(), &target, "s3cret");
+        let rules = build_rules(&config);
+        assert!(
+            rules.iter().any(|rule| rule == "PROCESS-NAME,cs2.exe,GAME"),
+            "游戏模式缺少进程规则: {rules:?}"
+        );
+        assert!(rules
+            .iter()
+            .any(|rule| rule == "DOMAIN-SUFFIX,steampowered.com,GAME"));
+        assert_eq!(rules.last().map(String::as_str), Some("MATCH,DIRECT"));
+    }
 }

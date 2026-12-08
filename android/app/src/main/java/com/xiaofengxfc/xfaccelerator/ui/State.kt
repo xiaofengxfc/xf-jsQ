@@ -51,11 +51,13 @@ data class StatusSnapshot(
     val interval: Int,
     val testUrl: String,
     val mixedPort: Int,
+    val download: Long,
+    val upload: Long,
     val coreVersion: String,
     val logs: List<LogRow>,
 ) {
     val scopeGlobal: Boolean get() = scope != "game"
-    val scopeLabel: String get() = if (scopeGlobal) "全局加速" else "单游戏加速"
+    val scopeLabel: String get() = if (scopeGlobal) "全局代理" else "游戏代理"
 }
 
 data class GameItem(
@@ -157,6 +159,8 @@ fun readStatus(): StatusSnapshot {
         interval = settings?.optInt("autoInterval", 60) ?: 60,
         testUrl = settings?.optString("testUrl").orEmpty(),
         mixedPort = settings?.optInt("mixedPort", 7890) ?: 7890,
+        download = status.optJSONObject("stats")?.optLong("download", 0L) ?: 0L,
+        upload = status.optJSONObject("stats")?.optLong("upload", 0L) ?: 0L,
         coreVersion = core?.optString("version").orEmpty(),
         logs = parseLogs(status.optJSONArray("logs")),
     )
@@ -240,6 +244,15 @@ class XfUiState(
     var busyLabel by mutableStateOf<String?>(null)
         private set
 
+    /// 上下行速率（字节/秒）：用两次轮询的累计字节差算，和电脑端首页同一个口径。
+    var downRate by mutableStateOf(0L)
+        private set
+    var upRate by mutableStateOf(0L)
+        private set
+    private var lastSampleAt = 0L
+    private var lastDownload = 0L
+    private var lastUpload = 0L
+
     private var pendingScope: String = "global"
 
     fun clearMessage() {
@@ -254,10 +267,33 @@ class XfUiState(
         scope.launch {
             while (isActive) {
                 runCatching { withContext(Dispatchers.IO) { readStatus() } }
-                    .onSuccess { snapshot = it }
+                    .onSuccess {
+                        snapshot = it
+                        sampleRates(it)
+                    }
                 delay(1500)
             }
         }
+    }
+
+    /// 累计字节数两次采样相减就是当前速率；断开时清零，别停在断网前的数字上。
+    private fun sampleRates(status: StatusSnapshot) {
+        val now = System.currentTimeMillis()
+        if (!status.connected) {
+            downRate = 0L
+            upRate = 0L
+            lastSampleAt = 0L
+            return
+        }
+        val previousAt = lastSampleAt
+        if (previousAt > 0 && now > previousAt) {
+            val seconds = (now - previousAt).toFloat() / 1000f
+            downRate = ((status.download - lastDownload).coerceAtLeast(0L) / seconds).toLong()
+            upRate = ((status.upload - lastUpload).coerceAtLeast(0L) / seconds).toLong()
+        }
+        lastSampleAt = now
+        lastDownload = status.download
+        lastUpload = status.upload
     }
 
     fun refreshGames(force: Boolean = false) {
@@ -342,7 +378,7 @@ class XfUiState(
                     .putExtra(MihomoVpnService.EXTRA_SCOPE, scopeName),
             )
             message = "正在连接…"
-        }.onFailure { message = "无法启动加速服务：${it.message}" }
+        }.onFailure { message = "无法启动代理服务：${it.message}" }
     }
 
     fun disconnect() {
@@ -357,7 +393,7 @@ class XfUiState(
                 }
             }.onFailure { message = "断开失败：${it.message}" }
             busyLabel = null
-            message = "已断开加速"
+            message = "已停止代理"
         }
     }
 

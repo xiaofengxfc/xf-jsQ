@@ -114,9 +114,9 @@ pub struct TrayModel {
 /// 就是这里。旧版也是这个做法（`trayLabel`）。
 pub fn tray_model(connected: bool, node: Option<&str>, elevated: bool) -> TrayModel {
     let tooltip = match (connected, node) {
-        (true, Some(name)) if !name.is_empty() => format!("XF Accelerator · 加速中 · {name}"),
-        (true, _) => "XF Accelerator · 加速中".to_string(),
-        (false, _) => "XF Accelerator · 未加速".to_string(),
+        (true, Some(name)) if !name.is_empty() => format!("XF Accelerator · 代理中 · {name}"),
+        (true, _) => "XF Accelerator · 代理中".to_string(),
+        (false, _) => "XF Accelerator · 未代理".to_string(),
     };
     TrayModel {
         tooltip,
@@ -129,7 +129,7 @@ impl Tray {
     pub fn new() -> Option<Self> {
         let menu = Menu::new();
         let show_item = MenuItem::new("显示窗口", true, None);
-        let disconnect_item = MenuItem::new("断开加速", false, None);
+        let disconnect_item = MenuItem::new("停止代理", false, None);
         let quit_item = MenuItem::new("退出", true, None);
         let elevate_item = MenuItem::new("以管理员重启（TUN 需要）", true, None);
         menu.append(&show_item).ok()?;
@@ -152,7 +152,7 @@ impl Tray {
         })
     }
 
-    /// 按连接状态启用/禁用「断开加速」，并更新提示文案。
+    /// 按连接状态启用/禁用「停止代理」，并更新提示文案。
     pub fn sync(&mut self, connected: bool, node: Option<&str>) {
         if self.connected == connected {
             return;
@@ -192,14 +192,14 @@ mod tests {
     fn tooltip_names_the_current_line() {
         // 窗口收进托盘后，用户唯一能看到"走哪条线"的地方就是提示文案。
         let model = tray_model(true, Some("日本东京 02"), false);
-        assert_eq!(model.tooltip, "XF Accelerator · 加速中 · 日本东京 02");
+        assert_eq!(model.tooltip, "XF Accelerator · 代理中 · 日本东京 02");
         assert!(model.disconnect_enabled);
     }
 
     #[test]
     fn idle_state_disables_disconnect() {
         let model = tray_model(false, None, false);
-        assert_eq!(model.tooltip, "XF Accelerator · 未加速");
+        assert_eq!(model.tooltip, "XF Accelerator · 未代理");
         assert!(!model.disconnect_enabled, "没连接时断开菜单应置灰");
     }
 
@@ -214,6 +214,6 @@ mod tests {
     #[test]
     fn connected_without_a_node_still_shows_accelerating() {
         let model = tray_model(true, Some(""), false);
-        assert_eq!(model.tooltip, "XF Accelerator · 加速中");
+        assert_eq!(model.tooltip, "XF Accelerator · 代理中");
     }
 }

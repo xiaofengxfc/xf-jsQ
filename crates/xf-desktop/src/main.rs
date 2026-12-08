@@ -13,7 +13,7 @@ mod theme;
 mod tray;
 mod ui;
 
-use engine::{Engine, HealthOutcome};
+use engine::{AccelTarget, Engine, HealthOutcome};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -24,6 +24,7 @@ struct Options {
     data_dir: Option<PathBuf>,
     tunnel: TunnelMode,
     global: bool,
+    rule: bool,
     measure: bool,
     run_seconds: Option<u64>,
     ui: bool,
@@ -41,6 +42,7 @@ fn parse_args() -> Options {
         data_dir: None,
         tunnel: TunnelMode::System,
         global: false,
+        rule: false,
         measure: true,
         run_seconds: None,
         ui: false,
@@ -63,6 +65,7 @@ fn parse_args() -> Options {
             "--tunnel" => options.tunnel = TunnelMode::Tun,
             "--system" => options.tunnel = TunnelMode::System,
             "--global" => options.global = true,
+            "--rule" => options.rule = true,
             "--no-measure" => options.measure = false,
             "--ui" => options.ui = true,
             "--run" => {
@@ -168,7 +171,8 @@ async fn main() {
              \n  --ui              打开图形界面\n\
              \n  --system         系统代理模式（默认）\n\
              \n  --tunnel         TUN 模式（需要管理员权限）\n\
-             \n  --global         全局代理，而不是只加速选中的游戏\n\
+             \n  --global         全局代理（所有流量走节点）\n\
+             \n  --rule           规则代理（国内地址直连，其余走节点）\n\
              \n  --data-dir <目录> 指定数据目录（默认 %APPDATA%\\xf-accelerator）\n\
              \n  --run <秒>        连上后跑常驻循环若干秒（心跳与自动测速）\n\
              \n  --select <节点名> 连上后切换到指定节点\n\
@@ -338,7 +342,18 @@ async fn run_headless(options: Options) {
         std::process::exit(2);
     }
 
-    if let Err(error) = engine.connect(options.tunnel, options.global).await {
+    let target = if options.global {
+        AccelTarget::Global
+    } else if options.rule {
+        AccelTarget::Rule
+    } else {
+        AccelTarget::Game {
+            profile: None,
+            region_nodes: Vec::new(),
+        }
+    };
+    println!("模式: {}", target.label());
+    if let Err(error) = engine.connect_scoped(options.tunnel, target).await {
         eprintln!("建连失败: {error}");
         for line in engine.logs.iter().rev().take(8).rev() {
             eprintln!("  [{}] {}", line.level, line.line);
@@ -412,7 +427,7 @@ async fn run_headless(options: Options) {
         eprintln!("断开失败: {error}");
     }
     println!(
-        "已断开，累计时长 {}（本次已结算）",
+        "已停止代理，累计时长 {}（本次已结算）",
         xf_core::catalog::format_total_duration(engine.usage().total_ms)
     );
     println!("--- 日志 ---");

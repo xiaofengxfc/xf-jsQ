@@ -68,7 +68,7 @@ class MihomoVpnService : VpnService() {
             if (manager.getNotificationChannel(CHANNEL_ID) == null) {
                 manager.createNotificationChannel(
                     NotificationChannel(CHANNEL_ID, getString(R.string.vpn_notification_channel), NotificationManager.IMPORTANCE_LOW).apply {
-                        description = "显示加速连接状态"
+                        description = "显示代理连接状态"
                         setShowBadge(false)
                     }
                 )
@@ -102,13 +102,13 @@ class MihomoVpnService : VpnService() {
     }
 
     private fun notificationText(node: String?): String {
-        return (scopeText.ifBlank { "加速中" }) + " · " + (node ?: "自动选择")
+        return (scopeText.ifBlank { "代理中" }) + " · " + (node ?: "自动选择")
     }
 
     private fun scopeLabel(scope: String): String {
         val region = AppController.activeRegion
         if (scope == "rule") return "规则代理"
-        if (scope != "game") return "全局加速"
+        if (scope != "game") return "全局代理"
         val base = "仅加速 " + GameScanner.selected(this, AppController.prefs).size + " 个游戏"
         // 通知栏写上区服：从控制中心就能看出现在加速的是亚服还是美服。
         return if (region != null) base + " · " + region.name else base
@@ -140,7 +140,7 @@ class MihomoVpnService : VpnService() {
         if (started) {
             // 同范围重复启动直接忽略；换范围（全局 ↔ 规则 ↔ 单游戏）就先停掉再按新范围重建。
             if (scope == activeScope) return START_NOT_STICKY
-            AppController.log("切换加速模式: " + scopeLabel(activeScope) + " → " + scopeLabel(scope))
+            AppController.log("切换代理模式: " + scopeLabel(activeScope) + " → " + scopeLabel(scope))
             // 隧道会短暂消失：告诉健康检查别把这当成掉线。
             AppController.restarting = true
             stopVpn(silent = true)
@@ -184,7 +184,7 @@ class MihomoVpnService : VpnService() {
                 // detachFd 把 TUN fd 的所有权直接交给 mihomo，避免 ParcelFileDescriptor 生命周期干扰。
                 val tunFd = iface.detachFd()
                 vpnInterface = ParcelFileDescriptor.adoptFd(tunFd)
-                notifyState("connecting", "正在启动加速内核…")
+                notifyState("connecting", "正在启动代理内核…")
                 AppController.connectVpn(tunFd, scope)
                 scopeText = scopeLabel(scope)
                 notifyState("connected", notificationText(AppController.selected))
@@ -210,7 +210,7 @@ class MihomoVpnService : VpnService() {
      */
     private fun applyScope(builder: Builder, scope: String) {
         if (scope != "game") {
-            AppController.log("加速范围: " + if (scope == "rule") "规则" else "全局")
+            AppController.log("代理范围: " + if (scope == "rule") "规则" else "全局")
             excludeSelf(builder)
             return
         }
@@ -219,11 +219,11 @@ class MihomoVpnService : VpnService() {
         val games = selectedIds.mapNotNull { id -> GameLibrary.packageFor(this, id) }
         if (games.isEmpty()) {
             // 没勾选或勾选的游戏都没装时，退化成全局加速，而不是让连接直接失败。
-            AppController.log("没有可加速的游戏，本次按全局加速连接", "info")
+            AppController.log("没有可加速的游戏，本次按全局代理连接", "info")
             excludeSelf(builder)
             return
         }
-        AppController.log("加速范围: 仅选中的游戏（" + games.size + " 个）")
+        AppController.log("代理范围: 仅选中的游戏（" + games.size + " 个）")
         var added = 0
         for (pkg in games) {
             try {
@@ -235,7 +235,7 @@ class MihomoVpnService : VpnService() {
         }
         if (added == 0) {
             // 一个都没加进去时 VPN 会变成"全部应用"，和用户预期相反，必须留痕。
-            AppController.log("所有游戏包都没能加入 VPN，本次按全局加速连接", "error")
+            AppController.log("所有游戏包都没能加入 VPN，本次按全局代理连接", "error")
         }
     }
 
@@ -258,7 +258,7 @@ class MihomoVpnService : VpnService() {
         activeScope = ""
         lastNotificationText = ""
         if (instance === this) instance = null
-        if (!silent) notifyState("disconnected", "已断开")
+        if (!silent) notifyState("disconnected", "已停止代理")
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
         Thread {

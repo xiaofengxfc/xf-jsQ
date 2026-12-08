@@ -54,7 +54,7 @@ impl Page {
 
     pub fn label(self) -> &'static str {
         match self {
-            Page::Home => "首页",
+            Page::Home => "代理",
             Page::Library => "游戏库",
             Page::Nodes => "节点",
             Page::Subscriptions => "订阅",
@@ -839,7 +839,7 @@ impl XfApp {
                     if connected {
                         let width = ui.available_width();
                         let button = egui::Button::new(
-                            RichText::new("断开加速")
+                            RichText::new("停止代理")
                                 .size(13.5)
                                 .color(egui::Color32::WHITE),
                         )
@@ -851,7 +851,7 @@ impl XfApp {
                             self.disconnect();
                         }
                     } else {
-                        hint(ui, "在加速页选一种模式即可开始");
+                        hint(ui, "在代理页选一种模式即可开始");
                     }
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
@@ -884,7 +884,7 @@ impl XfApp {
     fn header(&mut self, ui: &mut egui::Ui) {
         let (title, subtitle) = match self.page {
             Page::Home => (
-                "加速",
+                "代理",
                 if self
                     .snapshot
                     .as_ref()
@@ -893,7 +893,7 @@ impl XfApp {
                 {
                     "连接正常，实时状态每 5 秒刷新"
                 } else {
-                    "点下面的加速模式即可开始；游戏库可以按区服单独加速"
+                    "点下面的代理模式即可开始；游戏库可以按区服单独加速"
                 },
             ),
             Page::Library => ("游戏库", "只显示本机已安装的游戏，选中后可单独加速"),
