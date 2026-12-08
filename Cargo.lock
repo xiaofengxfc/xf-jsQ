@@ -1865,6 +1865,7 @@ dependencies = [
  "bytemuck",
  "byteorder",
  "color_quant",
+ "jpeg-decoder",
  "num-traits",
  "png 0.17.16",
 ]
@@ -1946,6 +1947,12 @@ dependencies = [
  "getrandom",
  "libc",
 ]
+
+[[package]]
+name = "jpeg-decoder"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "00810f1d8b74be64b13dbf3db89ac67740615d6c891f0e7b6179326533011a07"
 
 [[package]]
 name = "js-sys"
@@ -4763,6 +4770,7 @@ name = "xf-desktop"
 version = "0.8.2"
 dependencies = [
  "eframe",
+ "image",
  "png 0.18.1",
  "serde_json",
  "tokio",
