@@ -100,7 +100,7 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui) {
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(&name).size(14.0).strong().color(TEXT));
+                                ui.label(bold(&name, 14.0, TEXT));
                                 pill(
                                     ui,
                                     &if format.is_empty() {

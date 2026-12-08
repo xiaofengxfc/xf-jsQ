@@ -6,6 +6,8 @@ use eframe::egui;
 use egui::RichText;
 
 pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
+    let page_height = ui.available_height();
+    let page_top = ui.cursor().top();
     let Some(snapshot) = snapshot else {
         card(ui, 20.0, |ui| {
             empty_state(ui, "正在读取引擎状态…", "第一次启动需要几百毫秒")
@@ -88,18 +90,27 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
             } else {
                 snapshot.tested as f32 / snapshot.total as f32
             };
-            ui.add(egui::ProgressBar::new(fraction).desired_width(ui.available_width()));
+            ui.add(
+                egui::ProgressBar::new(fraction)
+                    .desired_width(ui.available_width())
+                    .desired_height(6.0)
+                    .fill(PRIMARY)
+                    .rounding(egui::Rounding::same(3.0)),
+            );
         }
     });
 
     ui.add_space(12.0);
 
     card(ui, 10.0, |ui| {
-        let height = (ui.available_height() - 20.0).max(240.0);
+        // 页面内容在 ScrollArea 里，`available_height()` 给的是整个视口，
+        // 这里要的是「扣掉工具栏之后剩下的」，否则列表卡片会把整页顶出滚动条。
+        let height = (page_height - (ui.cursor().top() - page_top) - 20.0).max(240.0);
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .max_height(height)
             .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
                 if rows.is_empty() {
                     empty_state(ui, "没有匹配的节点", "换个关键词，或先导入订阅");
                 }
@@ -116,7 +127,7 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                             egui::Color32::TRANSPARENT
                         })
                         .rounding(egui::Rounding::same(10.0))
-                        .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+                        .inner_margin(egui::Margin::symmetric(10.0, 6.0))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
@@ -124,11 +135,19 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                                     Some(value) if value < 100.0 => (SUCCESS, SUCCESS_SOFT),
                                     Some(value) if value < 200.0 => (WARN, WARN_SOFT),
                                     Some(_) => (DANGER, DANGER_SOFT),
-                                    None => (FAINT, SURFACE_SOFT),
+                                    None => (MUTED, SURFACE_SOFT),
                                 };
-                                pill(ui, &xf_core::catalog::format_latency(row.latency), fg, bg);
-                                ui.add_space(2.0);
+                                // 定宽：延迟数字长短不一，不定宽整列就跟着抖。
+                                pill_fixed(
+                                    ui,
+                                    &xf_core::catalog::format_latency(row.latency),
+                                    fg,
+                                    bg,
+                                    64.0,
+                                );
+                                ui.add_space(4.0);
                                 ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 3.0;
                                     ui.label(
                                         RichText::new(truncate(&row.name, 42))
                                             .size(13.0)
@@ -145,7 +164,7 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                                             row.kind,
                                             row.server
                                         ))
-                                        .size(11.0)
+                                        .size(11.5)
                                         .color(FAINT),
                                     );
                                 });
@@ -164,10 +183,14 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                             });
                         })
                         .response;
-                    if response.interact(egui::Sense::click()).clicked() && !current {
+                    if response
+                        .interact(egui::Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                        && !current
+                    {
                         app.choose_node(Some(row.name.clone()));
                     }
-                    ui.add_space(2.0);
                 }
             });
     });

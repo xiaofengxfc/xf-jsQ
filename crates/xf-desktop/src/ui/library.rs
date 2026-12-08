@@ -69,22 +69,14 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                             },
                         );
                         ui.allocate_ui_with_layout(
-                            egui::Vec2::new(172.0, 22.0),
+                            egui::Vec2::new(172.0, 26.0),
                             egui::Layout::right_to_left(egui::Align::Center),
                             |ui| {
+                                toggle_chip(ui, "只看已装", &mut app.installed_only);
+                                ui.add_space(6.0);
                                 if link_button(ui, "刷新", PRIMARY).clicked() {
                                     app.detect_pending = true;
                                     app.spawn_detect();
-                                }
-                                let mut only = app.installed_only;
-                                if ui
-                                    .add(egui::Checkbox::new(
-                                        &mut only,
-                                        RichText::new("只看已装").size(12.0),
-                                    ))
-                                    .changed()
-                                {
-                                    app.installed_only = only;
                                 }
                             },
                         );
@@ -209,12 +201,14 @@ fn show_stage(
     let plan = regions::region_plan(region.as_ref(), &node_names);
 
     card(ui, 22.0, |ui| {
+        // 左栏的高度是固定的，右侧舞台跟着撑满，两块卡片底部才不会一高一低。
+        ui.set_min_height(ui.available_height());
         ui.horizontal(|ui| {
             letter_tile(ui, &game.name, &game.short, 64.0);
             ui.add_space(6.0);
             ui.vertical(|ui| {
-                ui.label(RichText::new(&game.name).size(21.0).strong().color(TEXT));
-                ui.add_space(3.0);
+                ui.label(bold(&game.name, 21.0, TEXT));
+                ui.add_space(5.0);
                 ui.horizontal(|ui| {
                     pill(ui, &game.category, MUTED, SURFACE_SOFT);
                     if game.installed {
@@ -285,15 +279,20 @@ fn show_stage(
             }
         }
 
-        ui.add_space(18.0);
-        divider(ui);
-        ui.add_space(6.0);
-
         let can_accelerate = !node_names.is_empty() && plan.mode != regions::PlanMode::Direct;
         let accelerating_this = connected
             && snapshot
                 .map(|item| !item.scope_global && item.target_label.contains(&game.name))
                 .unwrap_or(false);
+
+        // 卡片撑满左栏高度，操作区贴到卡片底部：否则按钮下面留一大片空白，像没排完版。
+        // reserve 是分隔线 + 按钮行 + 竖向间距的实测高度，「停止加速」出现时再多一行。
+        let reserve = if accelerating_this { 136.0 } else { 82.0 };
+        let rest = (ui.available_height() - reserve).max(0.0);
+        ui.add_space(rest);
+        divider(ui);
+        ui.add_space(6.0);
+
         ui.horizontal(|ui| {
             let label = if accelerating_this {
                 "已在此游戏加速"

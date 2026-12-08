@@ -6,6 +6,7 @@
 //! 状态读取刻意用 `try_lock`：常驻循环会长时间持有引擎锁跑测速，
 //! 界面抢不到锁时继续显示上一帧的快照，而不是把窗口卡住或显示成空状态。
 
+mod capture;
 mod home;
 mod library;
 mod logs;
@@ -174,6 +175,9 @@ pub struct XfApp {
     /// 更新检查。
     pub update_busy: Arc<AtomicBool>,
 
+    /// 开发者自检：逐页截图（`--capture <目录>`）。
+    capture: Option<capture::Capture>,
+
     tray: Option<Tray>,
 }
 
@@ -221,6 +225,7 @@ impl XfApp {
             op_busy: Arc::new(AtomicBool::new(false)),
             sub_busy: Arc::new(AtomicBool::new(false)),
             update_busy: Arc::new(AtomicBool::new(false)),
+            capture: None,
 
             tray,
         };
@@ -305,8 +310,14 @@ impl XfApp {
     }
 
     pub fn install_fonts(&self, ctx: &egui::Context) {
-        crate::ui::install_cjk_font(ctx);
+        theme::install_fonts(ctx);
         theme::apply(ctx);
+    }
+
+    /// 界面自检：逐页截图到目录，截完自动关窗口。
+    pub fn start_capture(&mut self, dir: PathBuf) {
+        std::fs::create_dir_all(&dir).ok();
+        self.capture = Some(capture::Capture::new(dir));
     }
 
     // ------------------------------------------------------------ 后台任务
@@ -760,7 +771,7 @@ impl XfApp {
 
     fn sidebar(&mut self, ctx: &egui::Context) {
         egui::SidePanel::left("nav")
-            .exact_width(216.0)
+            .exact_width(214.0)
             .resizable(false)
             .frame(
                 egui::Frame::none()
@@ -779,20 +790,15 @@ impl XfApp {
                         rect.center(),
                         Align2::CENTER_CENTER,
                         "XF",
-                        egui::FontId::new(13.0, egui::FontFamily::Proportional),
+                        egui::FontId::new(13.0, bold_family()),
                         egui::Color32::WHITE,
                     );
                     ui.add_space(2.0);
                     ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new("XF Accelerator")
-                                .size(14.0)
-                                .strong()
-                                .color(TEXT),
-                        );
+                        ui.label(bold("XF Accelerator", 13.5, TEXT));
                         ui.label(
                             RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
-                                .size(11.0)
+                                .size(10.5)
                                 .color(FAINT),
                         );
                     });
@@ -818,7 +824,6 @@ impl XfApp {
                     {
                         goto = Some(page);
                     }
-                    ui.add_space(2.0);
                 }
                 if let Some(page) = goto {
                     self.page = page;
@@ -900,7 +905,8 @@ impl XfApp {
         };
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
-                ui.label(RichText::new(title).size(22.0).strong().color(TEXT));
+                ui.label(bold(title, 21.0, TEXT));
+                ui.add_space(3.0);
                 ui.label(RichText::new(subtitle).size(12.5).color(MUTED));
             });
             if self.page == Page::Home {
@@ -940,38 +946,38 @@ pub fn notify_call(text: impl Into<String>, error: bool) {
 static TOASTS: std::sync::Mutex<Vec<(String, bool)>> = std::sync::Mutex::new(Vec::new());
 static UPDATE_SINK: std::sync::Mutex<Option<UpdateState>> = std::sync::Mutex::new(None);
 
-/// 常见中文字体，按优先级尝试（ttf 优先：egui 的字体加载器不认 ttc 字体集合）。
-const CJK_FONTS: [&str; 3] = [
-    "C:\\Windows\\Fonts\\simhei.ttf",
-    "C:\\Windows\\Fonts\\msyhl.ttc",
-    "C:\\Windows\\Fonts\\msyh.ttc",
-];
-
-pub fn install_cjk_font(ctx: &egui::Context) {
-    for path in CJK_FONTS {
-        let Ok(bytes) = std::fs::read(path) else {
-            continue;
-        };
-        let mut fonts = egui::FontDefinitions::default();
-        fonts
-            .font_data
-            .insert("cjk".to_owned(), egui::FontData::from_owned(bytes));
-        // Proportional 与 Monospace 都要装：日志用的是等宽字体，只装前者会显示成方块。
-        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-            fonts
-                .families
-                .entry(family)
-                .or_default()
-                .insert(0, "cjk".to_owned());
-        }
-        ctx.set_fonts(fonts);
-        return;
-    }
-}
-
 impl eframe::App for XfApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         ctx.request_repaint_after(Duration::from_millis(500));
+
+        // 自检截图：上一帧请求的图在这里落盘，然后换下一页。
+        if self.capture.is_some() {
+            let shot = ctx.input(|input| {
+                input.events.iter().find_map(|event| match event {
+                    egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                    _ => None,
+                })
+            });
+            if let Some(image) = shot {
+                let done = self
+                    .capture
+                    .as_mut()
+                    .map(|capture| capture.take(&image))
+                    .unwrap_or(false);
+                if done {
+                    if let Some(dir) = self
+                        .capture
+                        .as_ref()
+                        .map(|capture| capture.dir().to_path_buf())
+                    {
+                        println!("界面截图已保存到 {}", dir.display());
+                    }
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    return;
+                }
+            }
+            ctx.request_repaint();
+        }
 
         if self.tray.is_some() && ctx.input(|input| input.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -1003,6 +1009,17 @@ impl eframe::App for XfApp {
         self.drain_async_results();
         self.take_snapshot();
 
+        // 本机游戏还在扫描时先别截：游戏库页会停在占位态。
+        let mut shot_page = false;
+        if self.snapshot.is_some() && !self.detect_pending {
+            if let Some(page) = self.capture.as_mut().and_then(|capture| capture.page()) {
+                self.page = page;
+                shot_page = true;
+            }
+        } else if self.capture.is_some() {
+            ctx.request_repaint();
+        }
+
         if let (Some(tray), Some(snapshot)) = (self.tray.as_mut(), self.snapshot.as_ref()) {
             tray.sync(snapshot.connected, snapshot.selected.as_deref());
         }
@@ -1013,22 +1030,40 @@ impl eframe::App for XfApp {
             .frame(
                 egui::Frame::none()
                     .fill(BG)
-                    .inner_margin(egui::Margin::symmetric(24.0, 20.0)),
+                    .inner_margin(egui::Margin::symmetric(26.0, 20.0)),
             )
             .show(ctx, |ui| {
-                self.header(ui);
-                let snapshot = self.snapshot.clone();
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| match self.page {
-                        Page::Home => home::show(self, ui, snapshot.as_ref()),
-                        Page::Library => library::show(self, ui, snapshot.as_ref()),
-                        Page::Nodes => nodes::show(self, ui, snapshot.as_ref()),
-                        Page::Subscriptions => subscriptions::show(self, ui),
-                        Page::Settings => settings::show(self, ui, snapshot.as_ref()),
-                        Page::Logs => logs::show(self, ui, snapshot.as_ref()),
+                // 窗口拉宽时正文按列居中，不让卡片跟着拉成一条长带。
+                let available = ui.available_width();
+                let column = available.min(CONTENT_MAX_WIDTH);
+                let pad = ((available - column) / 2.0).max(0.0);
+                ui.horizontal_top(|ui| {
+                    ui.add_space(pad);
+                    ui.vertical(|ui| {
+                        ui.set_width(column);
+                        self.header(ui);
+                        let snapshot = self.snapshot.clone();
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| match self.page {
+                                Page::Home => home::show(self, ui, snapshot.as_ref()),
+                                Page::Library => library::show(self, ui, snapshot.as_ref()),
+                                Page::Nodes => nodes::show(self, ui, snapshot.as_ref()),
+                                Page::Subscriptions => subscriptions::show(self, ui),
+                                Page::Settings => settings::show(self, ui, snapshot.as_ref()),
+                                Page::Logs => logs::show(self, ui, snapshot.as_ref()),
+                            });
                     });
+                });
             });
+
+        if shot_page {
+            if let Some(capture) = self.capture.as_mut() {
+                capture.request();
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
+            ctx.request_repaint();
+        }
 
         if let Some(toast) = &self.toast {
             if toast.at.elapsed() < Duration::from_secs(4) {

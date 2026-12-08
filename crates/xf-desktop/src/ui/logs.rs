@@ -6,7 +6,9 @@ use eframe::egui;
 use egui::RichText;
 
 pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
-    card(ui, 16.0, |ui| {
+    let page_height = ui.available_height();
+    let page_top = ui.cursor().top();
+    card(ui, 14.0, |ui| {
         ui.horizontal(|ui| {
             for (source, title) in [(LogSource::App, "程序日志"), (LogSource::Core, "内核日志")]
             {
@@ -16,24 +18,19 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                 } else {
                     MUTED
                 }))
-                .fill(if active { PRIMARY_SOFT } else { SURFACE_SOFT })
+                .fill(if active { PRIMARY_SOFT } else { SURFACE })
                 .stroke(egui::Stroke::new(
                     1.0_f32,
                     if active { PRIMARY } else { BORDER },
                 ))
-                .rounding(egui::Rounding::same(9.0));
+                .rounding(egui::Rounding::same(8.0))
+                .min_size(egui::Vec2::new(0.0, 30.0));
                 if ui.add(button).clicked() {
                     app.log_source = source;
                 }
             }
-            ui.add_space(10.0);
-            let mut only_errors = app.log_only_errors;
-            if ui
-                .checkbox(&mut only_errors, RichText::new("只看错误").size(12.0))
-                .changed()
-            {
-                app.log_only_errors = only_errors;
-            }
+            ui.add_space(8.0);
+            toggle_chip(ui, "只看错误", &mut app.log_only_errors);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ghost_button(ui, "复制全部", snapshot.is_some()).clicked() {
                     if let Some(snapshot) = snapshot {
@@ -50,19 +47,19 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                         ui.output_mut(|output| output.copied_text = text);
                     }
                 }
+                ui.add_space(4.0);
                 hint(
                     ui,
-                    &if app.log_source == LogSource::App {
-                        format!(
-                            "最近 {} 行",
-                            snapshot.map(|item| item.logs.len()).unwrap_or(0)
-                        )
-                    } else {
-                        format!(
-                            "最近 {} 行",
-                            snapshot.map(|item| item.core_logs.len()).unwrap_or(0)
-                        )
-                    },
+                    &format!(
+                        "最近 {} 行",
+                        snapshot
+                            .map(|item| if app.log_source == LogSource::App {
+                                item.logs.len()
+                            } else {
+                                item.core_logs.len()
+                            })
+                            .unwrap_or(0)
+                    ),
                 );
             });
         });
@@ -88,23 +85,34 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
     };
 
     card(ui, 12.0, |ui| {
-        let height = ui.available_height().max(260.0);
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .max_height(height)
-            .stick_to_bottom(true)
+        // 日志区高度＝视口高度减去上面已经用掉的部分，再扣掉卡片与浅底的内边距。
+        let height = (page_height - (ui.cursor().top() - page_top) - 44.0).max(240.0);
+        // 日志铺在浅底上：白底大卡片里全是等宽小字时，边界会糊在一起。
+        egui::Frame::none()
+            .fill(SURFACE_SOFT)
+            .rounding(egui::Rounding::same(10.0))
+            .inner_margin(egui::Margin::symmetric(12.0, 10.0))
             .show(ui, |ui| {
-                if lines.is_empty() {
-                    empty_state(ui, "暂时没有日志", "连接、测速、切换节点都会留下记录");
-                }
-                for (level, line) in lines {
-                    let color = match level.as_str() {
-                        "error" => DANGER,
-                        "switch" => PRIMARY,
-                        _ => MUTED,
-                    };
-                    ui.label(RichText::new(line).size(11.5).monospace().color(color));
-                }
+                ui.set_width(ui.available_width());
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .max_height(height)
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        if lines.is_empty() {
+                            empty_state(ui, "暂时没有日志", "连接、测速、切换节点都会留下记录");
+                        }
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        for (level, line) in lines {
+                            let color = match level.as_str() {
+                                "error" => DANGER,
+                                "warn" | "warning" => WARN,
+                                "switch" => PRIMARY,
+                                _ => MUTED,
+                            };
+                            ui.label(RichText::new(line).size(11.5).monospace().color(color));
+                        }
+                    });
             });
     });
 }

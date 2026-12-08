@@ -44,6 +44,7 @@ struct Options {
     install_update: Option<String>,
     parse_subscription: Option<String>,
     bench: bool,
+    capture: Option<PathBuf>,
 }
 
 fn parse_args() -> Options {
@@ -63,6 +64,7 @@ fn parse_args() -> Options {
         install_update: None,
         parse_subscription: None,
         bench: false,
+        capture: None,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -132,6 +134,11 @@ fn parse_args() -> Options {
             "--bench" => {
                 options.bench = true;
                 options.headless = true;
+            }
+            "--capture" => {
+                if let Some(value) = args.next() {
+                    options.capture = Some(PathBuf::from(value));
+                }
             }
             other => eprintln!("忽略未知参数: {other}"),
         }
@@ -216,6 +223,7 @@ async fn main() {
              \n  --select <节点名> 连上后切换到指定节点\n\
              \n  --set-port <端口> 改本地代理端口并重新建连\n\
              \n  --no-measure     连上后不测速\n\
+             \n  --capture <目录>  界面自检：把六个页面各截一张图后退出（开发用）\n\
              \n  --help, -h       显示本帮助",
             env!("CARGO_PKG_VERSION")
         );
@@ -313,12 +321,19 @@ async fn main() {
 
 fn run_ui(options: Options) {
     // 两个实例会抢同一组本地端口，表现是"连上了却打不开网页"。
-    let Some(_guard) = xf_win::single_instance::InstanceGuard::acquire("Local\\XFAccelerator")
-    else {
-        println!("XF Accelerator 已在运行，本次启动退出");
-        return;
+    // 自检截图只是渲染，不建连，所以不受单实例限制——否则本机开着客户端就没法截图。
+    let _guard = if options.capture.is_none() {
+        match xf_win::single_instance::InstanceGuard::acquire("Local\\XFAccelerator") {
+            Some(guard) => Some(guard),
+            None => {
+                println!("XF Accelerator 已在运行，本次启动退出");
+                return;
+            }
+        }
+    } else {
+        None
     };
-    let store = match options.data_dir {
+    let store = match options.data_dir.clone() {
         Some(dir) => DataStore::at(dir),
         None => DataStore::resolve(),
     };
@@ -328,8 +343,12 @@ fn run_ui(options: Options) {
     let shared = engine.shared.clone();
     let engine = Arc::new(tokio::sync::Mutex::new(engine));
     // 托盘必须在主线程（winit 的消息循环）上创建。
-    let tray = tray::Tray::new();
-    if tray.is_none() {
+    let tray = if options.capture.is_some() {
+        None
+    } else {
+        tray::Tray::new()
+    };
+    if options.capture.is_none() && tray.is_none() {
         eprintln!("托盘创建失败，窗口关闭将直接退出");
     }
     let runtime = tokio::runtime::Handle::current();
@@ -338,23 +357,30 @@ fn run_ui(options: Options) {
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_min_inner_size([880.0, 560.0])
         .with_title("XF Accelerator");
-    match xf_win::screen::work_area_points() {
-        Some((screen_w, screen_h)) => {
-            let width = (screen_w * 0.92).clamp(880.0, 1400.0);
-            let height = (screen_h * 0.9).clamp(560.0, 900.0);
-            viewport = viewport.with_inner_size([width, height]).with_position([
-                ((screen_w - width) / 2.0).max(0.0),
-                ((screen_h - height) / 2.0).max(0.0),
-            ]);
+    match options.capture {
+        // 自检截图要可复现：尺寸固定，不随屏幕大小变。
+        Some(_) => {
+            viewport = viewport.with_inner_size([1400.0, 900.0]);
         }
-        None => {
-            viewport = viewport.with_inner_size([1180.0, 760.0]);
-        }
+        None => match xf_win::screen::work_area_points() {
+            Some((screen_w, screen_h)) => {
+                let width = (screen_w * 0.92).clamp(880.0, 1400.0);
+                let height = (screen_h * 0.9).clamp(560.0, 900.0);
+                viewport = viewport.with_inner_size([width, height]).with_position([
+                    ((screen_w - width) / 2.0).max(0.0),
+                    ((screen_h - height) / 2.0).max(0.0),
+                ]);
+            }
+            None => {
+                viewport = viewport.with_inner_size([1180.0, 760.0]);
+            }
+        },
     }
     // 窗口/任务栏图标：和 exe 里那份是同一张图，任务栏上不会再出现默认的空白图标。
     if let Some(icon) = icon::window_icon() {
         viewport = viewport.with_icon(icon);
     }
+    let capture_dir = options.capture.clone();
     let native_options = eframe::NativeOptions {
         viewport,
         ..Default::default()
@@ -363,8 +389,11 @@ fn run_ui(options: Options) {
         "XF Accelerator",
         native_options,
         Box::new(move |context| {
-            let app = ui::XfApp::new(engine, runtime, shared, boot_settings, tray);
+            let mut app = ui::XfApp::new(engine, runtime, shared, boot_settings, tray);
             app.install_fonts(&context.egui_ctx);
+            if let Some(dir) = capture_dir.clone() {
+                app.start_capture(dir);
+            }
             Box::new(app) as Box<dyn eframe::App>
         }),
     );

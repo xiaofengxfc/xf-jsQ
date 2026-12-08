@@ -17,7 +17,7 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
             .num_columns(2)
             .spacing([24.0, 14.0])
             .show(ui, |ui| {
-                ui.label(RichText::new("代理端口").size(13.0).color(MUTED));
+                ui.label(RichText::new("代理端口").size(12.5).color(MUTED));
                 ui.allocate_ui_with_layout(
                     egui::Vec2::new(220.0, 32.0),
                     egui::Layout::left_to_right(egui::Align::Center),
@@ -27,7 +27,7 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                 );
                 ui.end_row();
 
-                ui.label(RichText::new("接管方式").size(13.0).color(MUTED));
+                ui.label(RichText::new("接管方式").size(12.5).color(MUTED));
                 ui.horizontal(|ui| {
                     for (tun, title, detail) in [
                         (false, "系统代理", "不用管理员权限，浏览器与商店先走"),
@@ -45,7 +45,8 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                                 1.0_f32,
                                 if active { PRIMARY } else { BORDER },
                             ))
-                            .rounding(egui::Rounding::same(9.0));
+                            .rounding(egui::Rounding::same(8.0))
+                            .min_size(egui::Vec2::new(0.0, 30.0));
                         if ui.add(button).on_hover_text(detail).clicked() {
                             app.tun_mode = tun;
                         }
@@ -53,7 +54,7 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                 });
                 ui.end_row();
 
-                ui.label(RichText::new("测速地址").size(13.0).color(MUTED));
+                ui.label(RichText::new("测速地址").size(12.5).color(MUTED));
                 ui.allocate_ui_with_layout(
                     egui::Vec2::new(320.0, 32.0),
                     egui::Layout::left_to_right(egui::Align::Center),
@@ -67,7 +68,7 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                 );
                 ui.end_row();
 
-                ui.label(RichText::new("全量测速间隔").size(13.0).color(MUTED));
+                ui.label(RichText::new("全量测速间隔").size(12.5).color(MUTED));
                 ui.horizontal(|ui| {
                     ui.allocate_ui_with_layout(
                         egui::Vec2::new(90.0, 32.0),
@@ -110,38 +111,51 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
         .to_string();
     card(ui, 18.0, |ui| {
         section_title(ui, "关于");
-        ui.add_space(10.0);
-        kv_row(ui, "程序版本", env!("CARGO_PKG_VERSION"));
-        kv_row(
-            ui,
-            "内核版本",
-            &snapshot
-                .and_then(|item| item.core_version.clone())
-                .unwrap_or_else(|| "未连接".to_string()),
-        );
-        kv_row(
-            ui,
-            "管理员权限",
-            if elevated {
-                "已获得"
-            } else {
-                "未获得（TUN 需要）"
-            },
-        );
-        kv_row(ui, "数据目录", &truncate(&data_dir, 48));
-        kv_row(ui, "内核路径", &truncate(&core_path, 48));
+        ui.add_space(12.0);
+        // 两列网格：标签一列、值一列，值左对齐。右对齐到卡片最右边时，
+        // 窗口一宽就得横跨半屏去找对应的值。
+        let mut rows: Vec<(&str, String)> = vec![
+            ("程序版本", env!("CARGO_PKG_VERSION").to_string()),
+            (
+                "内核版本",
+                snapshot
+                    .and_then(|item| item.core_version.clone())
+                    .unwrap_or_else(|| "未连接".to_string()),
+            ),
+            (
+                "管理员权限",
+                if elevated {
+                    "已获得"
+                } else {
+                    "未获得（TUN 需要）"
+                }
+                .to_string(),
+            ),
+            ("数据目录", truncate(&data_dir, 48)),
+            ("内核路径", truncate(&core_path, 48)),
+        ];
         if let Some(snapshot) = snapshot {
-            kv_row(
-                ui,
+            rows.push((
                 "当前模式",
                 if snapshot.mode_tun {
                     "TUN"
                 } else {
                     "系统代理"
-                },
-            );
-            kv_row(ui, "代理端口", &snapshot.mixed_port.to_string());
+                }
+                .to_string(),
+            ));
+            rows.push(("代理端口", snapshot.mixed_port.to_string()));
         }
+        egui::Grid::new("about-grid")
+            .num_columns(2)
+            .spacing([26.0, 9.0])
+            .show(ui, |ui| {
+                for (label, value) in rows {
+                    ui.label(RichText::new(label).size(12.5).color(MUTED));
+                    ui.label(RichText::new(value).size(12.5).color(TEXT));
+                    ui.end_row();
+                }
+            });
     });
 
     ui.add_space(12.0);

@@ -329,11 +329,15 @@ mod tests {
     use super::*;
 
     fn temp_store() -> DataStore {
+        // 纳秒时间戳在并行测试里会撞车（同一时刻建两个库，一个删目录另一个就读不到），
+        // 所以再串一个进程内自增序号。
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|item| item.as_nanos())
             .unwrap_or(0);
-        DataStore::at(std::env::temp_dir().join(format!("xf-store-test-{stamp}")))
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        DataStore::at(std::env::temp_dir().join(format!("xf-store-test-{stamp}-{seq}")))
     }
 
     /// 订阅落盘后再读回来要一模一样：节点名、类型、服务器都不能丢，

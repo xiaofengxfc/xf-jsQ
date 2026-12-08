@@ -49,13 +49,8 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                 ui.add_space(10.0);
                 if connected {
                     let name = exit.clone().unwrap_or_else(|| "自动选择中".to_string());
-                    ui.label(
-                        RichText::new(truncate(&name, 34))
-                            .size(19.0)
-                            .strong()
-                            .color(TEXT),
-                    );
-                    ui.add_space(2.0);
+                    ui.label(bold(truncate(&name, 34), 20.0, TEXT));
+                    ui.add_space(3.0);
                     ui.label(
                         RichText::new(format!(
                             "出口节点 · {} · {}",
@@ -66,17 +61,16 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                         .color(MUTED),
                     );
                 } else {
-                    ui.label(
-                        RichText::new(if node_count == 0 {
-                            "还没有导入订阅".to_string()
+                    ui.label(bold(
+                        if node_count == 0 {
+                            "还没有导入订阅"
                         } else {
-                            "选一种代理模式即可开始".to_string()
-                        })
-                        .size(19.0)
-                        .strong()
-                        .color(TEXT),
-                    );
-                    ui.add_space(2.0);
+                            "选一种代理模式即可开始"
+                        },
+                        19.0,
+                        TEXT,
+                    ));
+                    ui.add_space(3.0);
                     ui.label(
                         RichText::new(format!("可用节点 {node_count} 个 · {net}"))
                             .size(12.5)
@@ -88,12 +82,13 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                 if connected {
                     let button = egui::Button::new(
                         RichText::new("停止代理")
-                            .size(14.0)
+                            .family(bold_family())
+                            .size(13.5)
                             .color(egui::Color32::WHITE),
                     )
                     .fill(DANGER)
                     .stroke(egui::Stroke::NONE)
-                    .rounding(egui::Rounding::same(10.0))
+                    .rounding(egui::Rounding::same(9.0))
                     .min_size(Vec2::new(104.0, 36.0));
                     if ui.add_enabled(!busy, button).clicked() {
                         app.disconnect();
@@ -180,15 +175,16 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                 if index > 0 {
                     ui.add_space(12.0);
                     let (rect, _) =
-                        ui.allocate_exact_size(Vec2::new(1.0_f32, 38.0), egui::Sense::hover());
+                        ui.allocate_exact_size(Vec2::new(1.0_f32, 42.0), egui::Sense::hover());
                     ui.painter().rect_filled(rect, egui::Rounding::ZERO, BORDER);
                     ui.add_space(12.0);
                 }
                 ui.allocate_ui_with_layout(
-                    Vec2::new(width, 40.0),
+                    Vec2::new(width, 44.0),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
-                        ui.label(RichText::new(value).size(19.0).strong().color(TEXT));
+                        ui.label(bold(value, 21.0, TEXT));
+                        ui.add_space(2.0);
                         ui.label(RichText::new(label).size(12.0).color(MUTED));
                     },
                 );
@@ -197,7 +193,7 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
     });
 }
 
-/// 一张可点的模式卡：选中态用主色描边 + 浅蓝底。
+/// 一张可点的模式卡：选中态用主色描边 + 浅蓝底。两张卡高度固定，并排时不参差。
 fn mode_card(
     ui: &mut egui::Ui,
     width: f32,
@@ -218,26 +214,29 @@ fn mode_card(
     let response = egui::Frame::none()
         .fill(fill)
         .stroke(egui::Stroke::new(1.0_f32, stroke))
-        .rounding(egui::Rounding::same(14.0))
+        .rounding(egui::Rounding::same(12.0))
         .inner_margin(egui::Margin::same(16.0))
         .show(ui, |ui| {
-            ui.set_width(width - 34.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(title).size(15.0).strong().color(if active {
-                    PRIMARY_DARK
-                } else {
-                    TEXT
-                }));
-                if active {
-                    ui.add_space(6.0);
-                    pill(ui, "当前", PRIMARY_DARK, SURFACE);
-                }
+            // 卡片在水平布局里创建，内容要显式竖排，否则标题与说明会挤成一行。
+            ui.vertical(|ui| {
+                ui.set_width(width - 34.0);
+                ui.set_min_height(60.0);
+                ui.horizontal(|ui| {
+                    ui.label(bold(title, 14.5, if active { PRIMARY_DARK } else { TEXT }));
+                    if active {
+                        ui.add_space(6.0);
+                        pill(ui, "当前", PRIMARY_DARK, SURFACE);
+                    }
+                });
+                ui.add_space(6.0);
+                ui.label(RichText::new(detail).size(12.0).color(MUTED));
             });
-            ui.add_space(4.0);
-            ui.label(RichText::new(detail).size(12.0).color(MUTED));
         })
         .response;
-    response.interact(egui::Sense::click()).on_hover_text(hover)
+    response
+        .interact(egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(hover)
 }
 
 /// 字节速率：界面上只出现 B/s、KB/s、MB/s 三档，不显示小数。
