@@ -95,6 +95,14 @@ pub fn full_test_not_before(connected_at: i64) -> i64 {
     connected_at + FULL_TEST_GRACE_MS
 }
 
+/// 后台测速（不是用户点的）跑到一半游戏启动了：剩下的批次该让路。
+///
+/// 全量测速一轮要开十几个并发连接、扫上百个节点，和游戏抢的正是带宽与连接数；
+/// 已测到的结果保留即可，没测到的节点沿用上一轮的值，没必要非测完不可。
+pub fn should_abort_test_round(background: bool, game_running: bool) -> bool {
+    background && game_running
+}
+
 /// 两次采样之间的速率是否算"用户在下载/看视频"。
 /// 读不到速率、内核没在跑时，调用方按空闲处理——一次接口抖动不该让后台测速彻底停掉。
 pub fn network_busy(delta_bytes: u64, elapsed_ms: u64, threshold_bytes_per_sec: u64) -> bool {

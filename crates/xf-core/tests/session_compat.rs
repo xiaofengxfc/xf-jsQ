@@ -4,10 +4,11 @@
 use xf_core::latency::BACKUP_TEST_URLS;
 use xf_core::session::{
     auto_round_plan, core_exit_action, fastest_node, full_test_not_before, health_gap_is_wake,
-    network_busy, pick_recovery_node, pick_switch_target, probe_urls, should_run_full_test,
-    test_order, worth_switching, AutoRound, CoreExitAction, DeadNodes, HealthCounter, NodeLatency,
-    RecoverAction, RecoverReason, RecoveryState, SwitchGuard, SwitchHold, FULL_TEST_FLOOR_MS,
-    NETWORK_BUSY_BYTES_PER_SEC, SWITCH_BACKOFF_MS, SWITCH_CONFIRM_GAP_MS, SWITCH_COOLDOWN_MS,
+    network_busy, pick_recovery_node, pick_switch_target, probe_urls, should_abort_test_round,
+    should_run_full_test, test_order, worth_switching, AutoRound, CoreExitAction, DeadNodes,
+    HealthCounter, NodeLatency, RecoverAction, RecoverReason, RecoveryState, SwitchGuard,
+    SwitchHold, FULL_TEST_FLOOR_MS, NETWORK_BUSY_BYTES_PER_SEC, SWITCH_BACKOFF_MS,
+    SWITCH_CONFIRM_GAP_MS, SWITCH_COOLDOWN_MS,
 };
 
 const MINUTE: i64 = 60_000;
@@ -36,6 +37,15 @@ fn full_test_runs_on_its_interval_not_on_every_tick() {
 #[test]
 fn full_test_is_suspended_while_a_game_runs() {
     assert!(!should_run_full_test(60 * MINUTE, 0, 5 * MINUTE, true, 0));
+}
+
+#[test]
+fn a_running_background_test_yields_when_the_game_starts() {
+    // 后台轮次跑到一半用户开了游戏：剩下的批次让路，别和游戏抢带宽。
+    assert!(should_abort_test_round(true, true));
+    assert!(!should_abort_test_round(true, false), "没游戏时照常测完");
+    // 用户自己点的测速是他明确要的，不打断。
+    assert!(!should_abort_test_round(false, true));
 }
 
 #[test]

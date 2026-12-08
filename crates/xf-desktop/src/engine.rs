@@ -10,11 +10,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use xf_core::config::{build_config, render_yaml, ConfigSettings, GameProfile, TunnelMode};
+use xf_core::latency::BACKUP_TEST_URLS;
 use xf_core::protocols::ProxyNode;
 use xf_core::session::{
-    auto_round_plan, core_exit_action, network_busy, pick_switch_target, test_order,
-    worth_switching, AutoRound, CoreExitAction, DeadNodes, HealthCounter, NodeLatency,
-    RecoverAction, RecoverReason, RecoveryState, SwitchGuard, SwitchHold, NODE_FAILURE_THRESHOLD,
+    auto_round_plan, core_exit_action, network_busy, pick_switch_target, probe_urls,
+    should_abort_test_round, test_order, worth_switching, AutoRound, CoreExitAction, DeadNodes,
+    HealthCounter, NodeLatency, RecoverAction, RecoverReason, RecoveryState, SwitchGuard,
+    SwitchHold, NODE_FAILURE_THRESHOLD,
 };
 use xf_core::settings::Settings;
 use xf_core::usage::UsageStats;
@@ -911,13 +913,35 @@ impl Engine {
             self.stop_temp_core().await;
             return false;
         }
+        // 后台测速跑到一半用户开了游戏：剩下的批次不再继续，别和游戏抢带宽。
+        // 用户自己点的测速（MeasureOnly/AutoPick）不在这里打断。
+        if should_abort_test_round(
+            round.intent == TestIntent::Refresh,
+            self.accelerated_game_running(),
+        ) {
+            self.push_log("info", "游戏已启动，后台测速提前结束（已测结果保留）");
+            self.shared.end_test();
+            self.stop_temp_core().await;
+            return false;
+        }
         let Some(client) = self.client.clone() else {
             self.push_log("error", "测速失败: 内核未启动");
             self.shared.end_test();
             return false;
         };
         let batch = round.take_batch();
-        let url = self.settings.test_url.clone();
+        // 第一遍用用户设置的主目标；补测换备选目标再试一次。
+        // 同一个节点对不同域名的可达性差别很大（机场有的出口只放行部分域名），
+        // 只认一个目标会把能带走游戏流量的线路测成"不可用"。
+        let targets = probe_urls(&self.settings.test_url, &BACKUP_TEST_URLS);
+        let url = if round.retry_started {
+            targets
+                .get(1)
+                .cloned()
+                .unwrap_or_else(|| targets[0].clone())
+        } else {
+            targets[0].clone()
+        };
         // 补测不再推进度：它测的是同几个节点，推进度会超过总数。
         let shared = if round.retry_started {
             None
@@ -1347,8 +1371,7 @@ impl Engine {
         else {
             return HealthOutcome::Healthy;
         };
-        let url = self.settings.test_url.clone();
-        match client.proxy_delay(&name, &url, 5000).await {
+        match self.probe_node(&client, &name, 5000).await {
             Ok(delay) => {
                 self.health.reset();
                 self.node_failures = 0;
@@ -1359,19 +1382,21 @@ impl Engine {
                 HealthOutcome::Healthy
             }
             Err(error) => {
-                // 一次探测失败多半是测速目标在节点侧抖了一下（被限速、握手超时）。
-                // 先用更长的超时重试一次，仍然失败才记一次异常——界面不该为一次
-                // 抖动跳出「当前线路探测失败」。
-                if let Ok(delay) = client.proxy_delay(&name, &url, 8000).await {
-                    self.health.reset();
-                    self.node_failures = 0;
-                    self.recovery.settle_stable(now_ms());
-                    if let Some(slot) = self.latencies.iter_mut().find(|item| item.name == name) {
-                        slot.avg = Some(delay as f64);
-                    }
-                    return HealthOutcome::Healthy;
+                self.node_failures += 1;
+                self.push_log(
+                    "warn",
+                    &format!(
+                        "当前线路探测失败 {}/{}: {error}",
+                        self.node_failures, NODE_FAILURE_THRESHOLD
+                    ),
+                );
+                // 一次探测失败多半是节点抖了一下、机场限流，或者游戏正把带宽占满。
+                // 连续两次都失败才换线：以前一次超时就把玩家搬到另一条线路上，
+                // 表现就是"测个速就掉线"。
+                if self.node_failures < NODE_FAILURE_THRESHOLD {
+                    return HealthOutcome::Failed;
                 }
-                self.push_log("warn", &format!("当前线路探测超时: {error}"));
+                self.node_failures = 0;
                 self.dead.mark(&name, now_ms());
                 // 先换一条能用的线路，比整体重建便宜得多（重建要断网十秒）。
                 if self.switch_node().await {
@@ -1381,6 +1406,27 @@ impl Engine {
                 self.register_failure()
             }
         }
+    }
+
+    /// 探测一条线路：主目标不通就换备选目标再试。
+    ///
+    /// 只认一个测速目标时，"这个域名从这条线路走不通"（机场限流、地区干扰）会被
+    /// 当成节点挂了：心跳随后换线或重建，游戏里就是白掉一次线。
+    async fn probe_node(
+        &self,
+        client: &CoreClient,
+        name: &str,
+        timeout_ms: u64,
+    ) -> Result<u64, String> {
+        let urls = probe_urls(&self.settings.test_url, &BACKUP_TEST_URLS);
+        let mut last_error = String::from("探测失败");
+        for url in urls {
+            match client.proxy_delay(name, &url, timeout_ms).await {
+                Ok(delay) => return Ok(delay),
+                Err(error) => last_error = error.to_string(),
+            }
+        }
+        Err(last_error)
     }
 
     fn register_failure(&mut self) -> HealthOutcome {
@@ -1596,8 +1642,7 @@ impl Engine {
         else {
             return false;
         };
-        let url = self.settings.test_url.clone();
-        match client.proxy_delay(&name, &url, 5000).await {
+        match self.probe_node(&client, &name, 5000).await {
             Ok(delay) => {
                 self.node_failures = 0;
                 if let Some(slot) = self.latencies.iter_mut().find(|item| item.name == name) {
@@ -1607,10 +1652,16 @@ impl Engine {
             }
             Err(error) => {
                 self.node_failures += 1;
-                self.dead.mark(&name, now_ms());
-                self.push_log("error", &format!("当前线路不可用: {error}"));
+                self.push_log(
+                    "warn",
+                    &format!(
+                        "当前线路探测失败 {}/{}: {error}",
+                        self.node_failures, NODE_FAILURE_THRESHOLD
+                    ),
+                );
                 if self.node_failures >= NODE_FAILURE_THRESHOLD {
                     self.node_failures = 0;
+                    self.dead.mark(&name, now_ms());
                     self.switch_node().await;
                 }
                 false
