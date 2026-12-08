@@ -25,12 +25,8 @@
         android:theme="@style/Theme.XF"
         android:usesCleartextTraffic="true">
 
-        <!-- Compose 验证屏：不改动现有 WebView 入口，可单独拉起对比。
-             等 Compose 界面完整接管后再把 launcher 指过来。 -->
-        <!-- Compose 界面（迁移中）：不需要被外部拉起，保持不导出。
-             调试时用 `adb shell am start` 仍可拉起（需要时临时改 exported）。 -->
-        <!-- Compose 界面：当前的应用入口。
-             旧 WebView 界面（MainActivity）仍保留，控制中心磁贴等入口还指向它。 -->
+        <!-- Compose 界面：应用入口，也是控制中心磁贴长按与「连接」通知的落点。
+             一屏四页（加速 / 游戏 / 节点 / 设置），VPN 授权与前台服务仍走平台代码。 -->
         <activity
             android:name=".ComposeActivity"
             android:exported="true"

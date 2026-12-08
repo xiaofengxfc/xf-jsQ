@@ -6,8 +6,10 @@
 
 use crate::store::DataStore;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use xf_core::config::{build_config, render_yaml, ConfigSettings, TunnelMode};
+use xf_core::config::{build_config, render_yaml, ConfigSettings, GameProfile, TunnelMode};
 use xf_core::protocols::ProxyNode;
 use xf_core::session::{
     auto_round_plan, core_exit_action, network_busy, pick_switch_target, AutoRound, CoreExitAction,
@@ -22,6 +24,83 @@ use xf_win::ports::pick_free_port;
 
 const MEASURE_CONCURRENCY: usize = 8;
 const READY_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// 建连的目标：全局代理，或者只放行一款游戏（含它该走的区服节点）。
+#[derive(Debug, Clone, Default)]
+pub enum AccelTarget {
+    /// 所有流量走加速。
+    #[default]
+    Global,
+    /// 只加速指定游戏；`profile` 为空时退化成「什么都不分流」的老行为。
+    Game {
+        profile: Option<GameProfile>,
+        /// 区服对应的节点名（按优先级排好），内核的 GAME 组按这个顺序选。
+        region_nodes: Vec<String>,
+    },
+}
+
+impl AccelTarget {
+    pub fn is_game(&self) -> bool {
+        matches!(self, AccelTarget::Game { .. })
+    }
+
+    /// 界面标题上显示的那句话。
+    pub fn label(&self) -> String {
+        match self {
+            AccelTarget::Global => "全局加速".to_string(),
+            AccelTarget::Game { profile, .. } => match profile {
+                Some(profile) => format!("只加速 {}", profile.name),
+                None => "游戏加速".to_string(),
+            },
+        }
+    }
+}
+
+/// 界面线程要读的实时量。
+///
+/// 放在 Arc 里而不是 Engine 内部：`Engine` 被一把异步锁保护，全量测速一轮十几秒
+/// 都持有这把锁，界面若也去抢锁读进度只能干等——这里用原子量绕开锁。
+#[derive(Default)]
+pub struct SharedStatus {
+    pub test_running: AtomicBool,
+    pub tested: AtomicUsize,
+    pub total: AtomicUsize,
+    pub alive: AtomicUsize,
+    pub down_bps: AtomicU64,
+    pub up_bps: AtomicU64,
+    net: StdMutex<String>,
+}
+
+impl SharedStatus {
+    pub fn net_label(&self) -> String {
+        self.net
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
+    fn set_net(&self, value: String) {
+        if let Ok(mut guard) = self.net.lock() {
+            *guard = value;
+        }
+    }
+
+    fn begin_test(&self, total: usize) {
+        self.test_running.store(true, Ordering::SeqCst);
+        self.total.store(total, Ordering::SeqCst);
+        self.tested.store(0, Ordering::SeqCst);
+        self.alive.store(0, Ordering::SeqCst);
+    }
+
+    fn end_test(&self) {
+        self.test_running.store(false, Ordering::SeqCst);
+    }
+
+    fn clear_traffic(&self) {
+        self.down_bps.store(0, Ordering::SeqCst);
+        self.up_bps.store(0, Ordering::SeqCst);
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogLine {
@@ -43,6 +122,12 @@ pub struct Engine {
     pub dead: DeadNodes,
     pub usage: UsageStats,
     pub logs: Vec<LogLine>,
+    /// 界面要的实时量（测速进度、上下行速率、网络类型）。
+    pub shared: Arc<SharedStatus>,
+    /// 当前连接目标（全局 / 某款游戏），界面标题靠它区分。
+    pub target: AccelTarget,
+    /// 连接后从内核接口读到的版本号。
+    pub core_version: Option<String>,
     secret: String,
     core: Option<CoreProcess>,
     client: Option<CoreClient>,
@@ -53,6 +138,9 @@ pub struct Engine {
     last_full_test_at: i64,
     last_health_at: i64,
     last_network_at: i64,
+    last_traffic_at: i64,
+    last_net_at: i64,
+    traffic_totals: Option<(i64, u64, u64)>,
     network_fingerprint: String,
     node_failures: u32,
     /// 只有我们自己写过系统代理，断开时才还原——否则会把用户原本的关闭状态改成"关掉"。
@@ -107,6 +195,9 @@ impl Engine {
             dead: DeadNodes::default(),
             usage,
             logs: Vec::new(),
+            shared: Arc::new(SharedStatus::default()),
+            target: AccelTarget::Global,
+            core_version: None,
             secret: random_secret(),
             core: None,
             client: None,
@@ -117,6 +208,9 @@ impl Engine {
             last_full_test_at: 0,
             last_health_at: 0,
             last_network_at: 0,
+            last_traffic_at: 0,
+            last_net_at: 0,
+            traffic_totals: None,
             network_fingerprint: String::new(),
             node_failures: 0,
             proxy_applied: false,
@@ -130,6 +224,7 @@ impl Engine {
                 engine.store.settings_path().display()
             ),
         );
+        engine.refresh_network_label();
         engine
     }
 
@@ -180,8 +275,25 @@ impl Engine {
         ))
     }
 
-    /// 连上：挑空闲端口 → 写配置 → 清残留 → 拉起内核 → 等接口就绪 → 测速选路。
+    /// 兼容旧调用：`global=false` 表示只按游戏分流（没有指定游戏时不分流任何流量）。
     pub async fn connect(&mut self, tunnel: TunnelMode, global: bool) -> Result<(), String> {
+        let target = if global {
+            AccelTarget::Global
+        } else {
+            AccelTarget::Game {
+                profile: None,
+                region_nodes: Vec::new(),
+            }
+        };
+        self.connect_scoped(tunnel, target).await
+    }
+
+    /// 连上：挑空闲端口 → 写配置 → 清残留 → 拉起内核 → 等接口就绪 → 测速选路。
+    pub async fn connect_scoped(
+        &mut self,
+        tunnel: TunnelMode,
+        target: AccelTarget,
+    ) -> Result<(), String> {
         if self.nodes.is_empty() {
             return Err("没有可用节点，请先导入订阅".to_string());
         }
@@ -194,7 +306,21 @@ impl Engine {
         self.mode = tunnel;
         let mut config_settings = ConfigSettings::from_settings(&self.settings);
         config_settings.secret = self.secret.clone();
-        config_settings.global_proxy = global;
+        match &target {
+            AccelTarget::Global => {
+                config_settings.global_proxy = true;
+                config_settings.profile = None;
+                config_settings.region_nodes = Vec::new();
+            }
+            AccelTarget::Game {
+                profile,
+                region_nodes,
+            } => {
+                config_settings.global_proxy = false;
+                config_settings.profile = profile.clone();
+                config_settings.region_nodes = region_nodes.clone();
+            }
+        }
         // 端口被占（常见于上次异常退出留下的内核）时自动换端口，
         // 拦住用户只会让"系统代理/加速"看起来彻底不可用。
         config_settings.mixed_port =
@@ -278,12 +404,44 @@ impl Engine {
         self.client = Some(client);
         self.connected = true;
         self.connected_at = Some(now_ms());
+        self.target = target;
+        self.shared.end_test();
+        self.shared.clear_traffic();
+        self.traffic_totals = None;
+        self.last_traffic_at = 0;
+        match self.client.as_ref() {
+            Some(client) => {
+                self.core_version = client.version().await.ok().and_then(|value| {
+                    value
+                        .get("version")
+                        .and_then(|item| item.as_str())
+                        .map(|item| item.to_string())
+                });
+            }
+            None => self.core_version = None,
+        }
+        self.refresh_network_label();
         // 连上就记账：进程被强杀时靠 since 在下一次启动补账。
         let _ = xf_core::usage::mark_session_start_at(&self.store.usage_path(), now_ms());
         Ok(())
     }
 
+    /// 重新读一次订阅落盘结果（导入/刷新/删除订阅后调用）。
+    pub fn reload_nodes(&mut self) {
+        self.nodes = self.store.load_nodes();
+        // 节点集合变了，旧的测速结果全部作废——否则自动选路会对着已经不存在的节点选。
+        self.latencies.clear();
+        if let Some(selected) = self.selected.clone() {
+            if !self.nodes.iter().any(|node| node.name == selected) {
+                self.selected = None;
+            }
+        }
+        self.push_log("info", &format!("节点已刷新: {} 个", self.nodes.len()));
+    }
+
     /// 并发测速。返回测通了多少个节点。
+    ///
+    /// 进度写进 `SharedStatus`：一轮几十秒，界面要能边测边刷「12/178」。
     pub async fn measure_all(&mut self, timeout_ms: u64) -> Result<usize, String> {
         let client = self
             .client
@@ -292,6 +450,7 @@ impl Engine {
             .ok_or_else(|| "内核未启动".to_string())?;
         let url = self.settings.test_url.clone();
         let names: Vec<String> = self.nodes.iter().map(|node| node.name.clone()).collect();
+        self.shared.begin_test(names.len());
         let mut results: Vec<NodeLatency> = Vec::new();
         for chunk in names.chunks(MEASURE_CONCURRENCY) {
             let mut tasks = tokio::task::JoinSet::new();
@@ -312,11 +471,48 @@ impl Engine {
                     results.push(item);
                 }
             }
+            self.shared.tested.store(results.len(), Ordering::SeqCst);
+            self.shared.alive.store(
+                results.iter().filter(|item| item.avg.is_some()).count(),
+                Ordering::SeqCst,
+            );
         }
         let alive = results.iter().filter(|item| item.avg.is_some()).count();
         self.latencies = results;
+        self.shared.end_test();
         self.push_log("info", &format!("测速完成: {alive}/{} 可用", names.len()));
         Ok(alive)
+    }
+
+    /// 刷新「当前网络类型」：换 Wi-Fi / 拔网线后界面上的那行字要跟着变。
+    pub fn refresh_network_label(&self) {
+        let adapters = xf_win::network_ffi::enumerate_adapters();
+        let detected = xf_win::network::detect_network(&adapters);
+        let label =
+            xf_core::catalog::network_text(detected.as_ref().map(|info| info.kind.as_str()), None);
+        self.shared.set_net(label);
+    }
+
+    /// 每秒采样一次上下行速率：界面首页的两根速度条靠它。
+    async fn sample_traffic(&mut self, now: i64) {
+        if now - self.last_traffic_at < TRAFFIC_INTERVAL_MS {
+            return;
+        }
+        self.last_traffic_at = now;
+        let Some(client) = self.client.as_ref() else {
+            return;
+        };
+        let Ok((down, up)) = client.traffic_totals().await else {
+            return;
+        };
+        if let Some((at, prev_down, prev_up)) = self.traffic_totals {
+            let seconds = ((now - at).max(1) as f64) / 1000.0;
+            let down_rate = (down.saturating_sub(prev_down) as f64 / seconds) as u64;
+            let up_rate = (up.saturating_sub(prev_up) as f64 / seconds) as u64;
+            self.shared.down_bps.store(down_rate, Ordering::SeqCst);
+            self.shared.up_bps.store(up_rate, Ordering::SeqCst);
+        }
+        self.traffic_totals = Some((now, down, up));
     }
 
     pub fn fastest(&self) -> Option<&NodeLatency> {
@@ -348,8 +544,9 @@ impl Engine {
             return Ok(());
         }
         let mode = self.mode;
+        let target = self.target.clone();
         self.disconnect().await?;
-        self.connect(mode, false).await?;
+        self.connect_scoped(mode, target).await?;
         self.push_log("info", "已按新设置重新建连");
         Ok(())
     }
@@ -393,6 +590,28 @@ impl Engine {
         let _ = self.store.save_settings(&self.settings);
         self.push_log("switch", &format!("已选择线路 {name}"));
         Ok(best)
+    }
+
+    /// 未连接时先记住想用的线路：下次建连直接用它，不必等测速。
+    /// `None` 表示回到自动选择。
+    pub fn prefer_node(&mut self, name: Option<&str>) {
+        match name {
+            Some(name) => {
+                self.selected = Some(name.to_string());
+                self.settings.selected_node = name.to_string();
+                self.settings.pinned_node = true;
+            }
+            None => {
+                self.selected = None;
+                self.settings.selected_node.clear();
+                self.settings.pinned_node = false;
+            }
+        }
+        let _ = self.store.save_settings(&self.settings);
+        self.push_log(
+            "switch",
+            &format!("线路偏好: {}", name.unwrap_or("自动选择")),
+        );
     }
 
     /// 一次健康检查：内核接口 + 当前线路。
@@ -443,7 +662,18 @@ impl Engine {
     /// 常驻循环的一拍：内核存活 → 心跳 → 自动测速轮次。
     pub async fn tick(&mut self, now: i64) -> &'static str {
         if !self.connected {
+            self.shared.clear_traffic();
+            // 没连接时界面也要显示当前网络类型，所以这里同样按 5 秒刷一次。
+            if now - self.last_net_at >= NETWORK_LABEL_INTERVAL_MS {
+                self.last_net_at = now;
+                self.refresh_network_label();
+            }
             return "idle";
+        }
+        self.sample_traffic(now).await;
+        if now - self.last_net_at >= NETWORK_LABEL_INTERVAL_MS {
+            self.last_net_at = now;
+            self.refresh_network_label();
         }
         if !self.core_alive() {
             self.handle_core_exit(now).await;
@@ -461,7 +691,6 @@ impl Engine {
             }
         }
 
-        let busy = self.network_is_busy().await;
         if self.network_changed(now) {
             self.recover(RecoverReason::NetworkChange, now).await;
             return "network-change";
@@ -471,6 +700,23 @@ impl Engine {
             .connected_at
             .map(xf_core::session::full_test_not_before)
             .unwrap_or(0);
+        // 采样流量速率要等 700ms，只有「确实到点该测速」时才值得付这个代价。
+        let due = !matches!(
+            auto_round_plan(
+                now,
+                self.last_full_test_at,
+                interval_ms,
+                false,
+                not_before,
+                false,
+            ),
+            AutoRound::Skip
+        );
+        let busy = if due {
+            self.network_is_busy().await
+        } else {
+            false
+        };
         match auto_round_plan(
             now,
             self.last_full_test_at,
@@ -633,8 +879,9 @@ impl Engine {
                     }
                 }
                 let mode = self.mode;
+                let target = self.target.clone();
                 let _ = self.disconnect().await;
-                match self.connect(mode, false).await {
+                match self.connect_scoped(mode, target).await {
                     Ok(()) => {
                         self.push_log("info", "自动恢复成功");
                         self.health.reset();
@@ -659,8 +906,9 @@ impl Engine {
             CoreExitAction::Restart => {
                 self.push_log("error", "内核意外退出，正在自动重启");
                 let mode = self.mode;
+                let target = self.target.clone();
                 let _ = self.disconnect().await;
-                if let Err(error) = self.connect(mode, false).await {
+                if let Err(error) = self.connect_scoped(mode, target).await {
                     self.push_log("error", &format!("重启失败: {error}"));
                 }
             }
@@ -684,6 +932,10 @@ impl Engine {
         }
         self.client = None;
         self.connected = false;
+        self.target = AccelTarget::Global;
+        self.shared.end_test();
+        self.shared.clear_traffic();
+        self.traffic_totals = None;
         self.push_log("info", "已断开");
         Ok(())
     }
@@ -713,6 +965,10 @@ impl Engine {
 const HEALTH_INTERVAL_MS: i64 = 10_000;
 /// 网络指纹 5 秒看一次：枚举网卡是本地调用，比心跳可以更勤一些。
 const NETWORK_INTERVAL_MS: i64 = 5_000;
+/// 上下行速率 1 秒采样一次，界面上的速度条才跟手。
+const TRAFFIC_INTERVAL_MS: i64 = 1_000;
+/// 网络类型那行字不必每分钟重算，5 秒足够。
+const NETWORK_LABEL_INTERVAL_MS: i64 = 5_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HealthOutcome {

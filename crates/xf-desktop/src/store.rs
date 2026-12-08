@@ -145,18 +145,13 @@ impl DataStore {
             return Vec::new();
         };
         let mut nodes = Vec::new();
-        let subscriptions = document
-            .get("subscriptions")
-            .and_then(|value| value.as_array())
-            .cloned()
-            .unwrap_or_default();
-        for subscription in subscriptions {
-            let entries = subscription
+        for subscription in entries_of(&document) {
+            for entry in subscription
                 .get("nodes")
                 .and_then(|value| value.as_array())
                 .cloned()
-                .unwrap_or_default();
-            for entry in entries {
+                .unwrap_or_default()
+            {
                 let Some(serde_json::Value::Object(proxy)) = entry.get("proxy").cloned() else {
                     continue;
                 };
@@ -164,5 +159,246 @@ impl DataStore {
             }
         }
         nodes
+    }
+
+    /// 读订阅列表（订阅页要显示每条订阅的来源、节点数、导入时间）。
+    pub fn load_subscriptions(&self) -> Vec<SubscriptionEntry> {
+        let Ok(text) = std::fs::read_to_string(self.nodes_path()) else {
+            return Vec::new();
+        };
+        let Ok(document) = serde_json::from_str::<serde_json::Value>(&text) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (index, item) in entries_of(&document).into_iter().enumerate() {
+            let nodes: Vec<ProxyNode> = item
+                .get("nodes")
+                .and_then(|value| value.as_array())
+                .map(|list| list.as_slice())
+                .unwrap_or_default()
+                .iter()
+                .enumerate()
+                .filter_map(|(position, entry)| match entry.get("proxy") {
+                    Some(serde_json::Value::Object(proxy)) => {
+                        Some(proxy_from_clash(proxy, position))
+                    }
+                    _ => None,
+                })
+                .collect();
+            out.push(SubscriptionEntry {
+                id: item
+                    .get("id")
+                    .and_then(|value| value.as_u64())
+                    .map(|value| value as u32)
+                    .unwrap_or(index as u32 + 1),
+                url: text_of(item.get("url")),
+                name: {
+                    let name = text_of(item.get("name"));
+                    if name.is_empty() {
+                        // 旧版订阅没有 name 字段：用域名代替「订阅 1」，用户能认出是哪个机场。
+                        let url = text_of(item.get("url"));
+                        host_name(&url).unwrap_or_else(|| format!("订阅 {}", index + 1))
+                    } else {
+                        name
+                    }
+                },
+                format: text_of(item.get("format")),
+                imported_at: text_of(item.get("importedAt")),
+                nodes,
+            });
+        }
+        out
+    }
+
+    /// 写回订阅列表。
+    ///
+    /// 同时写三处：`subscriptions`（本程序与旧版共用）、摊平的 `nodes`、
+    /// 以及聚合的 `subscription` 摘要——旧版工具和上一版客户端都读这几个键，
+    /// 只写其中一半会让回退到旧版时看到「没有订阅」。
+    pub fn save_subscriptions(&self, entries: &[SubscriptionEntry]) -> std::io::Result<()> {
+        self.ensure_dirs()?;
+        let mut subscriptions = Vec::with_capacity(entries.len());
+        let mut flat: Vec<serde_json::Value> = Vec::new();
+        for entry in entries {
+            let nodes: Vec<serde_json::Value> = entry
+                .nodes
+                .iter()
+                .map(|node| {
+                    serde_json::json!({
+                        "id": node.id,
+                        "name": node.name,
+                        "proxy": node.proxy,
+                    })
+                })
+                .collect();
+            flat.extend(nodes.iter().cloned());
+            subscriptions.push(serde_json::json!({
+                "id": entry.id,
+                "url": entry.url,
+                "name": entry.name,
+                "format": entry.format,
+                "importedAt": entry.imported_at,
+                "count": entry.nodes.len(),
+                "nodes": nodes,
+            }));
+        }
+        let latest = entries
+            .iter()
+            .map(|entry| entry.imported_at.clone())
+            .max()
+            .unwrap_or_default();
+        let urls = entries
+            .iter()
+            .map(|entry| entry.url.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let formats: Vec<String> = entries
+            .iter()
+            .map(|entry| entry.format.clone())
+            .filter(|item| !item.is_empty())
+            .collect();
+        let document = serde_json::json!({
+            "subscriptions": subscriptions,
+            "nodes": flat,
+            "subscription": {
+                "url": urls,
+                "importedAt": latest,
+                "format": formats.join("+"),
+                "count": flat.len(),
+            },
+        });
+        std::fs::write(
+            self.nodes_path(),
+            serde_json::to_string_pretty(&document).unwrap_or_default(),
+        )
+    }
+}
+
+/// nodes.json 里的一条订阅（节点本体只留计数，界面不需要在列表页展开几百个节点）。
+#[derive(Debug, Clone, Default)]
+pub struct SubscriptionEntry {
+    pub id: u32,
+    pub url: String,
+    pub name: String,
+    pub format: String,
+    /// ISO 时间字符串，与旧版一致，直接显示即可。
+    pub imported_at: String,
+    pub nodes: Vec<ProxyNode>,
+}
+
+fn host_name(url: &str) -> Option<String> {
+    let host = url.split("://").nth(1).unwrap_or(url);
+    let host = host.split(['/', '?']).next().unwrap_or(host);
+    let host = host
+        .split(':')
+        .next()
+        .unwrap_or(host)
+        .trim_start_matches("www.");
+    if host.is_empty() || !host.contains('.') {
+        None
+    } else {
+        Some(host.to_string())
+    }
+}
+
+fn entries_of(document: &serde_json::Value) -> Vec<serde_json::Value> {
+    let list = document
+        .get("subscriptions")
+        .and_then(|value| value.as_array())
+        .cloned()
+        .unwrap_or_default();
+    list.into_iter()
+        .filter(|item| {
+            item.get("nodes")
+                .map(|nodes| nodes.is_array())
+                .unwrap_or(false)
+        })
+        .collect()
+}
+
+fn text_of(value: Option<&serde_json::Value>) -> String {
+    value
+        .and_then(|item| item.as_str())
+        .unwrap_or_default()
+        .trim()
+        .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_store() -> DataStore {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|item| item.as_nanos())
+            .unwrap_or(0);
+        DataStore::at(std::env::temp_dir().join(format!("xf-store-test-{stamp}")))
+    }
+
+    /// 订阅落盘后再读回来要一模一样：节点名、类型、服务器都不能丢，
+    /// 否则「导入成功但节点列表是空的」这种问题会藏在写盘格式里。
+    #[test]
+    fn subscription_round_trip() {
+        let store = temp_store();
+        let mut proxy = serde_json::Map::new();
+        proxy.insert("name".into(), serde_json::Value::String("香港 01".into()));
+        proxy.insert("type".into(), serde_json::Value::String("ss".into()));
+        proxy.insert("server".into(), serde_json::Value::String("1.2.3.4".into()));
+        proxy.insert("port".into(), serde_json::json!(8388));
+        proxy.insert(
+            "cipher".into(),
+            serde_json::Value::String("aes-128-gcm".into()),
+        );
+        proxy.insert("password".into(), serde_json::Value::String("pw".into()));
+        let entry = SubscriptionEntry {
+            id: 3,
+            url: "https://example.com/sub".into(),
+            name: "example.com".into(),
+            format: "clash".into(),
+            imported_at: "2026-12-08T00:00:00.000Z".into(),
+            nodes: vec![xf_core::protocols::proxy_from_clash(&proxy, 0)],
+        };
+        store
+            .save_subscriptions(std::slice::from_ref(&entry))
+            .unwrap();
+
+        let loaded = store.load_subscriptions();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, 3);
+        assert_eq!(loaded[0].url, entry.url);
+        assert_eq!(loaded[0].name, entry.name);
+        assert_eq!(loaded[0].nodes.len(), 1);
+        assert_eq!(loaded[0].nodes[0].name, "香港 01");
+        assert_eq!(loaded[0].nodes[0].port, 8388);
+
+        let nodes = store.load_nodes();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].name, "香港 01");
+
+        std::fs::remove_dir_all(store.user_dir()).ok();
+    }
+
+    /// 老版本订阅没有 name 字段：列表里要显示域名，而不是千篇一律「订阅 1」。
+    #[test]
+    fn legacy_subscription_gets_host_name() {
+        let store = temp_store();
+        store.ensure_dirs().unwrap();
+        let document = serde_json::json!({
+            "subscriptions": [{
+                "id": 1,
+                "url": "https://misub.example.xyz/profiles/jk",
+                "nodes": [{"proxy": {"name": "n1", "type": "ss", "server": "1.1.1.1", "port": 1}}],
+            }],
+        });
+        std::fs::write(
+            store.nodes_path(),
+            serde_json::to_string_pretty(&document).unwrap(),
+        )
+        .unwrap();
+        let loaded = store.load_subscriptions();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].name, "misub.example.xyz");
+        std::fs::remove_dir_all(store.user_dir()).ok();
     }
 }

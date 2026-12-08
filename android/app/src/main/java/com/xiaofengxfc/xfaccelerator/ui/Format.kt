@@ -1,0 +1,54 @@
+package com.xiaofengxfc.xfaccelerator.ui
+
+import java.util.Locale
+
+/// 00:12:34 形式的已加速时长。
+fun formatDuration(ms: Long): String {
+    val total = (ms / 1000).coerceAtLeast(0)
+    val hours = total / 3600
+    val minutes = (total % 3600) / 60
+    val seconds = total % 60
+    return String.format(Locale.US, "%02d:%02d:%02d", hours, minutes, seconds)
+}
+
+/// 「2 小时 32 分钟」形式的累计时长。
+fun formatTotalDuration(ms: Long): String {
+    val minutes = (ms / 60000).coerceAtLeast(0)
+    if (minutes <= 0) return "0 分钟"
+    val hours = minutes / 60
+    val rest = minutes % 60
+    return if (hours > 0) "$hours 小时 $rest 分钟" else "$rest 分钟"
+}
+
+fun formatLatency(value: Int?): String = if (value == null || value <= 0) "--" else "$value ms"
+
+fun formatBytes(value: Long): String {
+    val kb = 1024.0
+    val mb = kb * 1024
+    return when {
+        value >= mb -> String.format(Locale.US, "%.1f MB", value / mb)
+        value >= kb -> String.format(Locale.US, "%.0f KB", value / kb)
+        else -> "$value B"
+    }
+}
+
+/// 网络类型的中文名：statusJson 给的是英文枚举，界面不该直接显示 cellular。
+fun networkLabel(type: String): String = when (type.lowercase()) {
+    "wifi", "wi-fi" -> "Wi-Fi"
+    "cellular", "mobile" -> "移动网络"
+    "ethernet" -> "有线网络"
+    "vpn" -> "VPN"
+    "" -> "未知网络"
+    else -> type
+}
+
+/// 订阅名：旧数据没有 name 字段时用域名代替「订阅 1」。
+fun subscriptionName(name: String, url: String, id: Int): String {
+    if (name.isNotEmpty()) return name
+    val host = url.substringAfter("://", url)
+        .substringBefore('/')
+        .substringBefore('?')
+        .substringBefore(':')
+        .removePrefix("www.")
+    return if (host.contains('.')) host else "订阅 $id"
+}

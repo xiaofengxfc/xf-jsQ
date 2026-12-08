@@ -6,7 +6,10 @@
 //!   xf-desktop [--data-dir <目录>] [--tunnel|--system] [--global] [--no-measure]
 
 mod engine;
+mod games;
 mod store;
+mod subscriptions;
+mod theme;
 mod tray;
 mod ui;
 
@@ -276,11 +279,11 @@ fn run_ui(options: Options) {
         Some(dir) => DataStore::at(dir),
         None => DataStore::resolve(),
     };
-    let games = store.load_catalog();
     let boot_settings = store.load_settings();
-    let initial_port = u32::from(boot_settings.mixed_port());
-    let initial_tun = boot_settings.tun_enabled();
-    let engine = Arc::new(tokio::sync::Mutex::new(Engine::new(store)));
+    let engine = Engine::new(store);
+    // 界面读实时量（测速进度、上下行速率）走这份共享状态，不必去抢引擎锁。
+    let shared = engine.shared.clone();
+    let engine = Arc::new(tokio::sync::Mutex::new(engine));
     // 托盘必须在主线程（winit 的消息循环）上创建。
     let tray = tray::Tray::new();
     if tray.is_none() {
@@ -289,8 +292,8 @@ fn run_ui(options: Options) {
     let runtime = tokio::runtime::Handle::current();
     let native_options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([1100.0, 720.0])
-            .with_min_inner_size([880.0, 560.0])
+            .with_inner_size([1040.0, 660.0])
+            .with_min_inner_size([900.0, 580.0])
             .with_title("XF Accelerator"),
         ..Default::default()
     };
@@ -298,7 +301,7 @@ fn run_ui(options: Options) {
         "XF Accelerator",
         native_options,
         Box::new(move |context| {
-            let app = ui::XfApp::new(engine, runtime, games, initial_port, initial_tun, tray);
+            let app = ui::XfApp::new(engine, runtime, shared, boot_settings, tray);
             app.install_fonts(&context.egui_ctx);
             Box::new(app) as Box<dyn eframe::App>
         }),

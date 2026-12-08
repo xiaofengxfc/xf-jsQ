@@ -1,0 +1,150 @@
+//! 订阅页：导入、刷新、删除。
+
+use super::{truncate, XfApp};
+use crate::theme::*;
+use eframe::egui;
+use egui::{Color32, RichText};
+
+pub fn show(app: &mut XfApp, ui: &mut egui::Ui) {
+    if !app.subs_loaded {
+        app.reload_subs();
+    }
+    let busy = app.sub_busy.load(std::sync::atomic::Ordering::SeqCst);
+
+    card(ui, 18.0, |ui| {
+        section_title(ui, "导入订阅");
+        ui.add_space(4.0);
+        hint(
+            ui,
+            "粘贴机场提供的订阅链接即可。Clash YAML 与 Base64 节点列表都认，导入后立刻可用。",
+        );
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() - 110.0).max(200.0);
+            ui.allocate_ui_with_layout(
+                egui::Vec2::new(width, 34.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    text_field(
+                        ui,
+                        &mut app.sub_url,
+                        "https://example.com/api/v1/client/subscribe?token=…",
+                    );
+                },
+            );
+            ui.add_space(6.0);
+            let label = if busy { "处理中…" } else { "导入" };
+            if primary_button(ui, label, !busy && !app.sub_url.trim().is_empty()).clicked() {
+                app.import_subscription();
+            }
+        });
+        if let Some((message, error)) = &app.sub_message {
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(message)
+                    .size(12.5)
+                    .color(if *error { DANGER } else { MUTED }),
+            );
+        }
+    });
+
+    ui.add_space(12.0);
+
+    card(ui, 16.0, |ui| {
+        ui.horizontal(|ui| {
+            section_title(ui, "已导入");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                hint(
+                    ui,
+                    &format!(
+                        "{} 条订阅 · {} 个节点",
+                        app.subs.len(),
+                        app.subs
+                            .iter()
+                            .map(|entry| entry.nodes.len())
+                            .sum::<usize>()
+                    ),
+                );
+            });
+        });
+        ui.add_space(10.0);
+        if app.subs.is_empty() {
+            empty_state(
+                ui,
+                "还没有订阅",
+                "在上面粘贴链接导入一条，节点会出现在「节点」页",
+            );
+            return;
+        }
+        let entries: Vec<(u32, String, String, String, String, usize)> = app
+            .subs
+            .iter()
+            .map(|entry| {
+                (
+                    entry.id,
+                    entry.name.clone(),
+                    entry.url.clone(),
+                    entry.format.clone(),
+                    entry.imported_at.clone(),
+                    entry.nodes.len(),
+                )
+            })
+            .collect();
+        for (id, name, url, format, imported_at, count) in entries {
+            egui::Frame::none()
+                .fill(SURFACE_SOFT)
+                .rounding(egui::Rounding::same(12.0))
+                .inner_margin(egui::Margin::symmetric(14.0, 12.0))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(&name).size(14.0).strong().color(TEXT));
+                                pill(
+                                    ui,
+                                    &if format.is_empty() {
+                                        "订阅".to_string()
+                                    } else {
+                                        format.clone()
+                                    },
+                                    MUTED,
+                                    Color32::WHITE,
+                                );
+                                pill(ui, &format!("{count} 节点"), PRIMARY, PRIMARY_SOFT);
+                            });
+                            ui.add_space(3.0);
+                            ui.label(RichText::new(truncate(&url, 64)).size(11.5).color(FAINT));
+                            if !imported_at.is_empty() {
+                                ui.label(
+                                    RichText::new(format!("导入于 {imported_at}"))
+                                        .size(11.0)
+                                        .color(FAINT),
+                                );
+                            }
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if danger_button(ui, "删除").clicked() {
+                                app.remove_subscription(id, name.clone());
+                            }
+                            ui.add_space(6.0);
+                            if ghost_button(ui, "刷新", !busy).clicked() {
+                                app.refresh_subscription(id);
+                            }
+                        });
+                    });
+                });
+            ui.add_space(8.0);
+        }
+    });
+
+    if !app.subs.is_empty() {
+        ui.add_space(12.0);
+        card(ui, 16.0, |ui| {
+            hint(
+                ui,
+                "刷新会重新下载节点并覆盖这一条：节点名变了以后，之前锁定的线路会自动回到自动选择。",
+            );
+        });
+    }
+}

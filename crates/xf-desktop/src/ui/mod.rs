@@ -1,0 +1,1076 @@
+//! 界面外壳：左侧导航 + 右侧内容区。
+//!
+//! 页面本身在同目录的几个文件里，按「一页一件事」拆开：
+//! 首页（连接与实时状态）、游戏库、节点、订阅、设置、日志。
+//!
+//! 状态读取刻意用 `try_lock`：常驻循环会长时间持有引擎锁跑测速，
+//! 界面抢不到锁时继续显示上一帧的快照，而不是把窗口卡住或显示成空状态。
+
+mod home;
+mod library;
+mod logs;
+mod nodes;
+mod settings;
+mod subscriptions;
+
+use crate::engine::{now_ms, AccelTarget, Engine, SharedStatus};
+use crate::games::{self, Detection};
+use crate::store::DataStore;
+use crate::theme::{self, *};
+use crate::tray::{Tray, TrayCommand};
+use eframe::egui;
+use egui::{Align2, Color32, RichText, Vec2};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::runtime::Handle;
+use tokio::sync::Mutex;
+use xf_core::catalog::Game;
+use xf_core::settings::Settings;
+
+/// 一页 = 侧栏一项。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    Home,
+    Library,
+    Nodes,
+    Subscriptions,
+    Settings,
+    Logs,
+}
+
+impl Page {
+    pub const ALL: [Page; 6] = [
+        Page::Home,
+        Page::Library,
+        Page::Nodes,
+        Page::Subscriptions,
+        Page::Settings,
+        Page::Logs,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Page::Home => "首页",
+            Page::Library => "游戏库",
+            Page::Nodes => "节点",
+            Page::Subscriptions => "订阅",
+            Page::Settings => "设置",
+            Page::Logs => "日志",
+        }
+    }
+}
+
+/// 节点列表行：延迟、区域、地址都在这一格里备齐，页面只管排版。
+#[derive(Clone)]
+pub struct NodeRow {
+    pub name: String,
+    pub kind: String,
+    pub server: String,
+    pub region: String,
+    pub latency: Option<f64>,
+}
+
+/// 引擎状态的一次快照。
+#[derive(Clone)]
+pub struct Snapshot {
+    pub connected: bool,
+    pub target_label: String,
+    pub scope_global: bool,
+    pub selected: Option<String>,
+    pub nodes: Vec<NodeRow>,
+    pub usage_ms: i64,
+    pub connected_since: Option<i64>,
+    pub core_version: Option<String>,
+    pub mode_tun: bool,
+    pub mixed_port: u16,
+    pub net: String,
+    pub down_bps: u64,
+    pub up_bps: u64,
+    pub test_running: bool,
+    pub tested: usize,
+    pub total: usize,
+    pub alive: usize,
+    pub logs: Vec<(String, String)>,
+    pub core_logs: Vec<(String, String)>,
+}
+
+pub struct Toast {
+    pub text: String,
+    pub error: bool,
+    pub at: Instant,
+}
+
+pub enum UpdateState {
+    Idle,
+    Checking,
+    Latest,
+    Available {
+        version: String,
+        url: String,
+        size: u64,
+        notes: Vec<String>,
+    },
+    Failed(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LogSource {
+    App,
+    Core,
+}
+
+pub struct XfApp {
+    pub engine: Arc<Mutex<Engine>>,
+    pub runtime: Handle,
+    pub shared: Arc<SharedStatus>,
+    pub settings: Settings,
+    pub page: Page,
+    pub snapshot: Option<Snapshot>,
+
+    /// 游戏库：清单 + 本机扫描结果。
+    pub games: Vec<Game>,
+    pub exes: HashMap<String, PathBuf>,
+    pub installed: usize,
+    pub steam_apps: usize,
+    pub selected_game: Option<String>,
+    pub game_query: String,
+    pub game_category: String,
+    /// 只显示已安装（默认开）——《我的游戏》的默认视图。
+    pub installed_only: bool,
+    pub detect_pending: bool,
+    detect_tx: Sender<Detection>,
+    detect_rx: Receiver<Detection>,
+
+    pub node_query: String,
+
+    pub sub_url: String,
+    pub sub_message: Option<(String, bool)>,
+    /// 订阅列表缓存：`nodes.json` 里带着全部节点，每帧重读太浪费。
+    pub subs: Vec<crate::store::SubscriptionEntry>,
+    pub subs_loaded: bool,
+    sub_busy_prev: bool,
+
+    pub port_input: String,
+    pub tun_mode: bool,
+    pub test_url_input: String,
+    pub auto_interval_input: String,
+    pub split_china: bool,
+
+    pub log_source: LogSource,
+    pub log_only_errors: bool,
+
+    pub update_state: UpdateState,
+
+    pub toast: Option<Toast>,
+
+    /// 建连/断开/改设置这类会动到内核的操作。
+    pub op_busy: Arc<AtomicBool>,
+    /// 订阅网络请求。
+    pub sub_busy: Arc<AtomicBool>,
+    /// 更新检查。
+    pub update_busy: Arc<AtomicBool>,
+    /// 首帧是否已按显示器与缩放比重设过窗口尺寸。
+    sized: bool,
+
+    tray: Option<Tray>,
+}
+
+impl XfApp {
+    pub fn new(
+        engine: Arc<Mutex<Engine>>,
+        runtime: Handle,
+        shared: Arc<SharedStatus>,
+        settings: Settings,
+        tray: Option<Tray>,
+    ) -> Self {
+        let (detect_tx, detect_rx) = channel();
+        let mut app = Self {
+            engine,
+            runtime,
+            shared,
+            port_input: u32::from(settings.mixed_port()).to_string(),
+            tun_mode: settings.tun_enabled(),
+            test_url_input: settings.test_url.clone(),
+            auto_interval_input: settings.full_test_interval.to_string(),
+            split_china: settings.split_china,
+            settings,
+            page: Page::Home,
+            snapshot: None,
+            games: Vec::new(),
+            exes: HashMap::new(),
+            installed: 0,
+            steam_apps: 0,
+            selected_game: None,
+            game_query: String::new(),
+            game_category: xf_core::catalog::ALL_CATEGORIES.to_string(),
+            installed_only: true,
+            detect_pending: true,
+            detect_tx,
+            detect_rx,
+            node_query: String::new(),
+            sub_url: String::new(),
+            sub_message: None,
+            subs: Vec::new(),
+            subs_loaded: false,
+            sub_busy_prev: false,
+            log_source: LogSource::App,
+            log_only_errors: false,
+            update_state: UpdateState::Idle,
+            toast: None,
+            op_busy: Arc::new(AtomicBool::new(false)),
+            sub_busy: Arc::new(AtomicBool::new(false)),
+            update_busy: Arc::new(AtomicBool::new(false)),
+            sized: false,
+
+            tray,
+        };
+
+        app.spawn_detect();
+        app.spawn_tick_loop();
+        app.reload_subs();
+        app
+    }
+
+    /// 重新读一次订阅列表（导入/刷新/删除之后调用）。
+    pub fn reload_subs(&mut self) {
+        self.subs = DataStore::resolve().load_subscriptions();
+        self.subs_loaded = true;
+    }
+
+    /// 区服偏好：只落盘，下次加速时生效——已连接时换区服要整份配置重建，
+    /// 悄悄断开用户正在用的连接比「请重新点一次加速」更让人意外。
+    pub fn set_game_region(&mut self, game_id: String, region_id: String) {
+        self.settings
+            .game_regions
+            .insert(game_id.clone(), region_id.clone());
+        let engine = self.engine.clone();
+        self.runtime.spawn(async move {
+            let mut guard = engine.lock().await;
+            let _ = guard
+                .update_settings(|settings| {
+                    settings.game_regions.insert(game_id, region_id);
+                })
+                .await;
+        });
+        self.toast("区服已保存，重新点「只加速这款游戏」生效", false);
+    }
+
+    /// 启动游戏：没连上就先按这款游戏建连，再交给 Steam / explorer 拉起。
+    pub fn launch_game(&mut self, game: Game) {
+        if self.busy() {
+            return;
+        }
+        self.op_busy.store(true, Ordering::SeqCst);
+        let engine = self.engine.clone();
+        let busy = self.op_busy.clone();
+        let exe = self.exes.get(&game.id).cloned();
+        let saved = self.settings.game_paths.get(&game.id).cloned();
+        let tunnel = if self.tun_mode {
+            xf_core::config::TunnelMode::Tun
+        } else {
+            xf_core::config::TunnelMode::System
+        };
+        let regions = xf_core::regions::game_regions_for(&game.id, None);
+        let saved_region = self
+            .settings
+            .game_regions
+            .get(&game.id)
+            .cloned()
+            .unwrap_or_default();
+        let region = xf_core::regions::pick_region(&regions, &saved_region).cloned();
+        self.runtime.spawn(async move {
+            let mut guard = engine.lock().await;
+            if !guard.connected {
+                let node_names: Vec<String> =
+                    guard.nodes.iter().map(|node| node.name.clone()).collect();
+                let refs: Vec<&str> = node_names.iter().map(String::as_str).collect();
+                let plan = xf_core::regions::region_plan(region.as_ref(), &refs);
+                let target = AccelTarget::Game {
+                    profile: Some(games::profile_for(&game, exe.as_deref())),
+                    region_nodes: plan.candidates,
+                };
+                if let Err(error) = guard.connect_scoped(tunnel, target).await {
+                    notify_call(format!("建连失败: {error}"), true);
+                    busy.store(false, Ordering::SeqCst);
+                    return;
+                }
+                let _ = guard.measure_all(5000).await;
+            }
+            match games::launch(&game, exe.as_deref(), saved.as_ref()) {
+                Ok(message) => notify_call(message, false),
+                Err(error) => notify_call(error, true),
+            }
+            busy.store(false, Ordering::SeqCst);
+        });
+    }
+
+    pub fn install_fonts(&self, ctx: &egui::Context) {
+        crate::ui::install_cjk_font(ctx);
+        theme::apply(ctx);
+    }
+
+    // ------------------------------------------------------------ 后台任务
+
+    /// 常驻循环：心跳、自动测速、内核自愈都在 `Engine::tick` 里。
+    fn spawn_tick_loop(&self) {
+        let engine = self.engine.clone();
+        self.runtime.spawn(async move {
+            loop {
+                {
+                    let mut guard = engine.lock().await;
+                    let now = now_ms();
+                    guard.tick(now).await;
+                }
+                tokio::time::sleep(Duration::from_millis(1000)).await;
+            }
+        });
+    }
+
+    pub fn spawn_detect(&self) {
+        let store = DataStore::resolve();
+        let settings = self.settings.clone();
+        let tx = self.detect_tx.clone();
+        std::thread::spawn(move || {
+            let result = games::detect(&store, &settings);
+            let _ = tx.send(result);
+        });
+    }
+
+    fn poll_detect(&mut self) {
+        loop {
+            match self.detect_rx.try_recv() {
+                Ok(detection) => {
+                    self.games = detection.games;
+                    self.exes = detection.exes;
+                    self.installed = detection.installed;
+                    self.steam_apps = detection.steam_apps;
+                    self.detect_pending = false;
+                    if self.selected_game.is_none() {
+                        self.selected_game = self
+                            .games
+                            .iter()
+                            .find(|game| game.installed)
+                            .or_else(|| self.games.first())
+                            .map(|game| game.id.clone());
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    self.detect_pending = false;
+                    break;
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ 动作
+
+    pub fn toast(&mut self, text: impl Into<String>, error: bool) {
+        self.toast = Some(Toast {
+            text: text.into(),
+            error,
+            at: Instant::now(),
+        });
+    }
+
+    fn busy(&self) -> bool {
+        self.op_busy.load(Ordering::SeqCst)
+    }
+
+    pub fn connect(&mut self, target: AccelTarget) {
+        if self.busy() {
+            return;
+        }
+        self.op_busy.store(true, Ordering::SeqCst);
+        let engine = self.engine.clone();
+        let busy = self.op_busy.clone();
+        let tunnel = if self.tun_mode {
+            xf_core::config::TunnelMode::Tun
+        } else {
+            xf_core::config::TunnelMode::System
+        };
+        self.runtime.spawn(async move {
+            let mut guard = engine.lock().await;
+            let result = guard.connect_scoped(tunnel, target).await;
+            match result {
+                Ok(()) => {
+                    // 刚连上先测一轮，界面上的延迟才有数。
+                    let _ = guard.measure_all(5000).await;
+                    if guard.settings.auto_select && guard.settings.selected_node.is_empty() {
+                        let _ = guard.select_fastest().await;
+                    }
+                }
+                Err(error) => guard.push_log("error", &format!("建连失败: {error}")),
+            }
+            busy.store(false, Ordering::SeqCst);
+        });
+    }
+
+    pub fn disconnect(&mut self) {
+        if self.busy() {
+            return;
+        }
+        self.op_busy.store(true, Ordering::SeqCst);
+        let engine = self.engine.clone();
+        let busy = self.op_busy.clone();
+        self.runtime.spawn(async move {
+            let mut guard = engine.lock().await;
+            let _ = guard.disconnect().await;
+            busy.store(false, Ordering::SeqCst);
+        });
+    }
+
+    pub fn measure(&mut self) {
+        if self.busy() {
+            return;
+        }
+        self.op_busy.store(true, Ordering::SeqCst);
+        let engine = self.engine.clone();
+        let busy = self.op_busy.clone();
+        self.runtime.spawn(async move {
+            let mut guard = engine.lock().await;
+            let _ = guard.measure_all(5000).await;
+            busy.store(false, Ordering::SeqCst);
+        });
+    }
+
+    pub fn choose_node(&mut self, name: Option<String>) {
+        let engine = self.engine.clone();
+        let connected = self
+            .snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.connected)
+            .unwrap_or(false);
+        match name {
+            None => {
+                self.runtime.spawn(async move {
+                    let mut guard = engine.lock().await;
+                    if guard.connected {
+                        let _ = guard.select_fastest().await;
+                        guard.prefer_node(None);
+                    } else {
+                        guard.prefer_node(None);
+                    }
+                });
+            }
+            Some(name) => {
+                if self.busy() {
+                    return;
+                }
+                let busy = self.op_busy.clone();
+                if connected {
+                    busy.store(true, Ordering::SeqCst);
+                }
+                self.runtime.spawn(async move {
+                    let mut guard = engine.lock().await;
+                    if guard.connected {
+                        if let Err(error) = guard.select_node(&name).await {
+                            guard.push_log("error", &format!("切换节点失败: {error}"));
+                        }
+                    } else {
+                        guard.prefer_node(Some(&name));
+                    }
+                    busy.store(false, Ordering::SeqCst);
+                });
+            }
+        }
+    }
+
+    pub fn import_subscription(&mut self) {
+        if self.sub_busy.load(Ordering::SeqCst) {
+            return;
+        }
+        let url = self.sub_url.trim().to_string();
+        if url.is_empty() {
+            self.sub_message = Some(("请先填写订阅链接".to_string(), true));
+            return;
+        }
+        self.sub_busy.store(true, Ordering::SeqCst);
+        self.sub_message = Some(("正在导入…".to_string(), false));
+        let engine = self.engine.clone();
+        let busy = self.sub_busy.clone();
+        self.runtime.spawn(async move {
+            let store = DataStore::resolve();
+            let outcome = match crate::subscriptions::import(&store, &url).await {
+                Ok(report) => {
+                    let mut guard = engine.lock().await;
+                    guard.reload_nodes();
+                    let count = report.entry.nodes.len();
+                    notify_call(
+                        format!(
+                            "{}成功：{} 个节点{}",
+                            if report.replaced { "更新" } else { "导入" },
+                            count,
+                            if report.errors.is_empty() {
+                                String::new()
+                            } else {
+                                format!("，{} 条解析失败", report.errors.len())
+                            }
+                        ),
+                        false,
+                    );
+                    None
+                }
+                Err(error) => Some(error),
+            };
+            busy.store(false, Ordering::SeqCst);
+            if let Some(error) = outcome {
+                notify_call(format!("导入失败: {error}"), true);
+            }
+        });
+        // 结果由后台任务写进 toast，这里立刻把输入框恢复成可用。
+        self.sub_url.clear();
+    }
+
+    pub fn refresh_subscription(&mut self, id: u32) {
+        if self.sub_busy.load(Ordering::SeqCst) {
+            return;
+        }
+        self.sub_busy.store(true, Ordering::SeqCst);
+        self.sub_message = Some(("正在刷新…".to_string(), false));
+        let engine = self.engine.clone();
+        let busy = self.sub_busy.clone();
+        self.runtime.spawn(async move {
+            let result = crate::subscriptions::refresh(&DataStore::resolve(), id).await;
+            match result {
+                Ok(report) => {
+                    let mut guard = engine.lock().await;
+                    guard.reload_nodes();
+                    notify_call(
+                        format!("已刷新：{} 个节点", report.entry.nodes.len()),
+                        false,
+                    );
+                }
+                Err(error) => notify_call(format!("刷新失败: {error}"), true),
+            }
+            busy.store(false, Ordering::SeqCst);
+        });
+    }
+
+    pub fn remove_subscription(&mut self, id: u32, name: String) {
+        if self.sub_busy.load(Ordering::SeqCst) {
+            return;
+        }
+        let engine = self.engine.clone();
+        self.runtime.spawn(async move {
+            let result = crate::subscriptions::remove(&DataStore::resolve(), id);
+            match result {
+                Ok(()) => {
+                    let mut guard = engine.lock().await;
+                    guard.reload_nodes();
+                    notify_call(format!("已删除订阅 {name}"), false);
+                }
+                Err(error) => notify_call(format!("删除失败: {error}"), true),
+            }
+        });
+    }
+
+    pub fn save_settings(&mut self) {
+        if self.busy() {
+            return;
+        }
+        let port: u32 = self.port_input.trim().parse().unwrap_or(0);
+        if !(1024..=65535).contains(&port) {
+            self.toast("端口需在 1024-65535 之间", true);
+            return;
+        }
+        let interval: u64 = self.auto_interval_input.trim().parse().unwrap_or(0);
+        if !(60..=3600).contains(&interval) {
+            self.toast("全量测速间隔需在 60-3600 秒之间", true);
+            return;
+        }
+        let test_url = xf_core::settings::normalize_test_url(&self.test_url_input);
+        let tun = self.tun_mode;
+        let split_china = self.split_china;
+        self.op_busy.store(true, Ordering::SeqCst);
+        let engine = self.engine.clone();
+        let busy = self.op_busy.clone();
+        self.runtime.spawn(async move {
+            let mut guard = engine.lock().await;
+            let result = guard
+                .update_settings(|settings| {
+                    settings.mixed_port = port;
+                    settings.mode = if tun { "tun" } else { "system" }.to_string();
+                    settings.test_url = test_url;
+                    settings.full_test_interval = interval;
+                    settings.split_china = split_china;
+                })
+                .await;
+            match result {
+                Ok(()) => notify_call("设置已保存".to_string(), false),
+                Err(error) => notify_call(format!("保存失败: {error}"), true),
+            }
+            busy.store(false, Ordering::SeqCst);
+        });
+        // 设置已经落盘，界面上的副本跟着更新（重连成功由 toast 告知）。
+        self.settings.mixed_port = port;
+        self.settings.mode = if tun { "tun" } else { "system" }.to_string();
+        self.settings.full_test_interval = interval;
+        self.settings.split_china = split_china;
+    }
+
+    pub fn check_update(&mut self) {
+        if self.update_busy.load(Ordering::SeqCst) {
+            return;
+        }
+        self.update_busy.store(true, Ordering::SeqCst);
+        self.update_state = UpdateState::Checking;
+        let engine = self.engine.clone();
+        let busy = self.update_busy.clone();
+        self.runtime.spawn(async move {
+            let current = env!("CARGO_PKG_VERSION");
+            match xf_net::updates::latest_release("xiaofengxfc/xf-jsQ", None).await {
+                Ok(release) => {
+                    let mut guard = engine.lock().await;
+                    guard.push_log("info", &format!("检查更新: 最新 {}", release.version));
+                    drop(guard);
+                    let newest =
+                        xf_net::updates::newer_release(&release, current).map(|item| item.clone());
+                    let state = match newest {
+                        Some(found) => {
+                            let asset = xf_net::updates::pick_installer(&found.assets, &[".exe"])
+                                .or_else(|| found.assets.first());
+                            UpdateState::Available {
+                                version: found.version.clone(),
+                                url: asset.map(|item| item.url.clone()).unwrap_or_default(),
+                                size: asset.map(|item| item.size).unwrap_or(0),
+                                notes: xf_net::updates::changelog_items(&found.notes),
+                            }
+                        }
+                        None => UpdateState::Latest,
+                    };
+                    // 结果写回界面的唯一通道：把状态放进 toast 不够，页面要长期显示。
+                    *UPDATE_SINK
+                        .lock()
+                        .unwrap_or_else(|broken| broken.into_inner()) = Some(state);
+                }
+                Err(error) => {
+                    *UPDATE_SINK
+                        .lock()
+                        .unwrap_or_else(|broken| broken.into_inner()) =
+                        Some(UpdateState::Failed(error));
+                }
+            }
+            busy.store(false, Ordering::SeqCst);
+        });
+    }
+
+    fn drain_async_results(&mut self) {
+        let pending: Vec<(String, bool)> = {
+            let mut queue = TOASTS.lock().unwrap_or_else(|broken| broken.into_inner());
+            std::mem::take(&mut *queue)
+        };
+        if let Some((text, error)) = pending.into_iter().last() {
+            self.toast = Some(Toast {
+                text,
+                error,
+                at: Instant::now(),
+            });
+        }
+        let latest = UPDATE_SINK
+            .lock()
+            .unwrap_or_else(|broken| broken.into_inner())
+            .take();
+        if let Some(state) = latest {
+            self.update_state = state;
+        }
+        // 订阅后台任务刚结束：磁盘上的 nodes.json 变了，列表缓存要重读一次。
+        let busy_now = self.sub_busy.load(Ordering::SeqCst);
+        if self.sub_busy_prev && !busy_now {
+            self.subs_loaded = false;
+        }
+        self.sub_busy_prev = busy_now;
+    }
+
+    // ------------------------------------------------------------ 快照
+
+    fn take_snapshot(&mut self) {
+        let shared = self.shared.clone();
+        let Ok(guard) = self.engine.try_lock() else {
+            // 引擎正在跑测速/自愈：保留上一帧，别把界面刷成空。
+            self.apply_shared(&shared);
+            return;
+        };
+        let latencies: HashMap<&str, Option<f64>> = guard
+            .latencies
+            .iter()
+            .map(|item| (item.name.as_str(), item.avg))
+            .collect();
+        let nodes = guard
+            .nodes
+            .iter()
+            .map(|node| NodeRow {
+                name: node.name.clone(),
+                kind: node.kind.clone(),
+                server: node.server.clone(),
+                region: xf_core::regions::node_region_label(&xf_core::regions::node_region(
+                    &node.name,
+                )),
+                latency: latencies.get(node.name.as_str()).copied().flatten(),
+            })
+            .collect();
+        let connected_since = guard.connected_since();
+        self.snapshot = Some(Snapshot {
+            connected: guard.connected,
+            target_label: guard.target.label(),
+            scope_global: !guard.target.is_game(),
+            selected: guard.selected.clone(),
+            nodes,
+            usage_ms: guard.usage().total_ms,
+            connected_since,
+            core_version: guard.core_version.clone(),
+            mode_tun: guard.settings.tun_enabled(),
+            mixed_port: guard.settings.mixed_port(),
+            net: shared.net_label(),
+            down_bps: shared.down_bps.load(Ordering::SeqCst),
+            up_bps: shared.up_bps.load(Ordering::SeqCst),
+            test_running: shared.test_running.load(Ordering::SeqCst),
+            tested: shared.tested.load(Ordering::SeqCst),
+            total: shared.total.load(Ordering::SeqCst),
+            alive: shared.alive.load(Ordering::SeqCst),
+            logs: guard
+                .logs
+                .iter()
+                .rev()
+                .take(300)
+                .rev()
+                .map(|line| (line.level.clone(), format!("{} {}", line.at, line.line)))
+                .collect(),
+            core_logs: guard
+                .core_logs()
+                .iter()
+                .rev()
+                .take(300)
+                .rev()
+                .map(|line| (line.level.clone(), format!("{} {}", line.at, line.line)))
+                .collect(),
+        });
+    }
+
+    fn apply_shared(&mut self, shared: &Arc<SharedStatus>) {
+        if let Some(snapshot) = self.snapshot.as_mut() {
+            snapshot.net = shared.net_label();
+            snapshot.down_bps = shared.down_bps.load(Ordering::SeqCst);
+            snapshot.up_bps = shared.up_bps.load(Ordering::SeqCst);
+            snapshot.test_running = shared.test_running.load(Ordering::SeqCst);
+            snapshot.tested = shared.tested.load(Ordering::SeqCst);
+            snapshot.total = shared.total.load(Ordering::SeqCst);
+            snapshot.alive = shared.alive.load(Ordering::SeqCst);
+        }
+    }
+
+    // ------------------------------------------------------------ 侧栏
+
+    fn sidebar(&mut self, ctx: &egui::Context) {
+        egui::SidePanel::left("nav")
+            .exact_width(216.0)
+            .resizable(false)
+            .frame(
+                egui::Frame::none()
+                    .fill(SURFACE)
+                    .inner_margin(egui::Margin::symmetric(14.0, 18.0))
+                    .stroke(egui::Stroke::new(1.0_f32, BORDER)),
+            )
+            .show(ctx, |ui| {
+                // 导航项之间留 2px 就够：留默认的 10px 会让六项占掉大半屏，显得松散。
+                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.horizontal(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(30.0), egui::Sense::hover());
+                    ui.painter()
+                        .rect_filled(rect, egui::Rounding::same(9.0), PRIMARY);
+                    ui.painter().text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        "XF",
+                        egui::FontId::new(13.0, egui::FontFamily::Proportional),
+                        egui::Color32::WHITE,
+                    );
+                    ui.add_space(2.0);
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new("XF Accelerator")
+                                .size(14.0)
+                                .strong()
+                                .color(TEXT),
+                        );
+                        ui.label(
+                            RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                                .size(11.0)
+                                .color(FAINT),
+                        );
+                    });
+                });
+                ui.add_space(18.0);
+                let mut goto = None;
+                for page in Page::ALL {
+                    if theme::nav_item(ui, page.label(), self.page == page).clicked() {
+                        goto = Some(page);
+                    }
+                    ui.add_space(2.0);
+                }
+                if let Some(page) = goto {
+                    self.page = page;
+                }
+
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                    ui.add_space(4.0);
+                    let connected = self
+                        .snapshot
+                        .as_ref()
+                        .map(|snapshot| snapshot.connected)
+                        .unwrap_or(false);
+                    let busy = self.busy();
+                    let label = if connected {
+                        "断开加速"
+                    } else {
+                        "开始加速"
+                    };
+                    let width = ui.available_width();
+                    let button = egui::Button::new(
+                        RichText::new(label).size(13.5).color(egui::Color32::WHITE),
+                    )
+                    .fill(if connected {
+                        DANGER
+                    } else if busy {
+                        egui::Color32::from_rgb(0xB4, 0xC6, 0xEC)
+                    } else {
+                        PRIMARY
+                    })
+                    .stroke(egui::Stroke::NONE)
+                    .rounding(egui::Rounding::same(10.0))
+                    .min_size(Vec2::new(width, 36.0));
+                    if ui.add_enabled(!busy, button).clicked() {
+                        if connected {
+                            self.disconnect();
+                        } else {
+                            self.connect(default_target());
+                        }
+                    }
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        theme::status_pill(ui, connected);
+                        if let Some(snapshot) = &self.snapshot {
+                            if connected {
+                                ui.label(
+                                    RichText::new(if snapshot.scope_global {
+                                        "全局"
+                                    } else {
+                                        "游戏"
+                                    })
+                                    .size(11.5)
+                                    .color(MUTED),
+                                );
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                    // 线路名只在连上时出现：没连接时这行只是噪音。
+                    if connected {
+                        if let Some(name) = self
+                            .snapshot
+                            .as_ref()
+                            .and_then(|snapshot| snapshot.selected.clone())
+                        {
+                            ui.label(RichText::new(truncate(&name, 18)).size(11.5).color(FAINT));
+                        }
+                    }
+                });
+            });
+    }
+
+    fn header(&mut self, ui: &mut egui::Ui) {
+        let (title, subtitle) = match self.page {
+            Page::Home => (
+                "加速",
+                if self
+                    .snapshot
+                    .as_ref()
+                    .map(|snapshot| snapshot.connected)
+                    .unwrap_or(false)
+                {
+                    "连接正常，实时状态每 5 秒刷新"
+                } else {
+                    "选好节点后点「开始加速」，也可以先在游戏库里挑一款游戏"
+                },
+            ),
+            Page::Library => ("游戏库", "只显示本机已安装的游戏，选中后可单独加速"),
+            Page::Nodes => ("节点", "延迟越低越好；手动选一条线路后会锁定它"),
+            Page::Subscriptions => ("订阅", "粘贴机场订阅链接即可导入，可随时刷新或删除"),
+            Page::Settings => ("设置", "改动会立即保存；已连接时会按新设置重建连接"),
+            Page::Logs => ("日志", "排查问题时先看程序日志，再看内核日志"),
+        };
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(RichText::new(title).size(22.0).strong().color(TEXT));
+                ui.label(RichText::new(subtitle).size(12.5).color(MUTED));
+            });
+            if self.page == Page::Home {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if let Some(snapshot) = &self.snapshot {
+                        if snapshot.test_running {
+                            hint(
+                                ui,
+                                &format!("测速中 {}/{}", snapshot.tested, snapshot.total),
+                            );
+                        }
+                    }
+                });
+            }
+        });
+        ui.add_space(16.0);
+    }
+}
+
+/// 未指定游戏时点「开始加速」＝全局加速。
+fn default_target() -> AccelTarget {
+    AccelTarget::Global
+}
+
+pub fn truncate(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{head}…")
+}
+
+/// 后台任务不能直接碰 `self`：写一条提示就投进这个全局队列，界面每帧取走。
+///
+/// 用全局静态而不是 thread_local——后台任务跑在 tokio 的工作线程上。
+pub fn notify_call(text: impl Into<String>, error: bool) {
+    let mut queue = TOASTS.lock().unwrap_or_else(|broken| broken.into_inner());
+    queue.push((text.into(), error));
+}
+
+static TOASTS: std::sync::Mutex<Vec<(String, bool)>> = std::sync::Mutex::new(Vec::new());
+static UPDATE_SINK: std::sync::Mutex<Option<UpdateState>> = std::sync::Mutex::new(None);
+
+/// 常见中文字体，按优先级尝试（ttf 优先：egui 的字体加载器不认 ttc 字体集合）。
+const CJK_FONTS: [&str; 3] = [
+    "C:\\Windows\\Fonts\\simhei.ttf",
+    "C:\\Windows\\Fonts\\msyhl.ttc",
+    "C:\\Windows\\Fonts\\msyh.ttc",
+];
+
+pub fn install_cjk_font(ctx: &egui::Context) {
+    for path in CJK_FONTS {
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        let mut fonts = egui::FontDefinitions::default();
+        fonts
+            .font_data
+            .insert("cjk".to_owned(), egui::FontData::from_owned(bytes));
+        // Proportional 与 Monospace 都要装：日志用的是等宽字体，只装前者会显示成方块。
+        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            fonts
+                .families
+                .entry(family)
+                .or_default()
+                .insert(0, "cjk".to_owned());
+        }
+        ctx.set_fonts(fonts);
+        return;
+    }
+}
+
+impl eframe::App for XfApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        ctx.request_repaint_after(Duration::from_millis(500));
+
+        if self.tray.is_some() && ctx.input(|input| input.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+        if let Some(command) = self.tray.as_ref().and_then(|tray| tray.poll()) {
+            match command {
+                TrayCommand::Show => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                TrayCommand::Disconnect => self.disconnect(),
+                TrayCommand::Elevate => {
+                    if let Ok(exe) = std::env::current_exe() {
+                        let path = exe.to_string_lossy().to_string();
+                        if xf_win::admin::restart_elevated(&path, "") {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    }
+                }
+                TrayCommand::Quit => {
+                    self.disconnect();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+
+        if !self.sized {
+            self.sized = true;
+            // 这台机器上 `with_inner_size` 是按物理像素落地的，而 egui 用逻辑点排版：
+            // 150% 缩放下两者差 1.5 倍，窗口右侧会被裁掉。首帧按「显示器 / 缩放比」重设一次才对得上。
+            if let Some(monitor) = ctx.input(|input| input.viewport().monitor_size) {
+                let points = monitor / ctx.pixels_per_point();
+                let width = (points.x * 0.9).clamp(900.0, 1400.0);
+                let height = (points.y * 0.86).clamp(560.0, 900.0);
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(width, height)));
+            }
+        }
+
+        self.poll_detect();
+        self.drain_async_results();
+        self.take_snapshot();
+
+        if let (Some(tray), Some(snapshot)) = (self.tray.as_mut(), self.snapshot.as_ref()) {
+            tray.sync(snapshot.connected, snapshot.selected.as_deref());
+        }
+
+        self.sidebar(ctx);
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::none()
+                    .fill(BG)
+                    .inner_margin(egui::Margin::symmetric(24.0, 20.0)),
+            )
+            .show(ctx, |ui| {
+                self.header(ui);
+                let snapshot = self.snapshot.clone();
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| match self.page {
+                        Page::Home => home::show(self, ui, snapshot.as_ref()),
+                        Page::Library => library::show(self, ui, snapshot.as_ref()),
+                        Page::Nodes => nodes::show(self, ui, snapshot.as_ref()),
+                        Page::Subscriptions => subscriptions::show(self, ui),
+                        Page::Settings => settings::show(self, ui, snapshot.as_ref()),
+                        Page::Logs => logs::show(self, ui, snapshot.as_ref()),
+                    });
+            });
+
+        if let Some(toast) = &self.toast {
+            if toast.at.elapsed() < Duration::from_secs(4) {
+                let (fill, fg) = if toast.error {
+                    (DANGER_SOFT, DANGER)
+                } else {
+                    (Color32::from_rgb(0x0F, 0x17, 0x2A), Color32::WHITE)
+                };
+                egui::Area::new("toast".into())
+                    .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -28.0))
+                    .show(ctx, |ui| {
+                        egui::Frame::none()
+                            .fill(fill)
+                            .rounding(egui::Rounding::same(10.0))
+                            .inner_margin(egui::Margin::symmetric(14.0, 9.0))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(&toast.text).size(13.0).color(fg));
+                            });
+                    });
+            }
+        }
+    }
+}
