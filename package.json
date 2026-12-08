@@ -10,6 +10,7 @@
     "start": "node src/index.js",
     "start:electron": "electron .",
     "test": "node --test test/*.test.js",
+    "test:android": "node scripts/test-android.mjs",
     "check": "node scripts/check-code.mjs",
     "verify": "npm run check && npm test",
     "fetch-core": "node scripts/fetch-core.js",

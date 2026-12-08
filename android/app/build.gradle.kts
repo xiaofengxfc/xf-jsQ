@@ -101,6 +101,9 @@ android {
 
 dependencies {
     implementation("androidx.core:core-ktx:1.16.0")
+    // 纯 Kotlin 逻辑的 JVM 单测（`gradlew :app:testDebugUnitTest`）。
+    // 依赖 Android 框架的东西（PackageManager / VpnService）放不进来，那些只能靠真机验证。
+    testImplementation("junit:junit:4.13.2")
 }
 
 // uniffi 的 Kotlin 绑定通过 JNA 调用 Rust 导出函数，必须带上 aar 版依赖。
