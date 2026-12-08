@@ -624,8 +624,7 @@ impl XfApp {
                     let mut guard = engine.lock().await;
                     guard.push_log("info", &format!("检查更新: 最新 {}", release.version));
                     drop(guard);
-                    let newest =
-                        xf_net::updates::newer_release(&release, current).map(|item| item.clone());
+                    let newest = xf_net::updates::newer_release(&release, current).cloned();
                     let state = match newest {
                         Some(found) => {
                             let asset = xf_net::updates::pick_installer(&found.assets, &[".exe"])

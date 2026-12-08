@@ -68,10 +68,8 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                     {
                         app.measure();
                     }
-                    if snapshot.connected {
-                        if ghost_button(ui, "自动选择", !busy).clicked() {
-                            app.choose_node(None);
-                        }
+                    if snapshot.connected && ghost_button(ui, "自动选择", !busy).clicked() {
+                        app.choose_node(None);
                     }
                 },
             );
