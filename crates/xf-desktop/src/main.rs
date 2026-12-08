@@ -1,12 +1,19 @@
-//! 桌面端骨架：无界面地跑通一遍"加载 → 建连 → 测速选路 → 健康检查 → 断开"。
+//! 桌面端入口：默认打开图形界面；带命令行开关时按开关跑无界面链路。
 //!
-//! 界面（egui）接在这一层之上；先把这条链路跑稳，界面出问题时能确定不是逻辑层的锅。
+//! 无界面那一套（建连 → 测速选路 → 健康检查 → 断开）是排障与自检用的，
+//! 命令行参数见 `--help`。
 //!
 //! 用法：
-//!   xf-desktop [--data-dir <目录>] [--tunnel|--system] [--global] [--no-measure]
+//!   xf-desktop [--ui] [--data-dir <目录>] [--tunnel|--system] [--global] [--no-measure]
+//!   xf-desktop --headless [--run <秒>]
+
+// 打包出来的 exe 是给双击用的：不开控制台子系统的话，每次启动都会先弹一个黑窗口。
+// 调试版保留控制台，`cargo run` 与自检脚本还要读它的输出。
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod engine;
 mod games;
+mod icon;
 mod store;
 mod subscriptions;
 mod theme;
@@ -28,6 +35,8 @@ struct Options {
     measure: bool,
     run_seconds: Option<u64>,
     ui: bool,
+    /// 命令行里出现了"无界面"类的开关：这种情况下不要弹窗口，按参数跑完就退出。
+    headless: bool,
     select: Option<String>,
     set_port: Option<u32>,
     help: bool,
@@ -46,6 +55,7 @@ fn parse_args() -> Options {
         measure: true,
         run_seconds: None,
         ui: false,
+        headless: false,
         select: None,
         set_port: None,
         help: false,
@@ -62,40 +72,67 @@ fn parse_args() -> Options {
                     options.data_dir = Some(PathBuf::from(value));
                 }
             }
-            "--tunnel" => options.tunnel = TunnelMode::Tun,
-            "--system" => options.tunnel = TunnelMode::System,
-            "--global" => options.global = true,
-            "--rule" => options.rule = true,
-            "--no-measure" => options.measure = false,
+            "--tunnel" => {
+                options.tunnel = TunnelMode::Tun;
+                options.headless = true;
+            }
+            "--system" => {
+                options.tunnel = TunnelMode::System;
+                options.headless = true;
+            }
+            "--global" => {
+                options.global = true;
+                options.headless = true;
+            }
+            "--rule" => {
+                options.rule = true;
+                options.headless = true;
+            }
+            "--no-measure" => {
+                options.measure = false;
+                options.headless = true;
+            }
             "--ui" => options.ui = true,
+            "--headless" => options.headless = true,
             "--run" => {
+                options.headless = true;
                 if let Some(value) = args.next() {
                     options.run_seconds = value.parse().ok();
                 }
             }
             "--select" => {
+                options.headless = true;
                 if let Some(value) = args.next() {
                     options.select = Some(value);
                 }
             }
             "--set-port" => {
+                options.headless = true;
                 if let Some(value) = args.next() {
                     options.set_port = value.parse().ok();
                 }
             }
             "--help" | "-h" => options.help = true,
-            "--check-update" => options.check_update = true,
+            "--check-update" => {
+                options.check_update = true;
+                options.headless = true;
+            }
             "--install-update" => {
+                options.headless = true;
                 if let Some(value) = args.next() {
                     options.install_update = Some(value);
                 }
             }
             "--parse-subscription" => {
+                options.headless = true;
                 if let Some(value) = args.next() {
                     options.parse_subscription = Some(value);
                 }
             }
-            "--bench" => options.bench = true,
+            "--bench" => {
+                options.bench = true;
+                options.headless = true;
+            }
             other => eprintln!("忽略未知参数: {other}"),
         }
     }
@@ -167,8 +204,9 @@ async fn main() {
         println!(
             "XF Accelerator {}\n\
              \n用法: xf-desktop [选项]\n\
-             \n  （无参数）        无界面跑一遍：建连 → 测速选路 → 健康检查 → 断开\n\
-             \n  --ui              打开图形界面\n\
+             \n  （无参数）        打开图形界面（桌面快捷方式用的就是这个）\n\
+             \n  --ui              显式打开图形界面\n\
+             \n  --headless       无界面跑一遍：建连 → 测速选路 → 健康检查 → 断开\n\
              \n  --system         系统代理模式（默认）\n\
              \n  --tunnel         TUN 模式（需要管理员权限）\n\
              \n  --global         全局代理（所有流量走节点）\n\
@@ -265,7 +303,8 @@ async fn main() {
         }
         return;
     }
-    if options.ui {
+    // 双击 exe（或从快捷方式启动）要直接进界面：只有显式给了无界面开关才跑命令行那一套。
+    if !options.headless || options.ui {
         run_ui(options);
         return;
     }
@@ -294,11 +333,30 @@ fn run_ui(options: Options) {
         eprintln!("托盘创建失败，窗口关闭将直接退出");
     }
     let runtime = tokio::runtime::Handle::current();
+    // 窗口大小按主屏工作区算，并且一开始就定好：中途改尺寸会让窗口先小后大跳一下，
+    // 尺寸算大了还会把右侧内容顶到屏幕外。
+    let mut viewport = eframe::egui::ViewportBuilder::default()
+        .with_min_inner_size([880.0, 560.0])
+        .with_title("XF Accelerator");
+    match xf_win::screen::work_area_points() {
+        Some((screen_w, screen_h)) => {
+            let width = (screen_w * 0.92).clamp(880.0, 1400.0);
+            let height = (screen_h * 0.9).clamp(560.0, 900.0);
+            viewport = viewport.with_inner_size([width, height]).with_position([
+                ((screen_w - width) / 2.0).max(0.0),
+                ((screen_h - height) / 2.0).max(0.0),
+            ]);
+        }
+        None => {
+            viewport = viewport.with_inner_size([1180.0, 760.0]);
+        }
+    }
+    // 窗口/任务栏图标：和 exe 里那份是同一张图，任务栏上不会再出现默认的空白图标。
+    if let Some(icon) = icon::window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let native_options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([1040.0, 660.0])
-            .with_min_inner_size([900.0, 580.0])
-            .with_title("XF Accelerator"),
+        viewport,
         ..Default::default()
     };
     let result = eframe::run_native(

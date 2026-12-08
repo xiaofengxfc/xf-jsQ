@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 通知栏小图标：系统只认单色图形，会用它的 alpha 通道染色。
+     以前这里用的是 @mipmap/ic_launcher（彩色启动图），状态栏上显示成一团彩色缩略图，
+     看起来像"没有图标"；换成这张纯白盾牌就正常了。 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M12,2 L20.5,5.6 V12.2 C20.5,16.6 16.9,20.2 12,22 C7.1,20.2 3.5,16.6 3.5,12.2 V5.6 Z" />
+</vector>

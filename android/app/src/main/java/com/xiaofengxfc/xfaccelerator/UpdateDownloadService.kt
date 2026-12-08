@@ -56,7 +56,7 @@ class UpdateDownloadService : Service() {
         return builder
             .setContentTitle("正在下载 XF Accelerator 更新")
             .setContentText(text)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_stat_xf)
             .setProgress(100, percent, false)
             .setOnlyAlertOnce(true)
             .setOngoing(true)
@@ -78,7 +78,7 @@ class UpdateDownloadService : Service() {
         return builder
             .setContentTitle("XF Accelerator 更新已下载")
             .setContentText("v" + version + " 已下载完成，点击安装")
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_stat_xf)
             .setContentIntent(pending)
             .setAutoCancel(true)
             .build()

@@ -25,69 +25,9 @@ pub struct Tray {
     connected: bool,
 }
 
-/// 托盘图标：优先用产物里的 `public/icon-192.png`，解不出来再退回纯色占位。
-///
-/// 只引 `png` 解码器（几百 KB），不为了一个图标把整个 `image` 依赖拉进来。
+/// 托盘图标：用编进 exe 的那份图（见 `crate::icon`），解不出来再退回纯色占位。
 fn load_icon() -> Icon {
-    if let Some(icon) = load_icon_from_png() {
-        return icon;
-    }
-    placeholder_icon()
-}
-
-fn icon_candidates() -> Vec<std::path::PathBuf> {
-    let mut out = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        let mut dir = exe.parent().map(std::path::Path::to_path_buf);
-        while let Some(current) = dir {
-            out.push(current.join("public").join("icon-192.png"));
-            out.push(
-                current
-                    .join("resources")
-                    .join("public")
-                    .join("icon-192.png"),
-            );
-            dir = current.parent().map(std::path::Path::to_path_buf);
-        }
-    }
-    out
-}
-
-fn load_icon_from_png() -> Option<Icon> {
-    for path in icon_candidates() {
-        let Ok(bytes) = std::fs::read(&path) else {
-            continue;
-        };
-        let Ok(decoder) = png::Decoder::new(std::io::Cursor::new(bytes)).read_info() else {
-            continue;
-        };
-        let info = decoder.info();
-        let (width, height) = (info.width, info.height);
-        let mut reader = decoder;
-        let mut buffer = vec![0_u8; reader.output_buffer_size().unwrap_or(0)];
-        if reader.next_frame(&mut buffer).is_err() {
-            continue;
-        }
-        // 托盘点位很小，按最近邻缩到 32×32 就够，避免为一次缩放引入额外依赖。
-        let target = 32_u32;
-        let mut rgba = Vec::with_capacity((target * target * 4) as usize);
-        for y in 0..target {
-            for x in 0..target {
-                let sx = (x * width / target).min(width.saturating_sub(1));
-                let sy = (y * height / target).min(height.saturating_sub(1));
-                let offset = ((sy * width + sx) * 4) as usize;
-                if offset + 4 <= buffer.len() {
-                    rgba.extend_from_slice(&buffer[offset..offset + 4]);
-                } else {
-                    rgba.extend_from_slice(&[0x25, 0x63, 0xeb, 0xff]);
-                }
-            }
-        }
-        if let Ok(icon) = Icon::from_rgba(rgba, target, target) {
-            return Some(icon);
-        }
-    }
-    None
+    crate::icon::tray_icon().unwrap_or_else(placeholder_icon)
 }
 
 fn placeholder_icon() -> Icon {

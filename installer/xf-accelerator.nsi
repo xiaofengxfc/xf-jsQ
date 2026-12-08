@@ -1,4 +1,4 @@
-﻿; XF Accelerator 安装包（NSIS）。
+; XF Accelerator 安装包（NSIS）。
 ;
 ; 用 makensis 编译：
 ;   makensis /DVERSION=0.8.0 /DSRCDIR=target\release installer\xf-accelerator.nsi
@@ -40,9 +40,14 @@ SetCompressor /SOLID lzma
 !define MUI_ABORTWARNING
 !define MUI_ICON "${ROOT}\build\icon.ico"
 !define MUI_UNICON "${ROOT}\build\icon.ico"
+; 安装完直接给一个「启动 XF Accelerator」的勾选项：以前装完什么提示都没有，
+; 用户只能自己去桌面找快捷方式。
+!define MUI_FINISHPAGE_RUN "$INSTDIR\${APP_EXE}"
+!define MUI_FINISHPAGE_RUN_TEXT "启动 ${APP_NAME}"
 
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
+!insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "SimpChinese"
@@ -68,7 +73,10 @@ Section "主程序" SecMain
   ; 内核跟着可执行文件走（程序会找 <exe目录>\core）。
   SetOutPath "$INSTDIR\core"
   File "${ROOT}\core\mihomo.exe"
-  File /nonfatal "${ROOT}\core\wintun.dll"
+  ; TUN 模式必须有 wintun.dll，并且要和 mihomo.exe 放在同一目录。
+  ; 这里不再用 /nonfatal：缺了这个 DLL 的安装包装完一开 TUN 就失败，
+  ; 让打包当场报错，比把坏包发给用户强。
+  File "${ROOT}\core\wintun.dll"
 
   ; 游戏清单与图标资源。
   SetOutPath "$INSTDIR\shared"
@@ -82,19 +90,26 @@ Section "主程序" SecMain
   ; 任务栏/通知归属要和程序里 SetCurrentProcessExplicitAppUserModelID 一致。
   WriteRegStr HKCU "Software\Classes\AppUserModelId\${APP_ID}" "DisplayName" "${APP_NAME}"
 
+  ; 快捷方式显式指定 exe 里的第 0 号图标：exe 现在自带图标资源，
+  ; 不写也能继承，但写明白就不会因为资源顺序变化而变成空白图标。
   CreateDirectory "$SMPROGRAMS\${APP_NAME}"
-  CreateShortCut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}"
-  CreateShortCut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}"
+  CreateShortCut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
+  CreateShortCut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
 
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
   ; 让程序出现在「应用和功能」里。
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayName" "${APP_NAME}"
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayVersion" "${VERSION}"
-  WriteRegStr HKCU "${UNINST_KEY}" "DisplayIcon" "$INSTDIR\${APP_EXE}"
+  WriteRegStr HKCU "${UNINST_KEY}" "DisplayIcon" "$INSTDIR\${APP_EXE},0"
   WriteRegStr HKCU "${UNINST_KEY}" "UninstallString" '"$INSTDIR\uninstall.exe"'
+  ; 静默卸载的写法，Windows 的「应用和功能」清理与第三方卸载工具会读它。
+  WriteRegStr HKCU "${UNINST_KEY}" "QuietUninstallString" '"$INSTDIR\uninstall.exe" /S'
   WriteRegStr HKCU "${UNINST_KEY}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "${UNINST_KEY}" "Publisher" "xiaofengxfc"
+  ; 「应用和功能」里的体积（KB）：不写的话那一列是空的。
+  ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2
+  WriteRegDWORD HKCU "${UNINST_KEY}" "EstimatedSize" "$0"
   WriteRegDWORD HKCU "${UNINST_KEY}" "NoModify" 1
   WriteRegDWORD HKCU "${UNINST_KEY}" "NoRepair" 1
 SectionEnd

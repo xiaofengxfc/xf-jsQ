@@ -66,6 +66,7 @@ fun HomeScreen(state: XfUiState, onGoGames: () -> Unit) {
                 Spacer(Modifier.height(4.dp))
                 Hint(
                     when {
+                        snapshot?.recovering == true -> "检测到线路异常，正在自动恢复…"
                         connected -> "连接正常，状态每 1.5 秒刷新"
                         snapshot?.nodes.isNullOrEmpty() -> "先在设置页导入订阅，再选代理模式"
                         else -> "选一种代理模式即可开始，规则代理按域名分流"

@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 启动图标前景：和 public/icon.svg 同一套盾牌 + 节点图形。
+     坐标沿用 512 视口的原图，用 group 缩到自适应图标中间的安全区（108 里的 72）。 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:scaleX="0.140625"
+        android:scaleY="0.140625"
+        android:translateX="18"
+        android:translateY="18">
+        <path
+            android:fillColor="#00000000"
+            android:pathData="M256,86 L398,168 L398,344 L256,426 L114,344 L114,168 Z"
+            android:strokeColor="#FFFFFFFF"
+            android:strokeLineJoin="round"
+            android:strokeWidth="15" />
+        <path
+            android:fillColor="#00000000"
+            android:pathData="M256,118 L256,192 M278,278 L346,316 M234,278 L166,316"
+            android:strokeColor="#FFFFFFFF"
+            android:strokeLineCap="round"
+            android:strokeWidth="9" />
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M232,256 a24,24 0 1,0 48,0 a24,24 0 1,0 -48,0 Z" />
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M245,130 a11,11 0 1,0 22,0 a11,11 0 1,0 -22,0 Z" />
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M358,322 a12,12 0 1,0 24,0 a12,12 0 1,0 -24,0 Z" />
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M130,322 a12,12 0 1,0 24,0 a12,12 0 1,0 -24,0 Z" />
+    </group>
+</vector>

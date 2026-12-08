@@ -78,6 +78,24 @@ class ComposeActivity : ComponentActivity() {
         handleUpdateIntent(intent)
     }
 
+    /**
+     * 界面进前台：恢复周期测速并补测一次。
+     *
+     * 这两个回调以前没人调，`AppController.appVisible` 永远是 false——
+     * 结果未连接时前台也不测速（节点页一直是 --），后台断开后测速循环被停掉就再也起不来。
+     */
+    override fun onStart() {
+        super.onStart()
+        AppController.ensureInit(applicationContext)
+        AppController.onAppForeground()
+    }
+
+    /** 界面进后台：已连接时循环继续跑（切到游戏后仍要选路），未连接才停，省电。 */
+    override fun onStop() {
+        AppController.onAppBackground()
+        super.onStop()
+    }
+
     /** 下载完成 / 失败的通知点进来时，统一在这里分发。 */
     private fun handleUpdateIntent(intent: Intent?) {
         when (intent?.action) {

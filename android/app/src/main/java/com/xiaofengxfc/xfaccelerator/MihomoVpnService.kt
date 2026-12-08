@@ -88,7 +88,7 @@ class MihomoVpnService : VpnService() {
         return builder
             .setContentTitle("XF Accelerator")
             .setContentText(text)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_stat_xf)
             .setContentIntent(pending)
             .setOngoing(true)
             .build()

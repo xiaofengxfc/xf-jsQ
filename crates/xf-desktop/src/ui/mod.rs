@@ -173,8 +173,6 @@ pub struct XfApp {
     pub sub_busy: Arc<AtomicBool>,
     /// 更新检查。
     pub update_busy: Arc<AtomicBool>,
-    /// 首帧是否已按显示器与缩放比重设过窗口尺寸。
-    sized: bool,
 
     tray: Option<Tray>,
 }
@@ -223,7 +221,6 @@ impl XfApp {
             op_busy: Arc::new(AtomicBool::new(false)),
             sub_busy: Arc::new(AtomicBool::new(false)),
             update_busy: Arc::new(AtomicBool::new(false)),
-            sized: false,
 
             tray,
         };
@@ -999,18 +996,6 @@ impl eframe::App for XfApp {
                     self.disconnect();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
-            }
-        }
-
-        if !self.sized {
-            self.sized = true;
-            // 这台机器上 `with_inner_size` 是按物理像素落地的，而 egui 用逻辑点排版：
-            // 150% 缩放下两者差 1.5 倍，窗口右侧会被裁掉。首帧按「显示器 / 缩放比」重设一次才对得上。
-            if let Some(monitor) = ctx.input(|input| input.viewport().monitor_size) {
-                let points = monitor / ctx.pixels_per_point();
-                let width = (points.x * 0.9).clamp(900.0, 1400.0);
-                let height = (points.y * 0.86).clamp(560.0, 900.0);
-                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(width, height)));
             }
         }
 

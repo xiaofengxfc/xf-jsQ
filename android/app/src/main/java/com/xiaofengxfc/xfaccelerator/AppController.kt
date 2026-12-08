@@ -36,6 +36,26 @@ object AppController {
     private const val FAIL_CONFIRM_ROUNDS = 2
 
     /**
+     * 当前线路连续探测失败多少轮才整体重建。
+     *
+     * 心跳每 10 秒一轮，3 轮（以前的值）意味着只要节点抖 30 秒就重建一次内核，
+     * 而机场限流、手机网络切换都会让探测在一分钟内失败几次——结果就是用户什么都没做，
+     * 连接却被反复拆掉。内核和隧道都还活着时放宽到 6 轮（约 1 分钟）。
+     */
+    private const val PROBE_STRIKES = 6
+
+    /** 自动恢复的重建次数与两次之间的等待：第一次失败常常只是端口/隧道还没释放干净。 */
+    private const val RECOVER_ATTEMPTS = 2
+    private const val RECOVER_RETRY_DELAY_MS = 8_000L
+
+    /**
+     * 自动选路的换线门槛：新线路要比现在快 20% 且至少快 20ms 才换。
+     * 每轮（默认几十秒）都换一次线路，游戏里的连接会被不停重置，用户体感是"刚连上又断"。
+     */
+    private const val SWITCH_MIN_GAIN_MS = 20
+    private const val SWITCH_MIN_GAIN_RATIO = 0.2
+
+    /**
      * 主目标之外的备选测速目标：同一个节点对不同域名可达性差别很大
      * （有的机场出口只放行部分域名），只认一个目标会把能用的节点误判成不可用。
      */
@@ -276,6 +296,8 @@ object AppController {
         return JSONObject()
             .put("version", BuildConfig.VERSION_NAME)
             .put("connected", connected)
+            // 自愈中：界面据此显示「正在自动恢复」，不用把瞬时故障报成错误。
+            .put("recovering", recovering)
             // 绝对时间戳，页面每秒自己重算；不是「已加速多少毫秒」，免得轮询间隔把计时卡住。
             .put("connectedSince", if (connected) connectedAt else 0L)
             .put("network", NetworkState.detect(appContext))
@@ -570,11 +592,19 @@ object AppController {
         if (!prefs.autoSelect || prefs.pinnedNode) return
         val best = bestNode(poolNodes()) ?: return
         if (best == selected) return
+        val bestAvg = latencies[best]?.avg ?: return
+        // 只小幅领先就换线路没有意义：换一次等于把当前连接全部重来一遍，
+        // 后台周期测速跑起来之后就会变成每轮都换、游戏里一直掉线。
+        val currentAvg = selected?.let { latencies[it]?.avg } ?: 0
+        if (currentAvg > 0) {
+            val gain = currentAvg - bestAvg
+            if (gain < SWITCH_MIN_GAIN_MS || gain < currentAvg * SWITCH_MIN_GAIN_RATIO) return
+        }
         val from = selected
         selected = best
         prefs.selectedNode = best
         if (connected) runCatching { MihomoManager.select("GAME", best) }
-        log("自动选路: " + (from ?: "初始") + " → " + best + " (" + (latencies[best]?.avg ?: 0) + "ms)", "switch")
+        log("自动选路: " + (from ?: "初始") + " → " + best + " (" + bestAvg + "ms)", "switch")
         syncNotificationNode()
     }
 
@@ -636,13 +666,13 @@ object AppController {
         appVisible = true
         startAutoLoop()
         // 回到前台先补一次测速，避免看到上次退出时的旧延迟。
+        // 连接/切节点正在进行时不要插进来：那会把内核配置抢成两份，测出来的延迟对不上线路。
         Thread {
             runCatching {
                 Thread.sleep(600)
-                if (!testing) {
-                    val fullInterval = maxOf(60, prefs.fullTestInterval)
-                    if (System.currentTimeMillis() - lastFullTestAt >= fullInterval * 1000L) testNodes(quiet = true) else probeCurrentNode()
-                }
+                if (testing || busy != null) return@runCatching
+                val fullInterval = maxOf(60, prefs.fullTestInterval)
+                if (System.currentTimeMillis() - lastFullTestAt >= fullInterval * 1000L) testNodes(quiet = true) else probeCurrentNode()
             }
         }.apply { isDaemon = true }.start()
     }
@@ -954,10 +984,12 @@ object AppController {
                 if (switchToHealthyNode()) return
             }
             healthFailures += 1
-            log("连接检查失败 " + healthFailures + "/3: 当前线路探测失败", "error")
-            if (healthFailures >= 3) {
+            // 单次探不通大多只是节点抖动或机场限流（内核和隧道都还活着），
+            // 这时候把整条连接拆掉重建才是真正的"报错"：先留着，多观察几轮。
+            log("当前线路探测失败 " + healthFailures + "/" + PROBE_STRIKES + "（内核与隧道仍在）", "warn")
+            if (healthFailures >= PROBE_STRIKES) {
                 healthFailures = 0
-                recover("当前线路探测失败")
+                recover("当前线路连续探测失败")
             }
         }
     }
@@ -984,6 +1016,11 @@ object AppController {
     /**
      * 自动恢复：用同一个 TUN fd 重启内核与 tun2socks。
      * VPN 接口本身还在，重建这两层就够了；接口都没了就只能停掉服务，让用户重连。
+     *
+     * 重建失败常见于内核刚被杀、端口/隧道还没释放干净。以前第一次失败就直接
+     * 把连接判死刑（清状态 + 停 VPN，界面留下一条「上次错误」——用户看到的就是
+     * 切到后台后突然报错、测速也停了）。现在隔 8 秒用同一份参数再试一次，
+     * 两次都不成才放弃。
      */
     private fun recover(reason: String) {
         if (recovering || !connected) return
@@ -1002,61 +1039,75 @@ object AppController {
         recoverCount += 1
         lastRecoverAt = now
         recovering = true
-        lastError = "连接异常，正在自动恢复（" + reason + "）"
         log("连接异常，开始自动恢复: " + reason, "switch")
         Thread {
             // 记下发起恢复时的连接代际：重建要几十秒，期间用户可能已经断开或重新连接，
             // 那个线程必须自己放弃，否则会把新连接的隧道杀掉并把加速计时清零。
             val generation = connectGeneration
             val stale = { generation != connectGeneration }
+            var failure = ""
             try {
-                val fd = vpnTunFd
-                if (fd <= 0) throw IllegalStateException("VPN 接口已失效")
-                stopTunnel()
-                if (stale()) {
-                    log("连接已被用户断开或重连，放弃本次自动恢复")
-                    return@Thread
+                for (attempt in 1..RECOVER_ATTEMPTS) {
+                    if (attempt > 1) {
+                        // 给旧内核/隧道留出退出时间，否则新内核会撞端口或启动超时。
+                        Thread.sleep(RECOVER_RETRY_DELAY_MS)
+                        if (stale()) return@Thread
+                    }
+                    try {
+                        rebuildTunnel(stale)
+                        failure = ""
+                        break
+                    } catch (error: Exception) {
+                        if (stale()) return@Thread
+                        failure = error.message ?: error.toString()
+                        log("自动恢复第 " + attempt + " 次失败: " + failure, "error")
+                    }
                 }
-                runCatching { MihomoManager.stop() }
-                val config = MihomoConfig.build(
-                nodes,
-                prefs,
-                0,
-                MihomoManager.newSecret(),
-                prefs.testUrl,
-                ruleMode = activeScope == "rule",
-            )
-                MihomoManager.start(config, 0)
-                if (stale()) {
-                    log("连接已被用户断开或重连，放弃本次自动恢复")
-                    return@Thread
-                }
-                coreVersion = MihomoManager.version()
-                if (selected != null) runCatching { MihomoManager.select("GAME", selected!!) }
-                // 建隧道前最后确认一次：这一步之后就不该再被上一轮的断开覆盖。
-                if (stale()) {
-                    log("连接已被用户断开或重连，放弃本次自动恢复")
-                    return@Thread
-                }
-                startTunnel(fd)
-                connected = true
-                connectedAt = System.currentTimeMillis()
-                healthFailures = 0
-                nodeFailures = 0
-                lastError = null
-                log("自动恢复成功")
-            } catch (error: Exception) {
-                lastError = "自动恢复失败: " + (error.message ?: error.toString())
-                log("自动恢复失败: " + lastError, "error")
-                connected = false
-                connectedAt = 0L
-                stopHealthLoop()
-                unwatchNetwork()
-                MihomoVpnService.requestStop()
+            } catch (_: InterruptedException) {
+                return@Thread
             } finally {
                 recovering = false
             }
+            if (failure.isEmpty()) return@Thread
+            if (stale()) return@Thread
+            lastError = "自动恢复失败: " + failure
+            log("自动恢复失败，已停止代理: " + lastError, "error")
+            connected = false
+            connectedAt = 0L
+            stopHealthLoop()
+            unwatchNetwork()
+            MihomoVpnService.requestStop()
         }.apply { isDaemon = true; name = "xf-recover" }.start()
+    }
+
+    /** 重建内核与隧道；成功就恢复连接状态并清掉错误提示。 */
+    private fun rebuildTunnel(stale: () -> Boolean) {
+        val fd = vpnTunFd
+        if (fd <= 0) throw IllegalStateException("VPN 接口已失效")
+        stopTunnel()
+        if (stale()) return
+        runCatching { MihomoManager.stop() }
+        val config = MihomoConfig.build(
+            nodes,
+            prefs,
+            0,
+            MihomoManager.newSecret(),
+            prefs.testUrl,
+            ruleMode = activeScope == "rule",
+        )
+        MihomoManager.start(config, 0)
+        if (stale()) return
+        coreVersion = MihomoManager.version()
+        if (selected != null) runCatching { MihomoManager.select("GAME", selected!!) }
+        // 建隧道前最后确认一次：这一步之后就不该再被上一轮的断开覆盖。
+        if (stale()) return
+        startTunnel(fd)
+        connected = true
+        connectedAt = System.currentTimeMillis()
+        healthFailures = 0
+        nodeFailures = 0
+        lastError = null
+        log("自动恢复成功")
     }
 
     /** 监听默认网络变化：换 Wi-Fi / 切移动网络时立即校验一次，失效就自愈。 */

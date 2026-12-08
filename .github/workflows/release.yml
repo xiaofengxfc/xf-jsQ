@@ -81,7 +81,9 @@ jobs:
             choco install nsis --no-progress -y
             $env:Path = "C:\Program Files (x86)\NSIS;$env:Path"
           }
-          makensis /DVERSION=$version /DROOT=${{ github.workspace }} installer\xf-accelerator.nsi
+          # -INPUTCHARSET UTF8：脚本里有中文注释且是 UTF-8 无 BOM，
+          # 老一点的 NSIS（3.0.x）会按 ANSI 读并直接报 "Bad text encoding"。
+          makensis -INPUTCHARSET UTF8 /DVERSION=$version /DROOT=${{ github.workspace }} installer\xf-accelerator.nsi
 
       # 老用户（0.7.5 的 electron-updater）读的就是 latest.yml：
       # 版本号、sha512、size 任一不对，更新就检测不到或下载后校验失败。

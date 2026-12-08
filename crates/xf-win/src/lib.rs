@@ -15,5 +15,6 @@ pub mod ports;
 pub mod processes;
 pub mod proxy;
 pub mod registry;
+pub mod screen;
 pub mod single_instance;
 pub mod steam;
