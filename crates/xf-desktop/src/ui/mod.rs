@@ -106,6 +106,33 @@ pub struct Toast {
     pub at: Instant,
 }
 
+/// 关窗口之前要做的事：普通退出，还是先退掉再以管理员重启。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ShutdownKind {
+    Exit,
+    Elevate,
+}
+
+/// 退出收尾：断开代理是异步的，断完（或等太久）才真的关窗口。
+pub struct Shutdown {
+    kind: ShutdownKind,
+    started: Instant,
+    done: Arc<AtomicBool>,
+}
+
+/// 收尾是否可以关窗口了：断开完成，或等太久——内核卡住时不能把用户困在窗口里。
+pub fn shutdown_ready(done: bool, elapsed: Duration) -> bool {
+    done || elapsed >= Duration::from_secs(8)
+}
+
+/// 关窗口请求要不要转成「收进托盘」。
+///
+/// 有托盘时点 × 只藏窗口；但退出/提权是自己发的关窗口请求，
+/// 再按托盘那条拦一次就变成「点退出只是把窗口藏起来，进程还在」。
+pub fn cancels_close(has_tray: bool, closing: bool) -> bool {
+    has_tray && !closing
+}
+
 pub enum UpdateState {
     Idle,
     Checking,
@@ -178,6 +205,9 @@ pub struct XfApp {
     /// 开发者自检：逐页截图（`--capture <目录>`）。
     capture: Option<capture::Capture>,
 
+    /// 正在退出（或准备提权重启）：这期间点 × 不再收进托盘。
+    shutdown: Option<Shutdown>,
+
     tray: Option<Tray>,
 }
 
@@ -226,6 +256,7 @@ impl XfApp {
             sub_busy: Arc::new(AtomicBool::new(false)),
             update_busy: Arc::new(AtomicBool::new(false)),
             capture: None,
+            shutdown: None,
 
             tray,
         };
@@ -429,6 +460,37 @@ impl XfApp {
             let _ = guard.disconnect().await;
             busy.store(false, Ordering::SeqCst);
         });
+    }
+
+    /// 开始退出流程：先断开代理（还原系统代理、停掉内核），断完再关窗口。
+    ///
+    /// 以前是"点退出就先关窗口、断开丢给后台"，进程一没，系统代理就指着没人监听的端口，
+    /// 表现成"退出后所有网站都打不开"。
+    fn begin_shutdown(&mut self, ctx: &egui::Context, kind: ShutdownKind) {
+        if self.shutdown.is_some() {
+            return;
+        }
+        let done = Arc::new(AtomicBool::new(false));
+        let flag = done.clone();
+        let engine = self.engine.clone();
+        let ctx_wake = ctx.clone();
+        self.runtime.spawn(async move {
+            let mut guard = engine.lock().await;
+            let _ = guard.disconnect().await;
+            flag.store(true, Ordering::SeqCst);
+            // 断开任务跑在 tokio 线程上，叫醒界面来收尾。
+            ctx_wake.request_repaint();
+        });
+        self.shutdown = Some(Shutdown {
+            kind,
+            started: Instant::now(),
+            done,
+        });
+        ctx.request_repaint();
+    }
+
+    fn closing(&self) -> bool {
+        self.shutdown.is_some()
     }
 
     pub fn measure(&mut self) {
@@ -979,7 +1041,10 @@ impl eframe::App for XfApp {
             ctx.request_repaint();
         }
 
-        if self.tray.is_some() && ctx.input(|input| input.viewport().close_requested()) {
+        // 点 × 是收进托盘继续加速；但自己发起的退出不能被这条拦下来，
+        // 否则「退出」只是把窗口藏起来，进程还在后台占着端口和 exe。
+        let close_requested = ctx.input(|input| input.viewport().close_requested());
+        if cancels_close(self.tray.is_some(), self.closing()) && close_requested {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
@@ -990,19 +1055,53 @@ impl eframe::App for XfApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
                 TrayCommand::Disconnect => self.disconnect(),
-                TrayCommand::Elevate => {
-                    if let Ok(exe) = std::env::current_exe() {
-                        let path = exe.to_string_lossy().to_string();
-                        if xf_win::admin::restart_elevated(&path, "") {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                TrayCommand::Elevate => self.begin_shutdown(ctx, ShutdownKind::Elevate),
+                TrayCommand::Quit => self.begin_shutdown(ctx, ShutdownKind::Exit),
+            }
+        }
+
+        // 退出的第二步：断开完成（或超时）后关窗口；提权那条先把管理员实例拉起来。
+        if self.closing() {
+            let (ready, kind) = self
+                .shutdown
+                .as_ref()
+                .map(|shutdown| {
+                    (
+                        shutdown_ready(
+                            shutdown.done.load(Ordering::SeqCst),
+                            shutdown.started.elapsed(),
+                        ),
+                        shutdown.kind,
+                    )
+                })
+                .unwrap_or((false, ShutdownKind::Exit));
+            if ready {
+                let failure = if kind == ShutdownKind::Elevate {
+                    match std::env::current_exe() {
+                        Ok(exe) => {
+                            let path = exe.to_string_lossy().to_string();
+                            // 带一个 --elevated：新进程要等旧进程放开单实例锁，不能立刻放弃。
+                            if xf_win::admin::restart_elevated(&path, "--elevated") {
+                                None
+                            } else {
+                                Some("提权被取消，继续使用当前实例")
+                            }
                         }
+                        Err(_) => Some("找不到程序路径，无法以管理员重启"),
                     }
-                }
-                TrayCommand::Quit => {
-                    self.disconnect();
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                } else {
+                    None
+                };
+                match failure {
+                    // 提权失败（用户点了"否"）就退回正常状态，别把窗口关掉。
+                    Some(text) => {
+                        self.shutdown = None;
+                        self.toast(text, true);
+                    }
+                    None => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                 }
             }
+            ctx.request_repaint();
         }
 
         self.poll_detect();
@@ -1085,5 +1184,41 @@ impl eframe::App for XfApp {
                     });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{cancels_close, shutdown_ready, truncate};
+    use std::time::Duration;
+
+    /// 断开完成就关窗：别为了"优雅"让用户等下一次超时。
+    #[test]
+    fn shutdown_closes_once_disconnect_finishes() {
+        assert!(shutdown_ready(true, Duration::from_millis(1)));
+    }
+
+    /// 断开卡住也要能退出，否则用户会被困在一个退不掉的窗口里。
+    #[test]
+    fn shutdown_closes_after_the_timeout_even_if_disconnect_hangs() {
+        assert!(!shutdown_ready(false, Duration::from_secs(7)));
+        assert!(shutdown_ready(false, Duration::from_secs(8)));
+    }
+
+    /// 托盘拦关窗只拦用户的 ×；退出自己发起的关窗必须放行，否则进程永远退不掉。
+    #[test]
+    fn tray_only_swallows_the_users_own_close() {
+        assert!(cancels_close(true, false), "用户点 × 收进托盘");
+        assert!(!cancels_close(true, true), "退出中的关窗请求要放行");
+        assert!(!cancels_close(false, false), "没有托盘就正常关窗");
+    }
+
+    /// 截断后总长度不超过上限（省略号算一个字符）。
+    #[test]
+    fn truncate_stops_at_the_requested_length() {
+        assert_eq!(truncate("绝区零", 6), "绝区零");
+        let cut = truncate("绝区零国际服节点", 4);
+        assert_eq!(cut, "绝区零…");
+        assert_eq!(cut.chars().count(), 4);
     }
 }

@@ -45,6 +45,8 @@ struct Options {
     parse_subscription: Option<String>,
     bench: bool,
     capture: Option<PathBuf>,
+    /// 由「以管理员重启」拉起的实例：启动时要等上一个实例放开单实例锁。
+    elevated: bool,
 }
 
 fn parse_args() -> Options {
@@ -65,6 +67,7 @@ fn parse_args() -> Options {
         parse_subscription: None,
         bench: false,
         capture: None,
+        elevated: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -140,6 +143,7 @@ fn parse_args() -> Options {
                     options.capture = Some(PathBuf::from(value));
                 }
             }
+            "--elevated" => options.elevated = true,
             other => eprintln!("忽略未知参数: {other}"),
         }
     }
@@ -323,7 +327,16 @@ fn run_ui(options: Options) {
     // 两个实例会抢同一组本地端口，表现是"连上了却打不开网页"。
     // 自检截图只是渲染，不建连，所以不受单实例限制——否则本机开着客户端就没法截图。
     let _guard = if options.capture.is_none() {
-        match xf_win::single_instance::InstanceGuard::acquire("Local\\XFAccelerator") {
+        // 提权重启由旧实例拉起，旧实例还要断开代理、关窗口才放手：这里等它一会儿。
+        let acquired = if options.elevated {
+            xf_win::single_instance::InstanceGuard::acquire_waiting(
+                "Local\\XFAccelerator",
+                std::time::Duration::from_secs(5),
+            )
+        } else {
+            xf_win::single_instance::InstanceGuard::acquire("Local\\XFAccelerator")
+        };
+        match acquired {
             Some(guard) => Some(guard),
             None => {
                 println!("XF Accelerator 已在运行，本次启动退出");
