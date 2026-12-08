@@ -483,7 +483,7 @@ async fn run_headless(options: Options) {
     println!("已连接，代理端口可用");
 
     if options.measure {
-        match engine.measure_all(5000).await {
+        match engine.measure_all().await {
             Ok(alive) => println!("测速: {alive}/{} 可用", engine.nodes.len()),
             Err(error) => eprintln!("测速失败: {error}"),
         }

@@ -14,7 +14,7 @@ mod nodes;
 mod settings;
 mod subscriptions;
 
-use crate::engine::{now_ms, AccelTarget, Engine, SharedStatus};
+use crate::engine::{now_ms, AccelTarget, Engine, SharedStatus, TestIntent};
 use crate::games::{self, Detection};
 use crate::theme::{self, *};
 use crate::tray::{Tray, TrayCommand};
@@ -342,7 +342,15 @@ impl XfApp {
                     busy.store(false, Ordering::SeqCst);
                     return;
                 }
-                let _ = guard.measure_all(5000).await;
+                // 建连后立刻起一轮测速，首批测完就选线；不必等整轮跑完再启动游戏。
+                let intent = if guard.settings.auto_select {
+                    TestIntent::Refresh
+                } else {
+                    TestIntent::MeasureOnly
+                };
+                if let Err(error) = guard.start_test(intent).await {
+                    guard.push_log("warn", &format!("测速未能启动: {error}"));
+                }
             }
             match games::launch(&game, exe.as_deref(), saved.as_ref()) {
                 Ok(message) => notify_call(message, false),
@@ -448,12 +456,17 @@ impl XfApp {
             let result = guard.connect_or_switch(tunnel, target).await;
             match result {
                 Ok(()) => {
-                    // 刚连上先测一轮，界面上的延迟才有数。
-                    let _ = guard.measure_all(5000).await;
-                    if guard.settings.auto_select {
-                        // 建连时已经按"记住的线路 → 区内最快"选过一条；
-                        // 这里只在用户没有锁定时才改成全表最快。
-                        let _ = guard.select_fastest(true).await;
+                    // 刚连上就起一轮测速：首批（上次最快的几条）测完立刻选线，
+                    // 不必等全部节点测完——整轮在常驻循环里逐拍补测，界面不会被占住。
+                    // 建连时已经按"记住的线路 → 区内最快"选过一条，这里只在自动选择
+                    // 开着的时候才改成实测最快；锁定过的线路不动。
+                    let intent = if guard.settings.auto_select {
+                        TestIntent::Refresh
+                    } else {
+                        TestIntent::MeasureOnly
+                    };
+                    if let Err(error) = guard.start_test(intent).await {
+                        guard.push_log("warn", &format!("测速未能启动: {error}"));
                     }
                 }
                 Err(error) => {
@@ -521,15 +534,17 @@ impl XfApp {
         if self.busy() {
             return;
         }
-        self.op_busy.store(true, Ordering::SeqCst);
         // 手动测速是新的操作：清掉上一次断开时留下的取消标记。
         self.shared.clear_cancel();
         let engine = self.engine.clone();
-        let busy = self.op_busy.clone();
         self.runtime.spawn(async move {
             let mut guard = engine.lock().await;
-            let _ = guard.measure_offline(5000).await;
-            busy.store(false, Ordering::SeqCst);
+            // 只起一轮就返回：进度由 shared 显示，整轮在常驻循环里逐拍推进，
+            // 按钮不必禁用几十秒，界面也不会因为抢不到引擎锁而停在上一帧。
+            if let Err(error) = guard.start_test(TestIntent::MeasureOnly).await {
+                guard.push_log("error", &format!("测速失败: {error}"));
+                notify_call(format!("测速失败: {error}"), true);
+            }
         });
     }
 
@@ -590,7 +605,7 @@ impl XfApp {
             let outcome = match crate::subscriptions::import(&store, &url).await {
                 Ok(report) => {
                     let mut guard = engine.lock().await;
-                    guard.reload_nodes();
+                    guard.reload_nodes().await;
                     let count = report.entry.nodes.len();
                     let text = format!(
                         "{}成功：{} 个节点{}",
@@ -634,7 +649,7 @@ impl XfApp {
             match result {
                 Ok(report) => {
                     let mut guard = engine.lock().await;
-                    guard.reload_nodes();
+                    guard.reload_nodes().await;
                     let text = format!("已刷新：{} 个节点", report.entry.nodes.len());
                     notify_call(text.clone(), false);
                     notify_status(text, false);
@@ -663,7 +678,7 @@ impl XfApp {
             match result {
                 Ok(()) => {
                     let mut guard = engine.lock().await;
-                    guard.reload_nodes();
+                    guard.reload_nodes().await;
                     let text = format!("已删除订阅 {name}");
                     notify_call(text.clone(), false);
                     notify_status(text, false);

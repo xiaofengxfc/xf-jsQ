@@ -12,9 +12,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use xf_core::config::{build_config, render_yaml, ConfigSettings, GameProfile, TunnelMode};
 use xf_core::protocols::ProxyNode;
 use xf_core::session::{
-    auto_round_plan, core_exit_action, network_busy, pick_switch_target, AutoRound, CoreExitAction,
-    DeadNodes, HealthCounter, NodeLatency, RecoverAction, RecoverReason, RecoveryState,
-    NODE_FAILURE_THRESHOLD,
+    auto_round_plan, core_exit_action, network_busy, pick_switch_target, test_order,
+    worth_switching, AutoRound, CoreExitAction, DeadNodes, HealthCounter, NodeLatency,
+    RecoverAction, RecoverReason, RecoveryState, NODE_FAILURE_THRESHOLD,
 };
 use xf_core::settings::Settings;
 use xf_core::usage::UsageStats;
@@ -23,9 +23,13 @@ use xf_mihomo::process::{reap_stale, CoreProcess};
 use xf_win::ports::{pick_free_port, pick_free_udp_port};
 
 const MEASURE_CONCURRENCY: usize = 8;
+const MEASURE_TIMEOUT_MS: u64 = 5000;
 const READY_TIMEOUT: Duration = Duration::from_secs(20);
 /// 失败的节点补测一次：机场侧偶发丢包很常见，一次失败不代表线路不可用。
 const MEASURE_RETRY_TIMEOUT_MS: u64 = 8000;
+/// 首批先测这么多条「上次测出延迟最快的」线路：测完这批就选线连上，
+/// 其余节点在后面的拍里补测。整轮等 178 个节点跑完是几十秒的空等。
+const QUICK_PICK: usize = 12;
 
 /// 建连的目标：全局代理、规则代理，或者只放行一款游戏（含它该走的区服节点）。
 #[derive(Debug, Clone, Default)]
@@ -85,6 +89,78 @@ impl AccelTarget {
                 Some(region_nodes.clone())
             }
             _ => None,
+        }
+    }
+}
+
+/// 这一轮测速是为了什么：决定测完要不要选路、选路时要不要尊重用户锁定的线路。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TestIntent {
+    /// 只测不选（用户点「全部测速」，只是想看看各线路的延迟）。
+    MeasureOnly,
+    /// 用户主动要自动选择：首批测完就换到最快的那条。
+    AutoPick,
+    /// 建连后补测、后台定期测速：只在用户没锁定时挑最快。
+    Refresh,
+}
+
+impl TestIntent {
+    fn selects(self) -> bool {
+        !matches!(self, TestIntent::MeasureOnly)
+    }
+
+    /// 用户手动锁过线路时，后台测速不能把他挑的线路换掉。
+    fn respect_pin(self) -> bool {
+        matches!(self, TestIntent::Refresh)
+    }
+}
+
+/// 一轮测速的推进状态。
+///
+/// 以前整轮测速（178 个节点加失败补测）在同一个被锁住的任务里跑完：界面几十秒
+/// 拿不到引擎锁，自动选择也只能等全部节点测完才发生。现在按批推进，每批之间让出锁，
+/// 首批（上次最快的几条）测完就先选线，其余节点在后面几拍里补测。
+struct TestRound {
+    queue: Vec<String>,
+    total: usize,
+    /// 首批条数：测到这个数就先选一次线路。
+    quick: usize,
+    measured: usize,
+    /// 这一遍没测通的节点（补测前攒着）。
+    failed: Vec<String>,
+    retry_started: bool,
+    /// 首批已经选过线，后面只做「明显更快才换」的补选。
+    picked: bool,
+    intent: TestIntent,
+}
+
+impl TestRound {
+    fn new(queue: Vec<String>, quick: usize, intent: TestIntent) -> Self {
+        Self {
+            total: queue.len(),
+            queue,
+            quick,
+            measured: 0,
+            failed: Vec::new(),
+            retry_started: false,
+            picked: false,
+            intent,
+        }
+    }
+
+    /// 取下一批。返回空表示队列已空。
+    fn take_batch(&mut self) -> Vec<String> {
+        let count = MEASURE_CONCURRENCY.min(self.queue.len());
+        let batch: Vec<String> = self.queue.drain(..count).collect();
+        self.measured += batch.len();
+        batch
+    }
+
+    fn timeout_ms(&self) -> u64 {
+        if self.retry_started {
+            MEASURE_RETRY_TIMEOUT_MS
+        } else {
+            MEASURE_TIMEOUT_MS
         }
     }
 }
@@ -194,6 +270,12 @@ impl SharedStatus {
         self.test_running.store(false, Ordering::SeqCst);
     }
 
+    /// 一轮结束时把两个计数摆正：补测不推进度，中途的数字可能停在半路。
+    fn report(&self, tested: usize, alive: usize) {
+        self.tested.store(tested, Ordering::SeqCst);
+        self.alive.store(alive, Ordering::SeqCst);
+    }
+
     fn clear_traffic(&self) {
         self.down_bps.store(0, Ordering::SeqCst);
         self.up_bps.store(0, Ordering::SeqCst);
@@ -249,6 +331,10 @@ pub struct Engine {
     active_mixed_port: u16,
     /// 只有我们自己写过系统代理，断开时才还原——否则会把用户原本的关闭状态改成"关掉"。
     proxy_applied: bool,
+    /// 正在推进的测速轮次（分批测，拍与拍之间放开引擎锁）。
+    round: Option<TestRound>,
+    /// 未连接时测速用的临时内核：轮次跨好几拍，进程得存在引擎里，不能放在调用栈上。
+    temp_core: Option<CoreProcess>,
 }
 
 /// 按连接目标算出内核配置参数。
@@ -427,6 +513,8 @@ impl Engine {
             retry_at: 0,
             active_mixed_port: 0,
             proxy_applied: false,
+            round: None,
+            temp_core: None,
         };
         engine.push_log(
             "info",
@@ -553,6 +641,10 @@ impl Engine {
         self.mode = tunnel;
         // 新连接：清掉上一条连接留下的"取消测速"标记，否则第一轮后台测速会立刻放弃。
         self.shared.clear_cancel();
+        // 上一轮测速（可能是未连接时拉起的临时内核）一律作废：内核与节点都要换新。
+        self.round = None;
+        self.shared.end_test();
+        self.stop_temp_core().await;
         let mut config_settings = settings_for_target(&self.settings, &target, &self.secret);
         // 端口被占（常见于上次异常退出留下的内核）时自动换端口，
         // 拦住用户只会让"系统代理/加速"看起来彻底不可用。
@@ -727,10 +819,14 @@ impl Engine {
     }
 
     /// 重新读一次订阅落盘结果（导入/刷新/删除订阅后调用）。
-    pub fn reload_nodes(&mut self) {
+    pub async fn reload_nodes(&mut self) {
         self.nodes = self.store.load_nodes();
         // 节点集合变了，旧的测速结果全部作废——否则自动选路会对着已经不存在的节点选。
         self.latencies.clear();
+        // 正在跑的这一轮测的也是旧节点，直接作废；未连接时的临时测速内核一并停掉。
+        self.round = None;
+        self.shared.end_test();
+        self.stop_temp_core().await;
         if let Some(selected) = self.selected.clone() {
             if !self.nodes.iter().any(|node| node.name == selected) {
                 self.selected = None;
@@ -740,94 +836,202 @@ impl Engine {
         self.push_log("info", &format!("节点已刷新: {} 个", self.nodes.len()));
     }
 
-    /// 并发测速。返回测通了多少个节点。
+    /// 并发测一整轮速（命令行/诊断用）：起轮后一直推进到结束，返回测通了多少个节点。
     ///
-    /// 进度写进 `SharedStatus`：一轮几十秒，界面要能边测边刷「12/178」。
-    /// 第一次失败的节点会补测一次：机场侧偶发丢包很常见，一次 504 不代表线路不可用。
-    pub async fn measure_all(&mut self, timeout_ms: u64) -> Result<usize, String> {
-        let client = self
-            .client
-            .as_ref()
-            .cloned()
-            .ok_or_else(|| "内核未启动".to_string())?;
-        let url = self.settings.test_url.clone();
-        let names: Vec<String> = self.nodes.iter().map(|node| node.name.clone()).collect();
-        self.shared.begin_test(names.len());
-
-        let shared = self.shared.clone();
-        let mut results = measure_batch(&client, &url, &names, timeout_ms, Some(&shared)).await;
-
-        let failed: Vec<String> = results
+    /// 界面不走这条：`start_test` 起一轮就返回，由常驻循环一拍测一批推进——
+    /// 178 个节点加补测在一个调用里跑完，界面几十秒拿不到引擎锁。
+    pub async fn measure_all(&mut self) -> Result<usize, String> {
+        self.start_test(TestIntent::MeasureOnly).await?;
+        while self.step_test_round().await {}
+        Ok(self
+            .latencies
             .iter()
-            .filter(|item| item.avg.is_none())
-            .map(|item| item.name.clone())
-            .collect();
-        if !failed.is_empty() && !shared.test_cancelled() {
-            // 补测不再推进度：它测的是同几个节点，推进度会超过总数。
-            let retried = measure_batch(
-                &client,
-                &url,
-                &failed,
-                timeout_ms.max(MEASURE_RETRY_TIMEOUT_MS),
-                None,
-            )
-            .await;
-            for item in retried {
-                if let Some(existing) = results.iter_mut().find(|row| row.name == item.name) {
-                    existing.avg = item.avg;
-                }
-            }
-            self.shared.alive.store(
-                results.iter().filter(|item| item.avg.is_some()).count(),
-                Ordering::SeqCst,
-            );
-        }
-
-        let alive = results.iter().filter(|item| item.avg.is_some()).count();
-        let cancelled = shared.test_cancelled();
-        let dead: Vec<String> = results
-            .iter()
-            .filter(|item| item.avg.is_none())
-            .map(|item| short_name(&item.name))
-            .collect();
-        if cancelled {
-            // 被迫中止（用户点了停止/退出）：已经测到的结果并进去，没测到的保留旧值，
-            // 不能拿"只测了一半"当整轮结果，否则没测的节点会全变成不可用。
-            for item in results {
-                match self.latencies.iter_mut().find(|row| row.name == item.name) {
-                    Some(existing) => existing.avg = item.avg,
-                    None => self.latencies.push(item),
-                }
-            }
-        } else {
-            self.latencies = results;
-        }
-        self.shared.end_test();
-        if cancelled {
-            self.push_log("info", "测速已取消");
-            return Ok(alive);
-        }
-        self.push_log("info", &format!("测速完成: {alive}/{} 可用", names.len()));
-        if !dead.is_empty() {
-            let shown: Vec<String> = dead.iter().take(3).cloned().collect();
-            self.push_log(
-                "warn",
-                &format!("{} 个节点补测后仍不通：{}", dead.len(), shown.join("、")),
-            );
-        }
-        Ok(alive)
+            .filter(|row| row.avg.is_some())
+            .count())
     }
 
-    /// 未连接时也能测速：临时拉起一个只做延迟探测的内核，测完立刻停掉。
-    ///
-    /// 延迟必须由内核真实发起（机场常多个节点共用接入 IP，TCP 握手测不出差别），
-    /// 所以不能退化成"没连上就不给测"。已经连着时直接走原来的路径。
-    pub async fn measure_offline(&mut self, timeout_ms: u64) -> Result<usize, String> {
-        if self.client.is_some() {
-            return self.measure_all(timeout_ms).await;
-        }
+    /// 起一轮测速就返回：进度写进 `shared`，真正测速由常驻循环逐拍推进。
+    pub async fn start_test(&mut self, intent: TestIntent) -> Result<(), String> {
         if self.nodes.is_empty() {
             return Err("还没有节点，先导入订阅".to_string());
+        }
+        if self.round.is_some() {
+            return Ok(());
+        }
+        // 新一轮测速开始：上一次断开留下的取消标记不能把这一轮立刻掐掉。
+        self.shared.clear_cancel();
+        self.ensure_test_client().await?;
+        let names: Vec<String> = self.nodes.iter().map(|node| node.name.clone()).collect();
+        self.begin_test_round(names, intent);
+        Ok(())
+    }
+
+    /// 起一轮：队列按「上次测出延迟的升序」排，首批（`QUICK_PICK` 条）测完就先选线。
+    fn begin_test_round(&mut self, names: Vec<String>, intent: TestIntent) {
+        let (ordered, quick) = test_order(&names, &self.latencies, QUICK_PICK);
+        if ordered.is_empty() {
+            return;
+        }
+        let total = ordered.len();
+        self.shared.begin_test(total);
+        self.round = Some(TestRound::new(ordered, quick, intent));
+        self.last_full_test_at = now_ms();
+        if intent.selects() && quick < total {
+            self.push_log(
+                "info",
+                &format!(
+                    "开始测速: {total} 个节点，先测 {quick} 条（上次最快的在前），测完立即选线"
+                ),
+            );
+        } else {
+            self.push_log("info", &format!("开始测速: {total} 个节点"));
+        }
+    }
+
+    /// 推进这一轮的一批。返回 true 表示这一轮还没测完。
+    pub async fn step_test_round(&mut self) -> bool {
+        let Some(mut round) = self.round.take() else {
+            return false;
+        };
+        if self.shared.test_cancelled() {
+            // 被迫中止（用户点了停止/退出）：已测到的结果已经并进 latencies，
+            // 没测到的节点保留旧值，不能拿"只测了一半"当整轮结果。
+            self.push_log("info", "测速已取消");
+            self.shared.end_test();
+            self.stop_temp_core().await;
+            return false;
+        }
+        let Some(client) = self.client.clone() else {
+            self.push_log("error", "测速失败: 内核未启动");
+            self.shared.end_test();
+            return false;
+        };
+        let batch = round.take_batch();
+        let url = self.settings.test_url.clone();
+        // 补测不再推进度：它测的是同几个节点，推进度会超过总数。
+        let shared = if round.retry_started {
+            None
+        } else {
+            Some(self.shared.as_ref())
+        };
+        let results = measure_batch(&client, &url, &batch, round.timeout_ms(), shared).await;
+        for item in results {
+            if item.avg.is_none() {
+                round.failed.push(item.name.clone());
+            }
+            self.record_latency(item);
+        }
+        // 首批测完就先选线：等全部节点测完再选，多出来的时间纯粹是在空等。
+        if round.intent.selects() && !round.picked && round.measured >= round.quick {
+            round.picked = true;
+            if let Err(error) = self.select_fastest(round.intent.respect_pin()).await {
+                self.push_log("warn", &format!("自动选路失败: {error}"));
+            }
+        }
+        if !round.queue.is_empty() {
+            self.round = Some(round);
+            return true;
+        }
+        // 这一遍没测通的节点补测一次：偶发丢包很常见，一次失败不代表线路不可用。
+        if !round.retry_started && !round.failed.is_empty() {
+            round.retry_started = true;
+            round.queue = std::mem::take(&mut round.failed);
+            self.round = Some(round);
+            return true;
+        }
+        self.finish_test_round(round).await;
+        false
+    }
+
+    async fn finish_test_round(&mut self, round: TestRound) {
+        let alive = self
+            .latencies
+            .iter()
+            .filter(|row| row.avg.is_some())
+            .count();
+        self.shared.report(round.total, alive);
+        self.shared.end_test();
+        self.push_log("info", &format!("测速完成: {alive}/{} 可用", round.total));
+        if !round.failed.is_empty() {
+            let shown: Vec<String> = round
+                .failed
+                .iter()
+                .take(3)
+                .map(|name| short_name(name))
+                .collect();
+            self.push_log(
+                "warn",
+                &format!(
+                    "{} 个节点补测后仍不通：{}",
+                    round.failed.len(),
+                    shown.join("、")
+                ),
+            );
+        }
+        // 后面补测的节点里如果明显更快才换：只快几毫秒不值得把正在跑的连接重置一遍。
+        if round.intent.selects() {
+            let result = if round.picked {
+                self.select_fastest_if_better(round.intent.respect_pin())
+                    .await
+            } else {
+                self.select_fastest(round.intent.respect_pin()).await
+            };
+            if let Err(error) = result {
+                self.push_log("warn", &format!("自动选路失败: {error}"));
+            }
+        }
+        self.stop_temp_core().await;
+        self.last_full_test_at = now_ms();
+    }
+
+    fn record_latency(&mut self, item: NodeLatency) {
+        match self.latencies.iter_mut().find(|row| row.name == item.name) {
+            Some(existing) => *existing = item,
+            None => self.latencies.push(item),
+        }
+    }
+
+    /// 补测之后的重选：只有明显更快才换，否则线路会在几分钟里来回跳。
+    async fn select_fastest_if_better(
+        &mut self,
+        respect_pin: bool,
+    ) -> Result<Option<String>, String> {
+        if respect_pin && self.settings.pinned_node && self.selected.is_some() {
+            return Ok(self.selected.clone());
+        }
+        let pool = self.target.region_pool();
+        let Some(best) = xf_core::session::fastest_node(&self.latencies, pool.as_deref()) else {
+            return Ok(None);
+        };
+        if Some(best.as_str()) == self.selected.as_deref() {
+            return Ok(Some(best));
+        }
+        let Some(best_avg) = self
+            .latencies
+            .iter()
+            .find(|row| row.name == best)
+            .and_then(|row| row.avg)
+        else {
+            return Ok(None);
+        };
+        let current_avg = self
+            .selected
+            .as_deref()
+            .and_then(|name| self.latencies.iter().find(|row| row.name == name))
+            .and_then(|row| row.avg);
+        if !worth_switching(current_avg, best_avg) {
+            return Ok(self.selected.clone());
+        }
+        self.select_fastest(false).await
+    }
+
+    /// 未连接时也能测速：临时拉起一个只做延迟探测的内核，这一轮测完就停掉。
+    ///
+    /// 延迟必须由内核真实发起（机场常多个节点共用接入 IP，TCP 握手测不出差别），
+    /// 所以不能退化成"没连上就不给测"。已经连着时直接用现有内核。
+    async fn ensure_test_client(&mut self) -> Result<(), String> {
+        if self.client.is_some() {
+            return Ok(());
         }
         let exe = self.core_exe()?;
         let mut config_settings = ConfigSettings::from_settings(&self.settings);
@@ -871,11 +1075,19 @@ impl Engine {
         }
         self.push_log("info", "已启动临时测速内核");
         self.client = Some(client);
-        let result = self.measure_all(timeout_ms).await;
-        self.client = None;
+        self.temp_core = Some(core);
+        Ok(())
+    }
+
+    /// 停掉临时测速内核（连接时用的内核不归它管）。
+    async fn stop_temp_core(&mut self) {
+        let Some(mut core) = self.temp_core.take() else {
+            return;
+        };
         let _ = core.stop().await;
+        // 结果已经落进 latencies：client 不能继续指向一个已经停掉的内核。
+        self.client = None;
         self.push_log("info", "临时测速内核已停止");
-        result
     }
 
     /// 刷新「当前网络类型」：换 Wi-Fi / 拔网线后界面上的那行字要跟着变。
@@ -994,14 +1206,23 @@ impl Engine {
         let Some(name) = best.clone() else {
             return Ok(None);
         };
-        let client = self
-            .client
-            .as_ref()
-            .ok_or_else(|| "内核未启动".to_string())?;
-        client
-            .select("GAME", &name)
-            .await
-            .map_err(|error| format!("切换节点失败: {error}"))?;
+        // 已经是这条线路就不用再发一次切换指令：每五分钟一轮的后台测速都切一次
+        // 会让内核反复断开正在跑的连接。
+        if Some(name.as_str()) == self.selected.as_deref() {
+            return Ok(best);
+        }
+        // 未连接时只记偏好（下次建连直接用它）：这时候没有真正的内核分组可切，
+        // 临时测速内核上的 GAME 组也不代表用户的连接。
+        if self.connected {
+            let client = self
+                .client
+                .as_ref()
+                .ok_or_else(|| "内核未启动".to_string())?;
+            client
+                .select("GAME", &name)
+                .await
+                .map_err(|error| format!("切换节点失败: {error}"))?;
+        }
         self.selected = Some(name.clone());
         self.settings.selected_node = name.clone();
         let _ = self.store.save_settings(&self.settings);
@@ -1011,9 +1232,17 @@ impl Engine {
     }
 
     /// 用户显式点了「自动选择」：解锁并把最快的一条选进去。
+    ///
+    /// 一条实测数据都没有时（刚导入订阅、程序刚启动）不能就什么都不做：
+    /// 立刻起一轮测速，首批测完就会选线，不必等全部节点测完。
     pub async fn auto_select(&mut self) -> Result<Option<String>, String> {
         self.prefer_node(None);
-        self.select_fastest(false).await
+        let picked = self.select_fastest(false).await?;
+        if picked.is_some() {
+            return Ok(picked);
+        }
+        self.start_test(TestIntent::AutoPick).await?;
+        Ok(None)
     }
 
     /// 未连接时先记住想用的线路：下次建连直接用它，不必等测速。
@@ -1108,8 +1337,14 @@ impl Engine {
         }
     }
 
-    /// 常驻循环的一拍：内核存活 → 心跳 → 自动测速轮次。
+    /// 常驻循环的一拍：测速轮次 → 内核存活 → 心跳 → 自动测速轮次。
     pub async fn tick(&mut self, now: i64) -> &'static str {
+        // 测速轮次优先推进：一拍测一批，拍与拍之间放开引擎锁。
+        // 整轮在一个调用里跑完的话，178 个节点的订阅会把界面和心跳一起卡住几十秒。
+        if self.round.is_some() {
+            self.step_test_round().await;
+        }
+        let testing = self.round.is_some();
         if !self.connected {
             self.shared.clear_traffic();
             // 没连接时界面也要显示当前网络类型，所以这里同样按 5 秒刷一次。
@@ -1123,7 +1358,7 @@ impl Engine {
                 self.recover(RecoverReason::Retry, now).await;
                 return "retry";
             }
-            return "idle";
+            return if testing { "test" } else { "idle" };
         }
         self.sample_traffic(now).await;
         if now - self.last_net_at >= NETWORK_LABEL_INTERVAL_MS {
@@ -1149,6 +1384,11 @@ impl Engine {
         if self.network_changed(now) {
             self.recover(RecoverReason::NetworkChange, now).await;
             return "network-change";
+        }
+        // 有测速在跑就不再叠加轻量探测与流量采样：一拍只做一件事，
+        // 别让 178 个节点的补测和当前线路探测一起抢连接。
+        if testing {
+            return "test";
         }
         let interval_ms = (self.settings.full_test_interval as i64) * 1000;
         let not_before = self
@@ -1184,10 +1424,11 @@ impl Engine {
             AutoRound::Skip => "skip",
             AutoRound::FullTest => {
                 self.last_full_test_at = now;
-                let _ = self.measure_all(5000).await;
-                // 用户手动锁定过线路就不自动改：五分钟一轮的自动测速把用户
-                // 特意挑的节点换掉，是最容易被当成"程序乱动我的设置"的行为。
-                let _ = self.select_fastest(true).await;
+                // 不再在这里同步跑完整轮：起一轮分批测速，首批测完就先选线，
+                // 其余节点由后面几拍补测。用户手动锁定过线路时不动他的选择。
+                if let Err(error) = self.start_test(TestIntent::Refresh).await {
+                    self.push_log("error", &format!("测速失败: {error}"));
+                }
                 "full-test"
             }
             AutoRound::ProbeCurrent => {
@@ -1419,6 +1660,8 @@ impl Engine {
 
     /// 断开：结算本段时长，再停内核。
     pub async fn disconnect(&mut self) -> Result<(), String> {
+        // 正在推进的测速轮次一并收掉：否则下一拍还会去测一个已经停掉的内核。
+        self.round = None;
         // 先还原系统代理：留着它会让"所有网站都打不开"。
         if self.proxy_applied {
             let _ = xf_win::proxy::restore(self.store.data_dir());
@@ -1432,6 +1675,8 @@ impl Engine {
         if let Some(mut core) = self.core.take() {
             let _ = core.stop().await;
         }
+        // 未连接时拉起的临时测速内核同样要收掉，否则断开后它还占着端口。
+        self.stop_temp_core().await;
         self.client = None;
         self.connected = false;
         self.target = AccelTarget::Global;
@@ -1688,5 +1933,48 @@ mod tests {
         let _ = engine.auto_select().await;
         assert!(!engine.settings.pinned_node, "自动选择应解除锁定");
         assert!(engine.settings.selected_node.is_empty());
+    }
+
+    /// 测速按批推进：上次测出延迟最低的排在最前面，首批测完就先选线。
+    /// 以前是整轮（178 个节点）测完才选，多节点订阅等于白等几十秒。
+    #[test]
+    fn a_round_tests_the_known_fast_lines_first() {
+        let mut engine = engine_with_nodes(&["香港 01", "日本 02", "洛杉矶 03"]);
+        engine.latencies = vec![latency("洛杉矶 03", 40.0), latency("香港 01", 90.0)];
+        let names: Vec<String> = engine.nodes.iter().map(|node| node.name.clone()).collect();
+        engine.begin_test_round(names, TestIntent::AutoPick);
+
+        let round = engine.round.as_ref().expect("应该起了一轮");
+        assert_eq!(round.total, 3);
+        assert_eq!(
+            round.queue.first().map(String::as_str),
+            Some("洛杉矶 03"),
+            "上次最快的线路排最前，首批就命中"
+        );
+        assert_eq!(round.quick, 3, "节点少于首批条数时首批就是全部");
+        // 首批必须真的首批：整轮仍然把全部节点测完，不能漏。
+        assert_eq!(round.queue.len(), 3);
+    }
+
+    /// 补测之后只快一点点不换线：换一次等于把正在跑的连接重来一遍。
+    #[tokio::test]
+    async fn a_marginally_faster_node_does_not_steal_the_line() {
+        let mut engine = engine_with_nodes(&["香港 01", "日本 02"]);
+        engine.latencies = vec![latency("香港 01", 80.0), latency("日本 02", 75.0)];
+        engine.selected = Some("香港 01".to_string());
+
+        let kept = engine
+            .select_fastest_if_better(false)
+            .await
+            .expect("不该出错");
+        assert_eq!(kept.as_deref(), Some("香港 01"), "只快 5ms 不值得换线");
+
+        // 明显更快（200ms → 60ms）才换过去。
+        engine.latencies = vec![latency("香港 01", 200.0), latency("日本 02", 60.0)];
+        let switched = engine
+            .select_fastest_if_better(false)
+            .await
+            .expect("不该出错");
+        assert_eq!(switched.as_deref(), Some("日本 02"));
     }
 }

@@ -56,6 +56,15 @@ object AppController {
     private const val SWITCH_MIN_GAIN_RATIO = 0.2
 
     /**
+     * 每测完这么多条节点就自动选一次线（等于测速线程池大小，也就是「一批」）。
+     * 多节点订阅整轮要几十秒，自动选择要是等整轮跑完，用户看到的就是"点了没反应"。
+     */
+    private const val TEST_CHUNK = 16
+
+    /** 选线互斥：测速线程谁先空出来谁选，同一时刻只能有一个在切线路。 */
+    private val selectLock = Any()
+
+    /**
      * 主目标之外的备选测速目标：同一个节点对不同域名可达性差别很大
      * （有的机场出口只放行部分域名），只认一个目标会把能用的节点误判成不可用。
      */
@@ -529,12 +538,15 @@ object AppController {
             // 这一轮测不通的节点先记下来，补测（换目标）之后再结算是否真的不可用。
             val failedNames = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
             val targets = testTargets()
-            val tasks = nodes.map { node ->
+            val firstTarget = targets.first()
+            // 按「上次最快的在前」提交，全部任务一次铺满线程池：测速速度不变，
+            // 每测完一批就选一次线——多节点订阅不必等整轮几十秒跑完才自动选择。
+            val tasks = orderForTest(nodes).map { node ->
                 executor.submit {
                     try {
                         // 延迟只采信内核的真实往返：同一机场多个节点常共用接入 IP，
                         // TCP 握手对所有节点几乎一样，拿它当延迟会选出走不通的线路。
-                        val delay = MihomoManager.proxyDelay(node.name, targets.first(), 5000)
+                        val delay = MihomoManager.proxyDelay(node.name, firstTarget, 5000)
                         latencies[node.name] = NodeLatency(delay, tcpPing(node.server, node.port))
                         failStreaks.remove(node.name)
                         alive.incrementAndGet()
@@ -544,6 +556,10 @@ object AppController {
                     } finally {
                         testedNodes.add(node.name)
                         testProgress = TestProgress(true, finished.incrementAndGet(), total, alive.get(), startedAt)
+                        // 一批测完就先选一次线：同一时刻只让一个线程选，避免抢着切线路。
+                        if (finished.get() % TEST_CHUNK == 0) {
+                            synchronized(selectLock) { applyAutoSelection() }
+                        }
                     }
                 }
             }
@@ -612,12 +628,37 @@ object AppController {
             val gain = currentAvg - bestAvg
             if (gain < SWITCH_MIN_GAIN_MS || gain < currentAvg * SWITCH_MIN_GAIN_RATIO) return
         }
+        switchTo(best, bestAvg)
+    }
+
+    /** 立刻切到这条线路（该不该切由调用方判断）。 */
+    private fun switchTo(name: String, avg: Int) {
         val from = selected
-        selected = best
-        prefs.selectedNode = best
-        if (connected) runCatching { MihomoManager.select("GAME", best) }
-        log("自动选路: " + (from ?: "初始") + " → " + best + " (" + bestAvg + "ms)", "switch")
+        selected = name
+        prefs.selectedNode = name
+        if (connected) runCatching { MihomoManager.select("GAME", name) }
+        log("自动选路: " + (from ?: "初始") + " → " + name + " (" + avg + "ms)", "switch")
         syncNotificationNode()
+    }
+
+    /**
+     * 测速顺序：上次测出延迟的节点按延迟升序排在前面。
+     *
+     * 测速按批推进、每批测完就选一次线，所以第一批里得是大概率最快的那几条，
+     * 用户不必等全部节点测完才看到"已选择线路"。
+     */
+    internal fun orderForTest(list: List<ProxyNode>): List<ProxyNode> {
+        val knownFirst = Comparator<ProxyNode> { left, right ->
+            val a = latencies[left.name]?.avg
+            val b = latencies[right.name]?.avg
+            when {
+                a != null && b != null -> a.compareTo(b)
+                a != null -> -1
+                b != null -> 1
+                else -> 0
+            }
+        }
+        return list.sortedWith(knownFirst)
     }
 
     /** 轻量轮：只重测当前线路，再用已有数据决定是否切换。 */
@@ -790,6 +831,14 @@ object AppController {
             nodeFailures = 0
             // 入口可能来自磁贴或通知拉起，没有界面也要开始周期测速与自动选路（G2）。
             startAutoLoop()
+            // 连上后立刻补测一批，不必等满一个 autoInterval：首批测完就自动选线，
+            // 不然用户要等"间隔 + 整轮 178 个节点"才看到自己的线路。
+            Thread {
+                runCatching {
+                    Thread.sleep(1500)
+                    if (connected && !testing && busy == null) testNodes(quiet = true)
+                }
+            }.apply { isDaemon = true }.start()
             // 连上以后要有人盯着：内核被杀、线路失效、切网络都要能自愈。
             startHealthLoop()
             watchNetwork()
@@ -1188,7 +1237,19 @@ object AppController {
             selected = null
             prefs.selectedNode = ""
             prefs.pinnedNode = false
-            if (connected) runCatching { MihomoManager.select("GAME", "AUTO") }
+            // 解锁后立刻按已有延迟选一条并把内核切过去。以前这里把内核指向 AUTO 分组：
+            // 界面显示"自动选择"，实际还走着上一条锁定线路，要等下一轮测速才动。
+            val best = bestNode(poolNodes())
+            val bestAvg = best?.let { latencies[it]?.avg }
+            if (best != null && bestAvg != null) {
+                switchTo(best, bestAvg)
+            } else {
+                // 一条实测数据都没有：马上起一轮测速，首批测完就会选线，
+                // 不必等用户去设置页点「全部测速」。
+                Thread { runCatching { if (!testing) testNodes(quiet = true) } }
+                    .apply { isDaemon = true }
+                    .start()
+            }
             log("已切换为自动选择")
         } else {
             val node = nodes.firstOrNull { it.name == name } ?: throw IllegalArgumentException("节点不存在")

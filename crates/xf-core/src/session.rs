@@ -316,6 +316,52 @@ pub fn pick_switch_target(
     candidates.first().map(|node| node.name.clone())
 }
 
+/// 自动选路的换线门槛：新线路要比当前快 20% 且至少快 20ms 才值得换。
+/// 只快一点点就换线没有意义——换一次等于把当前连接全部重来。
+pub const SWITCH_MIN_GAIN_MS: f64 = 20.0;
+pub const SWITCH_MIN_GAIN_RATIO: f64 = 0.2;
+
+/// 测速补测完了以后，值不值得换到这条更快的线路上。
+///
+/// 一批一批测速时，"首批最快"和"全表最快"常常只差几毫秒：那种情况下换线
+/// 只会把正在跑的连接重置一遍，用户看到的是"刚连上又断"。
+pub fn worth_switching(current: Option<f64>, best: f64) -> bool {
+    let Some(current) = current else {
+        return true;
+    };
+    let gain = current - best;
+    gain >= SWITCH_MIN_GAIN_MS && gain >= current * SWITCH_MIN_GAIN_RATIO
+}
+
+/// 一轮测速的队列顺序：上一轮测出过延迟的节点按延迟升序排在前面。
+///
+/// 测速是分批推进的，自动选择只需要"前一小批里最快的那条"就能先连上，
+/// 剩下几十上百个节点在后面几拍里慢慢补测。把上次测出来的快线路排在最前面，
+/// 首批就大概率命中全表最快的那条，用户不必等整轮跑完。
+/// 没测过的节点保持订阅原顺序排在后面。
+pub fn test_order(
+    names: &[String],
+    latencies: &[NodeLatency],
+    first_batch: usize,
+) -> (Vec<String>, usize) {
+    let known = |name: &str| {
+        latencies
+            .iter()
+            .find(|row| row.name == name)
+            .and_then(|row| row.avg)
+    };
+    let mut ordered = names.to_vec();
+    // sort_by 是稳定排序：延迟相同或都没测过的节点保持订阅原顺序。
+    ordered.sort_by(|left, right| match (known(left), known(right)) {
+        (Some(a), Some(b)) => a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    });
+    let first = first_batch.min(ordered.len());
+    (ordered, first)
+}
+
 /// 延迟最低的节点（用于"自动选择"显示真实线路）。
 pub fn fastest_node(nodes: &[NodeLatency], allowed: Option<&[String]>) -> Option<String> {
     nodes

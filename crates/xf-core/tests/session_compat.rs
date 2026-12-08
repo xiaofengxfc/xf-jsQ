@@ -5,8 +5,8 @@ use xf_core::latency::BACKUP_TEST_URLS;
 use xf_core::session::{
     auto_round_plan, core_exit_action, fastest_node, full_test_not_before, health_gap_is_wake,
     network_busy, pick_recovery_node, pick_switch_target, probe_urls, should_run_full_test,
-    AutoRound, CoreExitAction, DeadNodes, HealthCounter, NodeLatency, RecoverAction, RecoverReason,
-    RecoveryState, FULL_TEST_FLOOR_MS, NETWORK_BUSY_BYTES_PER_SEC,
+    test_order, worth_switching, AutoRound, CoreExitAction, DeadNodes, HealthCounter, NodeLatency,
+    RecoverAction, RecoverReason, RecoveryState, FULL_TEST_FLOOR_MS, NETWORK_BUSY_BYTES_PER_SEC,
 };
 
 const MINUTE: i64 = 60_000;
@@ -284,4 +284,55 @@ fn probe_tries_the_primary_target_first() {
     // 主目标本来就等于某个备选时不重复。
     let deduped = probe_urls(BACKUP_TEST_URLS[0], &BACKUP_TEST_URLS);
     assert_eq!(deduped.len(), BACKUP_TEST_URLS.len());
+}
+
+#[test]
+fn test_order_puts_known_fast_lines_in_the_first_batch() {
+    // 订阅原序是随机的，上次测出来的快线路排在后面。
+    let names: Vec<String> = ["香港 01", "日本 02", "美国 03", "新加坡 04"]
+        .iter()
+        .map(|name| name.to_string())
+        .collect();
+    let latencies = vec![
+        latency("美国 03", Some(280.0)),
+        latency("新加坡 04", Some(60.0)),
+        latency("香港 01", Some(140.0)),
+    ];
+    let (ordered, first) = test_order(&names, &latencies, 2);
+    assert_eq!(
+        ordered,
+        vec![
+            "新加坡 04".to_string(),
+            "香港 01".to_string(),
+            "美国 03".to_string(),
+            "日本 02".to_string()
+        ],
+        "已知延迟的升序在前，没测过的按原序排最后"
+    );
+    assert_eq!(first, 2, "首批就是已知最快的两条");
+    // 队列本身不能漏节点：整轮仍然要把全部节点测完。
+    assert_eq!(ordered.len(), names.len());
+}
+
+#[test]
+fn test_order_keeps_subscription_order_when_nothing_is_measured() {
+    let names: Vec<String> = ["A", "B", "C"]
+        .iter()
+        .map(|name| name.to_string())
+        .collect();
+    let (ordered, first) = test_order(&names, &[], 10);
+    assert_eq!(ordered, names, "一条都没测过时不该打乱订阅顺序");
+    assert_eq!(first, 3, "首批条数不超过节点总数");
+}
+
+#[test]
+fn a_marginally_faster_line_is_not_worth_switching() {
+    // 首批最快 90ms，全表最快 88ms：不值得为 2ms 把连接重置一遍。
+    assert!(!worth_switching(Some(90.0), 88.0));
+    // 快 20% 但只快 15ms（80 → 65）同样不换：延迟低的线路上 15ms 的抖动很常见。
+    assert!(!worth_switching(Some(80.0), 65.0));
+    // 明显更快（200 → 90）才换。
+    assert!(worth_switching(Some(200.0), 90.0));
+    // 还没选中过线路时直接选最快。
+    assert!(worth_switching(None, 500.0));
 }
