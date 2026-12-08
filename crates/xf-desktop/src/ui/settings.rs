@@ -1,7 +1,6 @@
 //! 设置页：连接参数、关于、检查更新。
 
 use super::{truncate, Snapshot, UpdateState, XfApp};
-use crate::store::DataStore;
 use crate::theme::*;
 use eframe::egui;
 use egui::RichText;
@@ -105,10 +104,7 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
         ),
         Err(_) => ("正在读取…".to_string(), xf_win::admin::is_elevated()),
     };
-    let data_dir = DataStore::resolve()
-        .data_dir()
-        .to_string_lossy()
-        .to_string();
+    let data_dir = app.store.data_dir().to_string_lossy().to_string();
     card(ui, 18.0, |ui| {
         section_title(ui, "关于");
         ui.add_space(12.0);
@@ -144,6 +140,8 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                 }
                 .to_string(),
             ));
+            // 显示内核实际监听的端口：配置端口被占时内核会换一个，按界面上的端口
+            // 去配别的软件会连不上。
             rows.push(("代理端口", snapshot.mixed_port.to_string()));
         }
         egui::Grid::new("about-grid")

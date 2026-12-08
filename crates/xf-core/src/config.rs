@@ -420,7 +420,8 @@ fn profile_processes(profile: Option<&GameProfile>, settings: &ConfigSettings) -
         .iter()
         .chain(settings.game_processes.iter())
         .map(|name| name.trim())
-        .filter(|name| !name.is_empty())
+        // 含逗号的进程名会把规则拼成 `PROCESS-NAME,a,b,GAME`，内核解析成不存在的代理。
+        .filter(|name| !name.is_empty() && !name.contains(','))
     {
         if !out.iter().any(|item| item == name) {
             out.push(name.to_string());
@@ -459,6 +460,11 @@ pub fn build_rules(settings: &ConfigSettings) -> Vec<String> {
     if let Some(profile) = settings.profile.as_ref() {
         rules.extend(profile_path_rules(&profile.dirs));
         for domain in &profile.domains {
+            // 清单/用户输入里混进空域名或带逗号的脏值会拼出非法规则，内核直接拒整份配置。
+            let domain = domain.trim().trim_start_matches('.');
+            if domain.is_empty() || domain.contains(',') || domain.contains(char::is_whitespace) {
+                continue;
+            }
             rules.push(format!("DOMAIN-SUFFIX,{domain},GAME"));
         }
     }
@@ -479,10 +485,29 @@ pub fn build_config(
     let mut proxies = Vec::new();
     let mut usable_names = Vec::new();
     let mut rejected = Vec::new();
+    // 节点名必须全局唯一，且不能叫 AUTO / GAME：
+    // 重名会让内核拒绝整份配置；与分组同名则会构成自引用环，同样整份配置非法。
+    // 两个订阅里出现同名节点（"香港 01"）在机场之间很常见，所以在这里统一改名。
+    let mut used: std::collections::BTreeSet<String> = ["AUTO".to_string(), "GAME".to_string()]
+        .into_iter()
+        .collect();
     for node in nodes {
         match sanitize_proxy(&node.proxy) {
-            Ok(clean) => {
-                usable_names.push(node.name.clone());
+            Ok(mut clean) => {
+                let base = match node.name.trim() {
+                    "" => "未命名节点".to_string(),
+                    value => value.to_string(),
+                };
+                let mut name = base.clone();
+                let mut suffix = 1;
+                while used.contains(&name) {
+                    suffix += 1;
+                    name = format!("{base} #{suffix}");
+                }
+                used.insert(name.clone());
+                // 分组按名字引用节点，改名必须同步写回 proxy。
+                clean.insert("name".to_string(), Value::String(name.clone()));
+                usable_names.push(name);
                 proxies.push(Value::Object(clean));
             }
             Err(message) => rejected.push(RejectedNode {

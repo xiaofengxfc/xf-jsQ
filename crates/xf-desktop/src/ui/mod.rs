@@ -16,7 +16,6 @@ mod subscriptions;
 
 use crate::engine::{now_ms, AccelTarget, Engine, SharedStatus};
 use crate::games::{self, Detection};
-use crate::store::DataStore;
 use crate::theme::{self, *};
 use crate::tray::{Tray, TrayCommand};
 use eframe::egui;
@@ -82,6 +81,9 @@ pub struct NodeRow {
 pub struct Snapshot {
     pub connected: bool,
     pub target_label: String,
+    /// 正在加速的游戏 id（只加速某款游戏时才有）。判定"是不是这款在加速"用它，
+    /// 不能拿 target_label 做字符串包含：名字互相包含的游戏会串味。
+    pub target_game_id: Option<String>,
     pub scope_global: bool,
     pub rule: bool,
     pub selected: Option<String>,
@@ -158,6 +160,9 @@ pub struct XfApp {
     pub engine: Arc<Mutex<Engine>>,
     pub runtime: Handle,
     pub shared: Arc<SharedStatus>,
+    /// 和引擎同一个数据目录：`--data-dir` 指定目录时，订阅导入/删除与游戏扫描
+    /// 必须跟着走，不能各自去读默认的 %APPDATA%。
+    pub store: crate::store::DataStore,
     pub settings: Settings,
     pub page: Page,
     pub snapshot: Option<Snapshot>,
@@ -223,12 +228,14 @@ impl XfApp {
         shared: Arc<SharedStatus>,
         settings: Settings,
         tray: Option<Tray>,
+        store: crate::store::DataStore,
     ) -> Self {
         let (detect_tx, detect_rx) = channel();
         let mut app = Self {
             engine,
             runtime,
             shared,
+            store,
             port_input: u32::from(settings.mixed_port()).to_string(),
             tun_mode: settings.tun_enabled(),
             test_url_input: settings.test_url.clone(),
@@ -275,7 +282,7 @@ impl XfApp {
 
     /// 重新读一次订阅列表（导入/刷新/删除之后调用）。
     pub fn reload_subs(&mut self) {
-        self.subs = DataStore::resolve().load_subscriptions();
+        self.subs = self.store.load_subscriptions();
         self.subs_loaded = true;
     }
 
@@ -288,11 +295,10 @@ impl XfApp {
         let engine = self.engine.clone();
         self.runtime.spawn(async move {
             let mut guard = engine.lock().await;
-            let _ = guard
-                .update_settings(|settings| {
-                    settings.game_regions.insert(game_id, region_id);
-                })
-                .await;
+            // 只存设置，不重建连接：这里断一次会打断用户正在玩的游戏。
+            guard.persist_settings(|settings| {
+                settings.game_regions.insert(game_id, region_id);
+            });
         });
         self.toast("区服已保存，重新点「只加速这款游戏」生效", false);
     }
@@ -375,7 +381,7 @@ impl XfApp {
     }
 
     pub fn spawn_detect(&self) {
-        let store = DataStore::resolve();
+        let store = self.store.clone();
         let settings = self.settings.clone();
         let tx = self.detect_tx.clone();
         std::thread::spawn(move || {
@@ -444,11 +450,18 @@ impl XfApp {
                 Ok(()) => {
                     // 刚连上先测一轮，界面上的延迟才有数。
                     let _ = guard.measure_all(5000).await;
-                    if guard.settings.auto_select && guard.settings.selected_node.is_empty() {
-                        let _ = guard.select_fastest().await;
+                    if guard.settings.auto_select {
+                        // 建连时已经按"记住的线路 → 区内最快"选过一条；
+                        // 这里只在用户没有锁定时才改成全表最快。
+                        let _ = guard.select_fastest(true).await;
                     }
                 }
-                Err(error) => guard.push_log("error", &format!("建连失败: {error}")),
+                Err(error) => {
+                    // 建连失败必须让用户看见：TUN 没管理员权限、端口全占、内核起不来
+                    // 以前只写日志，界面毫无反应，看起来像"点了没生效"。
+                    guard.push_log("error", &format!("建连失败: {error}"));
+                    notify_call(format!("建连失败: {error}"), true);
+                }
             }
             busy.store(false, Ordering::SeqCst);
         });
@@ -459,6 +472,8 @@ impl XfApp {
             return;
         }
         self.op_busy.store(true, Ordering::SeqCst);
+        // 先让正在跑的测速收手：它持有引擎锁，不打断就得等整轮测完才能断开。
+        self.shared.cancel_test();
         let engine = self.engine.clone();
         let busy = self.op_busy.clone();
         self.runtime.spawn(async move {
@@ -478,6 +493,9 @@ impl XfApp {
         }
         let done = Arc::new(AtomicBool::new(false));
         let flag = done.clone();
+        // 退出时同样先打断后台测速：否则断开任务排不到锁，8 秒后窗口强关，
+        // 系统代理和内核都留在原地——就是"退出后所有网站打不开"的那条路径。
+        self.shared.cancel_test();
         let engine = self.engine.clone();
         let ctx_wake = ctx.clone();
         self.runtime.spawn(async move {
@@ -504,6 +522,8 @@ impl XfApp {
             return;
         }
         self.op_busy.store(true, Ordering::SeqCst);
+        // 手动测速是新的操作：清掉上一次断开时留下的取消标记。
+        self.shared.clear_cancel();
         let engine = self.engine.clone();
         let busy = self.op_busy.clone();
         self.runtime.spawn(async move {
@@ -524,12 +544,9 @@ impl XfApp {
             None => {
                 self.runtime.spawn(async move {
                     let mut guard = engine.lock().await;
-                    if guard.connected {
-                        let _ = guard.select_fastest().await;
-                        guard.prefer_node(None);
-                    } else {
-                        guard.prefer_node(None);
-                    }
+                    // 用户点「自动选择」：先解锁再挑最快。顺序反了的话
+                    // select_fastest 会因为"还锁着"直接返回旧线路，按钮等于没反应。
+                    let _ = guard.auto_select().await;
                 });
             }
             Some(name) => {
@@ -568,29 +585,31 @@ impl XfApp {
         self.sub_message = Some(("正在导入…".to_string(), false));
         let engine = self.engine.clone();
         let busy = self.sub_busy.clone();
+        let store = self.store.clone();
         self.runtime.spawn(async move {
-            let store = DataStore::resolve();
             let outcome = match crate::subscriptions::import(&store, &url).await {
                 Ok(report) => {
                     let mut guard = engine.lock().await;
                     guard.reload_nodes();
                     let count = report.entry.nodes.len();
-                    notify_call(
-                        format!(
-                            "{}成功：{} 个节点{}",
-                            if report.replaced { "更新" } else { "导入" },
-                            count,
-                            if report.errors.is_empty() {
-                                String::new()
-                            } else {
-                                format!("，{} 条解析失败", report.errors.len())
-                            }
-                        ),
-                        false,
+                    let text = format!(
+                        "{}成功：{} 个节点{}",
+                        if report.replaced { "更新" } else { "导入" },
+                        count,
+                        if report.errors.is_empty() {
+                            String::new()
+                        } else {
+                            format!("，{} 条解析失败", report.errors.len())
+                        }
                     );
+                    notify_call(text.clone(), false);
+                    notify_status(text, false);
                     None
                 }
-                Err(error) => Some(error),
+                Err(error) => {
+                    notify_status(format!("导入失败: {error}"), true);
+                    Some(error)
+                }
             };
             busy.store(false, Ordering::SeqCst);
             if let Some(error) = outcome {
@@ -609,18 +628,21 @@ impl XfApp {
         self.sub_message = Some(("正在刷新…".to_string(), false));
         let engine = self.engine.clone();
         let busy = self.sub_busy.clone();
+        let store = self.store.clone();
         self.runtime.spawn(async move {
-            let result = crate::subscriptions::refresh(&DataStore::resolve(), id).await;
+            let result = crate::subscriptions::refresh(&store, id).await;
             match result {
                 Ok(report) => {
                     let mut guard = engine.lock().await;
                     guard.reload_nodes();
-                    notify_call(
-                        format!("已刷新：{} 个节点", report.entry.nodes.len()),
-                        false,
-                    );
+                    let text = format!("已刷新：{} 个节点", report.entry.nodes.len());
+                    notify_call(text.clone(), false);
+                    notify_status(text, false);
                 }
-                Err(error) => notify_call(format!("刷新失败: {error}"), true),
+                Err(error) => {
+                    notify_status(format!("刷新失败: {error}"), true);
+                    notify_call(format!("刷新失败: {error}"), true);
+                }
             }
             busy.store(false, Ordering::SeqCst);
         });
@@ -630,17 +652,28 @@ impl XfApp {
         if self.sub_busy.load(Ordering::SeqCst) {
             return;
         }
+        // 删除也要占住 sub_busy：否则删完列表不重读（看着像没删掉），
+        // 再点一次就会报"这条订阅已经不在了"。
+        self.sub_busy.store(true, Ordering::SeqCst);
         let engine = self.engine.clone();
+        let busy = self.sub_busy.clone();
+        let store = self.store.clone();
         self.runtime.spawn(async move {
-            let result = crate::subscriptions::remove(&DataStore::resolve(), id);
+            let result = crate::subscriptions::remove(&store, id);
             match result {
                 Ok(()) => {
                     let mut guard = engine.lock().await;
                     guard.reload_nodes();
-                    notify_call(format!("已删除订阅 {name}"), false);
+                    let text = format!("已删除订阅 {name}");
+                    notify_call(text.clone(), false);
+                    notify_status(text, false);
                 }
-                Err(error) => notify_call(format!("删除失败: {error}"), true),
+                Err(error) => {
+                    notify_status(format!("删除失败: {error}"), true);
+                    notify_call(format!("删除失败: {error}"), true);
+                }
             }
+            busy.store(false, Ordering::SeqCst);
         });
     }
 
@@ -749,6 +782,13 @@ impl XfApp {
         if let Some(state) = latest {
             self.update_state = state;
         }
+        let status = SUB_STATUS
+            .lock()
+            .unwrap_or_else(|broken| broken.into_inner())
+            .take();
+        if let Some(status) = status {
+            self.sub_message = Some(status);
+        }
         // 订阅后台任务刚结束：磁盘上的 nodes.json 变了，列表缓存要重读一次。
         let busy_now = self.sub_busy.load(Ordering::SeqCst);
         if self.sub_busy_prev && !busy_now {
@@ -789,6 +829,7 @@ impl XfApp {
         self.snapshot = Some(Snapshot {
             connected: guard.connected,
             target_label: guard.target.label(),
+            target_game_id: guard.target.game_id().map(str::to_string),
             scope_global: !guard.target.is_game(),
             rule: guard.target.is_rule(),
             selected: guard.selected.clone(),
@@ -797,7 +838,7 @@ impl XfApp {
             connected_since,
             core_version: guard.core_version.clone(),
             mode_tun: guard.settings.tun_enabled(),
-            mixed_port: guard.settings.mixed_port(),
+            mixed_port: guard.active_port(),
             net: shared.net_label(),
             down_bps: shared.down_bps.load(Ordering::SeqCst),
             up_bps: shared.up_bps.load(Ordering::SeqCst),
@@ -833,6 +874,27 @@ impl XfApp {
             snapshot.tested = shared.tested.load(Ordering::SeqCst);
             snapshot.total = shared.total.load(Ordering::SeqCst);
             snapshot.alive = shared.alive.load(Ordering::SeqCst);
+            // 连接状态也要跟着走：建连后引擎会立刻测一轮速（几十秒到几分钟），
+            // 那段时间锁一直被占着，只更新速度条的话界面会一直显示「未代理」。
+            snapshot.connected = shared.is_connected();
+            let label = shared.target_label();
+            if !label.is_empty() {
+                snapshot.target_label = label;
+            }
+            // 没连接时不要拿共享里的线路名覆盖：断开/自动选择之后它是空的，
+            // 反过来把空值当"当前线路"写进界面同样不对，交给完整快照去更新。
+            if snapshot.connected {
+                match shared.node_name() {
+                    Some(node) => snapshot.selected = Some(node),
+                    None => snapshot.selected = None,
+                }
+            } else {
+                snapshot.selected = None;
+            }
+            let port = shared.mixed_port();
+            if port > 0 {
+                snapshot.mixed_port = port;
+            }
         }
     }
 
@@ -1012,8 +1074,18 @@ pub fn notify_call(text: impl Into<String>, error: bool) {
     queue.push((text.into(), error));
 }
 
+/// 订阅页状态行（导入/刷新/删除的结果）。早先只写"正在导入…"，成功失败都不改，
+/// 那行字会一直停在那里，用户以为程序卡住了。
+pub fn notify_status(text: impl Into<String>, error: bool) {
+    let mut sink = SUB_STATUS
+        .lock()
+        .unwrap_or_else(|broken| broken.into_inner());
+    *sink = Some((text.into(), error));
+}
+
 static TOASTS: std::sync::Mutex<Vec<(String, bool)>> = std::sync::Mutex::new(Vec::new());
 static UPDATE_SINK: std::sync::Mutex<Option<UpdateState>> = std::sync::Mutex::new(None);
+static SUB_STATUS: std::sync::Mutex<Option<(String, bool)>> = std::sync::Mutex::new(None);
 
 impl eframe::App for XfApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {

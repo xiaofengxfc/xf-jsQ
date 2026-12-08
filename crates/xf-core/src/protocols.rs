@@ -809,6 +809,11 @@ fn parse_socks(uri: &str, name: &str) -> Result<ParsedNode, ProtocolError> {
     put_str(&mut proxy, "server", host.clone());
     put_value(&mut proxy, "port", Value::Number(Number::from(port)));
     put_bool(&mut proxy, "udp", kind == "socks5");
+    // `https://user:pass@host:443` 的 443 上跑的是 TLS，不打开就变成明文 HTTP 打到 443，
+    // 表现为"这条节点永远连不上"。mihomo 没有 https 类型，只能是 http + tls。
+    if scheme == "https" {
+        put_bool(&mut proxy, "tls", true);
+    }
     if !username.is_empty() {
         put_str(&mut proxy, "username", username);
     }
@@ -894,12 +899,189 @@ pub fn sanitize_proxy(proxy: &ProxyMap) -> Result<ProxyMap, String> {
     if from_https {
         put_bool(&mut out, "tls", true);
     }
-    if kind == "vless" {
-        normalize_reality(&mut out)?;
+    // 这些字段在 Clash 里是嵌套 map，被写成字符串（宽松回退解析、手改订阅都会）时
+    // 内核会拒绝**整份**配置——一条坏节点就让所有节点都起不来，所以先挡在这里。
+    for key in [
+        "ws-opts",
+        "reality-opts",
+        "grpc-opts",
+        "http-opts",
+        "plugin-opts",
+        "smux-opts",
+    ] {
+        match out.get(key) {
+            Some(Value::Object(_)) | None => {}
+            Some(_) => return Err(format!("{key} 必须是对象")),
+        }
+    }
+    match kind.as_str() {
+        "vless" => normalize_reality(&mut out)?,
+        "hysteria2" => normalize_hysteria2(&mut out)?,
+        "ss" => normalize_ss(&mut out)?,
+        "ssr" => {
+            normalize_ss(&mut out)?;
+            normalize_cipher(&mut out, "protocol", SSR_PROTOCOLS)?;
+            normalize_cipher(&mut out, "obfs", SSR_OBFS)?;
+        }
+        _ => {}
     }
     normalize_ws_path(&mut out);
     normalize_alpn(&mut out);
     Ok(out)
+}
+
+/// mihomo 认的 Shadowsocks 加密方式（逐条用 `mihomo -t` 核对过）。
+///
+/// 写成大写（`AES-256-GCM`）在 Clash 订阅里很常见，统一转小写；剩下不认识的名字
+/// 只能丢节点——留着它内核会拒绝整份配置。注意 `rc4`、`plain`、`*-cfb8` 这些
+/// 看着像老写法，当前内核并不接受。
+const SS_CIPHERS: &[&str] = &[
+    "aes-128-gcm",
+    "aes-192-gcm",
+    "aes-256-gcm",
+    "aes-128-gcm-siv",
+    "aes-256-gcm-siv",
+    "aes-128-ccm",
+    "aes-192-ccm",
+    "aes-256-ccm",
+    "aes-128-cfb",
+    "aes-192-cfb",
+    "aes-256-cfb",
+    "aes-128-ctr",
+    "aes-192-ctr",
+    "aes-256-ctr",
+    "rc4-md5",
+    "chacha20",
+    "chacha20-ietf",
+    "xchacha20",
+    "chacha20-ietf-poly1305",
+    "xchacha20-ietf-poly1305",
+    "2022-blake3-aes-128-gcm",
+    "2022-blake3-aes-256-gcm",
+    "2022-blake3-chacha20-poly1305",
+    "none",
+];
+
+/// 两种写法在内核里是同一套算法，但只认 `-ietf-` 那个名字。
+fn canonical_cipher(name: &str) -> String {
+    match name {
+        "chacha20-poly1305" => "chacha20-ietf-poly1305".to_string(),
+        "xchacha20-poly1305" => "xchacha20-ietf-poly1305".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Shadowsocks 的加密方式校验 + 归一。
+///
+/// `2022-blake3-*` 的密码是**密钥**：必须是 16/32 字节的 base64，长度不对内核同样
+/// 拒绝整份配置（报 bad key length），所以这里一并校验。
+fn normalize_ss(out: &mut ProxyMap) -> Result<(), String> {
+    let Some(value) = out.get("cipher").cloned() else {
+        return Ok(());
+    };
+    let raw = value_to_string(&value).trim().to_lowercase();
+    if raw.is_empty() {
+        return Ok(());
+    }
+    let name = canonical_cipher(&raw);
+    if !SS_CIPHERS.contains(&name.as_str()) {
+        return Err(format!("不支持的 cipher: {name}"));
+    }
+    if name.starts_with("2022-blake3-") {
+        let password = out
+            .get("password")
+            .map(value_to_string)
+            .unwrap_or_default();
+        let required = if name.contains("aes-128") { 16 } else { 32 };
+        let decoded = STANDARD.decode(password.trim()).ok();
+        if decoded.map(|bytes| bytes.len()) != Some(required) {
+            return Err(format!("{name} 的密码必须是 {required} 字节的 base64 密钥"));
+        }
+    }
+    put_str(out, "cipher", name.as_str());
+    Ok(())
+}
+
+const SSR_PROTOCOLS: &[&str] = &[
+    "origin",
+    "verify_simple",
+    "verify_sha1",
+    "auth_sha1_v4",
+    "auth_aes128_md5",
+    "auth_aes128_sha1",
+    "auth_chain_a",
+    "auth_chain_b",
+];
+
+const SSR_OBFS: &[&str] = &[
+    "plain",
+    "http_simple",
+    "http_post",
+    "random_head",
+    "tls1.2_ticket_auth",
+    "tls1.2_ticket_fastauth",
+];
+
+/// hysteria2 的 obfs 只支持 salamander，且必须带 obfs-password。
+fn normalize_hysteria2(out: &mut ProxyMap) -> Result<(), String> {
+    let obfs = out
+        .get("obfs")
+        .map(value_to_string)
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase();
+    if obfs.is_empty() {
+        out.remove("obfs");
+        return Ok(());
+    }
+    if obfs != "salamander" {
+        return Err(format!("不支持的 hysteria2 obfs: {obfs}"));
+    }
+    let password = out
+        .get("obfs-password")
+        .map(value_to_string)
+        .unwrap_or_default();
+    if password.trim().is_empty() {
+        return Err("hysteria2 开了 obfs 但缺少 obfs-password".to_string());
+    }
+    put_str(out, "obfs", obfs.as_str());
+    put_str(out, "obfs-password", password.trim());
+    Ok(())
+}
+
+/// 加密方式/协议/混淆方式统一转小写并对照内核支持列表。
+///
+/// 名字不在列表里时只能丢这一个节点：留着它内核会拒绝整份配置。
+fn normalize_cipher(out: &mut ProxyMap, key: &str, allowed: &[&str]) -> Result<(), String> {
+    let Some(value) = out.get(key).cloned() else {
+        return Ok(());
+    };
+    let text = value_to_string(&value).trim().to_lowercase();
+    if text.is_empty() {
+        return Ok(());
+    }
+    if !allowed.contains(&text.as_str()) {
+        return Err(format!("不支持的 {key}: {text}"));
+    }
+    put_str(out, key, text.as_str());
+    Ok(())
+}
+
+/// `short-id` 必须是十六进制；写错时内核拒绝整份配置。
+fn normalize_short_id(options: &mut ProxyMap) -> Result<(), String> {
+    let Some(value) = options.get("short-id") else {
+        return Ok(());
+    };
+    let text = value_to_string(value).trim().to_string();
+    if text.is_empty() {
+        options.remove("short-id");
+        return Ok(());
+    }
+    if text.len() > 16 || !text.chars().all(|character| character.is_ascii_hexdigit()) {
+        return Err("REALITY short-id 无效（最多 16 位十六进制）".to_string());
+    }
+    put_str(options, "short-id", text.as_str());
+    Ok(())
 }
 
 /// REALITY 公钥必须是 32 字节的 base64url，长度不对时 mihomo 会拒绝整份配置。
@@ -915,9 +1097,17 @@ fn normalize_reality(out: &mut ProxyMap) -> Result<(), String> {
     }
     let mut next = options;
     put_str(&mut next, "public-key", public_key);
+    normalize_short_id(&mut next)?;
     out.insert("reality-opts".to_string(), Value::Object(next));
+    // vision flow 只对裸 TCP 有意义：ws/grpc 上加了它节点直接连不上。
+    let network = out
+        .get("network")
+        .map(value_to_string)
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase();
     let flow = out.get("flow").map(value_to_string).unwrap_or_default();
-    if flow.is_empty() {
+    if flow.is_empty() && (network.is_empty() || network == "tcp") {
         put_str(out, "flow", "xtls-rprx-vision");
     }
     put_bool(out, "tls", true);

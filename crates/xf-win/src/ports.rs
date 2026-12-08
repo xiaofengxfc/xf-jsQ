@@ -24,17 +24,17 @@ pub fn busy_ports(ports: &[u16]) -> Vec<u16> {
         .collect()
 }
 
-/// 按候选顺序取第一个可用端口；全被占用时返回最后一个候选（由上层报错）。
+/// 按候选顺序取第一个可用端口；全被占用时返回 0，由上层明确报「没有可用的本地端口」。
+///
+/// 以前全忙时返回最后一个候选：内核绑不上端口不会退出，只是在日志里报错，
+/// 于是系统代理被指到一个没人监听的端口——用户看到"已连接，但所有网站打不开"。
 pub fn pick_free_port(candidates: &[u16]) -> u16 {
-    if candidates.is_empty() {
-        return 0;
-    }
     for port in candidates {
         if *port != 0 && is_port_free(*port) {
             return *port;
         }
     }
-    *candidates.last().unwrap_or(&0)
+    0
 }
 
 /// UDP 端口是否可用。
@@ -42,17 +42,32 @@ pub fn pick_free_port(candidates: &[u16]) -> u16 {
 /// DNS 监听是 UDP：占着它的可能是别的 Clash，也可能是上次异常退出留下的内核。
 /// 只查 TCP 会漏掉这种占用，结果内核起来了、域名类节点却全部解析失败。
 pub fn is_udp_port_free(port: u16) -> bool {
-    port != 0 && UdpSocket::bind(("0.0.0.0", port)).is_ok()
+    is_dns_port_free(port)
+}
+
+/// DNS 端口是否真的可用。
+///
+/// 内核按模式绑 `127.0.0.1:<port>`（系统代理）或 `0.0.0.0:<port>`（TUN），并且
+/// TCP/UDP 都监听。只探 `0.0.0.0` 的 UDP 会漏掉"别人占了 127.0.0.1 的 DNS"——
+/// Windows 允许两者并存，于是检查说空闲、内核绑不上（core.log 里那串
+/// `Start DNS server error: bind: Only one usage...` 就是这么来的）。
+pub fn is_dns_port_free(port: u16) -> bool {
+    if port == 0 {
+        return false;
+    }
+    let udp_ok = |address: &str| UdpSocket::bind((address, port)).is_ok();
+    let tcp_ok = |address: &str| TcpListener::bind((address, port)).is_ok();
+    udp_ok("127.0.0.1") && udp_ok("0.0.0.0") && tcp_ok("127.0.0.1") && tcp_ok("0.0.0.0")
 }
 
 /// DNS 监听端口：优先用偏好值，被占就换一个；候选全忙时让系统分配。
 pub fn pick_free_udp_port(candidates: &[u16]) -> u16 {
     for port in candidates {
-        if is_udp_port_free(*port) {
+        if is_dns_port_free(*port) {
             return *port;
         }
     }
-    UdpSocket::bind(("0.0.0.0", 0))
+    UdpSocket::bind(("127.0.0.1", 0))
         .and_then(|socket| socket.local_addr())
         .map(|address| address.port())
         .unwrap_or(0)

@@ -6,7 +6,7 @@
 use crate::protocols::{decode_base64, filter_clash_proxies, parse_node_uri, ProxyNode};
 use crate::usage::iso_from_ms;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,7 +160,9 @@ pub fn parse_subscription(
         )));
     }
 
-    let mut seen: HashMap<String, usize> = HashMap::new();
+    // 名字必须唯一：面板自己就会给节点起 `#2` 后缀，按"同名前缀计数"去重会撞出两个
+    // 一样的名字，而内核遇到重名直接拒绝整份配置。
+    let mut used: HashSet<String> = HashSet::new();
     let nodes = nodes
         .into_iter()
         .enumerate()
@@ -171,13 +173,13 @@ pub fn parse_subscription(
             } else {
                 base
             };
-            let count = seen.get(base).copied().unwrap_or(0);
-            seen.insert(base.to_string(), count + 1);
-            let name = if count == 0 {
-                base.to_string()
-            } else {
-                format!("{base} #{}", count + 1)
-            };
+            let mut name = base.to_string();
+            let mut suffix = 1;
+            while used.contains(&name) {
+                suffix += 1;
+                name = format!("{base} #{suffix}");
+            }
+            used.insert(name.clone());
             let mut proxy = node.proxy.clone();
             proxy.insert("name".to_string(), Value::String(name.clone()));
             ProxyNode {
@@ -211,6 +213,9 @@ fn fallback_proxies(text: &str) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
     let mut in_section = false;
     let mut current: Option<serde_json::Map<String, Value>> = None;
+    // 嵌套块的缩进：`ws-opts:` 这类只有键没有值的行下面是子字段，
+    // 把它们当成同级键值会把 ws-opts 变成字符串，内核随后拒绝整份配置。
+    let mut nested_indent: Option<usize> = None;
     for line in text.lines() {
         let trimmed = line.trim_end();
         if !in_section {
@@ -227,6 +232,16 @@ fn fallback_proxies(text: &str) -> Vec<Value> {
         // 回到顶层且不是列表项：proxies 段落结束。
         if indent == 0 && !content.starts_with('-') {
             break;
+        }
+        if let Some(parent) = nested_indent {
+            if indent > parent {
+                continue;
+            }
+            nested_indent = None;
+        }
+        if !content.starts_with('-') && is_nested_header(content) {
+            nested_indent = Some(indent);
+            continue;
         }
         if let Some(rest) = content.strip_prefix('-') {
             if let Some(map) = current.take() {
@@ -247,6 +262,18 @@ fn fallback_proxies(text: &str) -> Vec<Value> {
         out.push(Value::Object(map));
     }
     out
+}
+
+/// `ws-opts:` / `reality-opts:` 这种「只有键、没有值」的行是嵌套块的开始。
+///
+/// 只对不以 `-` 开头的行生效：`- name:` 是"新条目、名字为空"，按嵌套头跳过会把
+/// 后面几个键写进上一条节点里，节点错乱还不报错。
+fn is_nested_header(content: &str) -> bool {
+    let text = content.trim_start_matches('-').trim();
+    let Some((_, value)) = text.split_once(':') else {
+        return false;
+    };
+    value.trim().is_empty()
 }
 
 fn split_key_value(line: &str) -> Option<(String, Value)> {

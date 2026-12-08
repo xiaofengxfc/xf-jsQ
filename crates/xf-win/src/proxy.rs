@@ -145,19 +145,49 @@ fn write_sz(name: &str, value: &str) -> io::Result<()> {
 }
 
 /// 把系统代理指向本地内核端口。
+///
+/// 先写地址与例外、最后才打开开关：中途失败时系统代理仍是"关着"的状态，
+/// 不会出现「代理已开、服务器却是旧值/空值」这种把用户整个网络打死的情况。
 pub fn apply(server: &str, bypass: &str) -> io::Result<ProxyState> {
-    write_dword("ProxyEnable", 1)?;
     write_sz("ProxyServer", server)?;
     write_sz("ProxyOverride", bypass)?;
+    write_dword("ProxyEnable", 1)?;
     refresh();
     Ok(read())
 }
 
+/// 上次退出没来得及还原（崩溃、任务管理器结束、安装包 taskkill）时，启动先把注册表恢复。
+///
+/// 只看"备份文件在 + 当前指向 `127.0.0.1:<端口>`"：这两个条件同时成立才说明那是
+/// 我们自己留下的死端口；用户自己的公司代理/机场客户端不能被误改。
+pub fn recover_stale(data_dir: &Path) -> io::Result<bool> {
+    let path = data_dir.join(BACKUP_FILE);
+    if !path.exists() {
+        return Ok(false);
+    }
+    let state = read();
+    let looks_like_ours = state.server.trim_start().starts_with("127.0.0.1:")
+        || state.server.trim_start().starts_with("localhost:");
+    if !state.enabled || !looks_like_ours {
+        return Ok(false);
+    }
+    restore(data_dir)?;
+    Ok(true)
+}
+
 /// 还原到备份里的原始设置；没有备份就只是关掉代理。
+///
+/// 备份只有在三项都写成功之后才删：一次还原失败（注册表被策略锁住、类型不支持）
+/// 却把备份删掉，用户原本的代理设置就再也回不去了。
 pub fn restore(data_dir: &Path) -> io::Result<Option<ProxyState>> {
     let path = data_dir.join(BACKUP_FILE);
-    if let Ok(text) = fs::read_to_string(&path) {
-        if let Ok(serde_json::Value::Object(object)) = serde_json::from_str(&text) {
+    if let Ok(bytes) = fs::read(&path) {
+        // 去掉 UTF-8 BOM：用记事本/PowerShell 改过这个文件时 serde_json 会整份失败，
+        // 那样就只剩"把代理关掉"这一条兜底，用户原来的代理设置再也回不去。
+        let text = String::from_utf8_lossy(&bytes);
+        let text = text.trim_start_matches('\u{feff}');
+        if let Ok(serde_json::Value::Object(object)) = serde_json::from_str(text) {
+            let mut failed = false;
             for name in ["ProxyEnable", "ProxyServer", "ProxyOverride"] {
                 let Some(serde_json::Value::Object(item)) = object.get(name) else {
                     continue;
@@ -170,14 +200,20 @@ pub fn restore(data_dir: &Path) -> io::Result<Option<ProxyState>> {
                     .get("value")
                     .and_then(|value| value.as_str())
                     .unwrap_or("");
-                let _ = match kind {
+                let written = match kind {
                     "REG_DWORD" => write_dword(name, value.parse().unwrap_or(0)),
                     "REG_SZ" => write_sz(name, value),
                     _ => continue,
                 };
+                if written.is_err() {
+                    failed = true;
+                }
+            }
+            refresh();
+            if failed {
+                return Err(io::Error::other("还原系统代理失败（备份已保留）"));
             }
             let _ = fs::remove_file(&path);
-            refresh();
             return Ok(Some(read()));
         }
     }

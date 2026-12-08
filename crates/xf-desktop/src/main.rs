@@ -223,7 +223,7 @@ async fn main() {
              \n  --tunnel         TUN 模式（需要管理员权限）\n\
              \n  --global         全局代理（所有流量走节点）\n\
              \n  --rule           规则代理（国内地址直连，其余走节点）\n\
-             \n  --data-dir <目录> 指定数据目录（默认 %APPDATA%\\xf-accelerator）\n\
+             \n  --data-dir <目录> 指定用户目录（数据放在其下的 data 子目录，默认 %APPDATA%\\xf-accelerator）\n\
              \n  --run <秒>        连上后跑常驻循环若干秒（心跳与自动测速）\n\
              \n  --select <节点名> 连上后切换到指定节点\n\
              \n  --set-port <端口> 改本地代理端口并重新建连\n\
@@ -329,10 +329,11 @@ fn run_ui(options: Options) {
     // 自检截图只是渲染，不建连，所以不受单实例限制——否则本机开着客户端就没法截图。
     let _guard = if options.capture.is_none() {
         // 提权重启由旧实例拉起，旧实例还要断开代理、关窗口才放手：这里等它一会儿。
+        // 等的时间必须比旧实例的退出上限（8 秒）长，否则两边一起退出，用户什么也没看到。
         let acquired = if options.elevated {
             xf_win::single_instance::InstanceGuard::acquire_waiting(
                 "Local\\XFAccelerator",
-                std::time::Duration::from_secs(5),
+                std::time::Duration::from_secs(15),
             )
         } else {
             xf_win::single_instance::InstanceGuard::acquire("Local\\XFAccelerator")
@@ -351,8 +352,20 @@ fn run_ui(options: Options) {
         Some(dir) => DataStore::at(dir),
         None => DataStore::resolve(),
     };
+    // 上次退出没还原系统代理（崩溃/任务管理器结束/安装包强杀）：这里先修好，
+    // 否则用户会遇到"客户端关了、所有网站打不开，重开客户端也不修"。
+    match xf_win::proxy::recover_stale(store.data_dir()) {
+        Ok(true) => {
+            store.append_app_log("[proxy] 检测到上次未还原的系统代理，已还原");
+            eprintln!("检测到上次未还原的系统代理，已还原");
+        }
+        Ok(false) => {}
+        Err(error) => {
+            store.append_app_log(&format!("[proxy] 还原上次遗留的系统代理失败: {error}"))
+        }
+    }
     let boot_settings = store.load_settings();
-    let engine = Engine::new(store);
+    let engine = Engine::new(store.clone());
     // 界面读实时量（测速进度、上下行速率）走这份共享状态，不必去抢引擎锁。
     let shared = engine.shared.clone();
     let engine = Arc::new(tokio::sync::Mutex::new(engine));
@@ -395,6 +408,7 @@ fn run_ui(options: Options) {
         viewport = viewport.with_icon(icon);
     }
     let capture_dir = options.capture.clone();
+    let ui_store = store.clone();
     let native_options = eframe::NativeOptions {
         viewport,
         ..Default::default()
@@ -403,7 +417,8 @@ fn run_ui(options: Options) {
         "XF Accelerator",
         native_options,
         Box::new(move |context| {
-            let mut app = ui::XfApp::new(engine, runtime, shared, boot_settings, tray);
+            let mut app =
+                ui::XfApp::new(engine, runtime, shared, boot_settings, tray, ui_store.clone());
             app.install_fonts(&context.egui_ctx);
             if let Some(dir) = capture_dir.clone() {
                 app.start_capture(dir);
@@ -468,7 +483,7 @@ async fn run_headless(options: Options) {
             Ok(alive) => println!("测速: {alive}/{} 可用", engine.nodes.len()),
             Err(error) => eprintln!("测速失败: {error}"),
         }
-        match engine.select_fastest().await {
+        match engine.select_fastest(false).await {
             Ok(Some(name)) => {
                 let avg = engine.fastest().and_then(|item| item.avg).unwrap_or(0.0);
                 println!("已选线路: {name}（{avg:.0} ms）");

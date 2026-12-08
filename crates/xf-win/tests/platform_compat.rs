@@ -133,7 +133,11 @@ fn port_picker_skips_busy_candidates() {
     let candidates = [busy, busy.wrapping_add(1).max(1024)];
     let picked = pick_free_port(&candidates);
     assert_ne!(picked, busy, "被占用的候选要跳过");
-    assert_eq!(pick_free_port(&[busy]), busy, "全被占用时返回最后一个候选");
+    assert_eq!(
+        pick_free_port(&[busy]),
+        0,
+        "全被占用时返回 0，让上层报错而不是把系统代理指到死端口"
+    );
 }
 
 #[test]

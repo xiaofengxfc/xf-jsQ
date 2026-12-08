@@ -43,10 +43,17 @@ pub struct CoreClient {
 
 impl CoreClient {
     pub fn new(port: u16, secret: &str) -> Self {
+        // 必须显式禁用环境变量代理：用户机器上装着 `HTTP_PROXY`/`ALL_PROXY` 时，
+        // 连 127.0.0.1 的控制面请求也会被送去那个代理，表现成"内核接口全超时、
+        // 加速一直起不来"。这个接口只在本机回环上，绕代理没有意义。
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             base: format!("http://127.0.0.1:{port}"),
             secret: secret.to_string(),
-            http: reqwest::Client::new(),
+            http,
         }
     }
 

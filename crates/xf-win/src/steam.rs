@@ -342,6 +342,8 @@ pub struct GameMatch<'a> {
     pub path_hints: &'a [String],
     pub name: &'a str,
     pub detected_path: Option<&'a str>,
+    /// 清单里写着的 appid：命中就等于确定是这款游戏，比任何名字比对都可靠。
+    pub steam_app_id: Option<u64>,
 }
 
 /// 按清单里的 steamFolders / pathHints / 名称给每个候选打分，取最高分。
@@ -369,6 +371,14 @@ pub fn find_steam_app(apps: &[SteamApp], game: GameMatch<'_>) -> Option<(SteamAp
         let folder = app.install_dir.to_lowercase();
         let app_name = app.name.to_lowercase();
         let mut score = 0;
+        // appid 是唯一确定的身份：清单里 500 多条只有 appid 没有别的线索，
+        // 而 Steam 的 appmanifest 名字是英文、清单名字多是中文，名字比对根本没有机会。
+        if let (Some(wanted_id), Ok(app_id)) = (game.steam_app_id, app.appid.trim().parse::<u64>())
+        {
+            if wanted_id == app_id {
+                score += 1000;
+            }
+        }
         if wanted.contains(&folder) {
             score += 100;
         }
@@ -383,7 +393,14 @@ pub fn find_steam_app(apps: &[SteamApp], game: GameMatch<'_>) -> Option<(SteamAp
         }
         if let Some(detected) = detected.as_deref() {
             let dir = app.dir.to_string_lossy().replace('/', "\\").to_lowercase();
-            if detected.starts_with(&dir) {
+            let detected = detected.replace('/', "\\").to_lowercase();
+            // 补分隔符再比：`...\common\Game` 不该命中 `...\common\Game2\x.exe`。
+            let prefix = if dir.ends_with('\\') {
+                dir
+            } else {
+                format!("{dir}\\")
+            };
+            if detected.starts_with(&prefix) {
                 score += 90;
             }
         }

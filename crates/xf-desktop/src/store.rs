@@ -6,7 +6,6 @@
 use std::path::{Path, PathBuf};
 use xf_core::protocols::{proxy_from_clash, ProxyNode};
 use xf_core::settings::Settings;
-use xf_core::usage::UsageStats;
 
 pub const APP_DIR_NAME: &str = "xf-accelerator";
 pub const DATA_DIR_ENV: &str = "XF_DATA_DIR";
@@ -69,15 +68,21 @@ impl DataStore {
     }
 
     pub fn load_settings(&self) -> Settings {
-        match std::fs::read_to_string(self.settings_path()) {
-            Ok(text) => Settings::parse(&text),
-            Err(_) => Settings::default(),
+        let Ok(text) = read_text(&self.settings_path()) else {
+            return Settings::default();
+        };
+        // `Settings::parse` 对坏 JSON 也是"回默认值"，但那会把订阅地址一起丢掉且
+        // 看不出原因；先把坏文件挪到一边留证，用户和客服才知道发生过什么。
+        if serde_json::from_str::<serde_json::Value>(&text).is_err() && !text.trim().is_empty() {
+            quarantine(&self.settings_path(), "settings.json 不是合法 JSON");
+            return Settings::default();
         }
+        Settings::parse(&text)
     }
 
     pub fn save_settings(&self, settings: &Settings) -> std::io::Result<()> {
         self.ensure_dirs()?;
-        std::fs::write(self.settings_path(), settings.to_json_pretty())
+        write_atomic(&self.settings_path(), &settings.to_json_pretty())
     }
 
     /// 追加一行到 `app.log`。
@@ -90,10 +95,6 @@ impl DataStore {
             line,
             xf_core::logging::DEFAULT_MAX_BYTES,
         );
-    }
-
-    pub fn load_usage(&self) -> UsageStats {
-        xf_core::usage::read(&self.usage_path())
     }
 
     /// 游戏清单：随包分发的 `shared/games-catalog.json`。
@@ -138,13 +139,15 @@ impl DataStore {
     /// 结构是 `{subscriptions: [{nodes: [{proxy: {...}}]}]}`；
     /// 每条代理都重新过一遍清洗，旧缓存里的坏条目不会污染新配置。
     pub fn load_nodes(&self) -> Vec<ProxyNode> {
-        let Ok(text) = std::fs::read_to_string(self.nodes_path()) else {
+        let Some(document) = self.load_nodes_document() else {
             return Vec::new();
         };
-        let Ok(document) = serde_json::from_str::<serde_json::Value>(&text) else {
-            return Vec::new();
-        };
-        let mut nodes = Vec::new();
+        let mut nodes: Vec<ProxyNode> = Vec::new();
+        // 节点名要全局唯一：分组按名字引用节点，重名时内核直接拒绝整份配置。
+        // 两个机场用同样的名字（"香港 01"）很常见，所以在这里一次性改名。
+        let mut used: std::collections::BTreeSet<String> = ["AUTO".to_string(), "GAME".to_string()]
+            .into_iter()
+            .collect();
         for subscription in entries_of(&document) {
             for entry in subscription
                 .get("nodes")
@@ -155,18 +158,46 @@ impl DataStore {
                 let Some(serde_json::Value::Object(proxy)) = entry.get("proxy").cloned() else {
                     continue;
                 };
-                nodes.push(proxy_from_clash(&proxy, nodes.len()));
+                let Ok(mut clean) = xf_core::protocols::sanitize_proxy(&proxy) else {
+                    continue;
+                };
+                let mut node = proxy_from_clash(&proxy, nodes.len());
+                let base = match node.name.trim() {
+                    "" => "未命名节点".to_string(),
+                    value => value.to_string(),
+                };
+                let mut name = base.clone();
+                let mut suffix = 1;
+                while used.contains(&name) {
+                    suffix += 1;
+                    name = format!("{base} #{suffix}");
+                }
+                used.insert(name.clone());
+                clean.insert("name".to_string(), serde_json::Value::String(name.clone()));
+                node.name = name;
+                node.proxy = clean;
+                nodes.push(node);
             }
         }
         nodes
     }
 
+    fn load_nodes_document(&self) -> Option<serde_json::Value> {
+        let Ok(text) = read_text(&self.nodes_path()) else {
+            return None;
+        };
+        match serde_json::from_str::<serde_json::Value>(&text) {
+            Ok(document) => Some(document),
+            Err(_) => {
+                quarantine(&self.nodes_path(), "nodes.json 不是合法 JSON");
+                None
+            }
+        }
+    }
+
     /// 读订阅列表（订阅页要显示每条订阅的来源、节点数、导入时间）。
     pub fn load_subscriptions(&self) -> Vec<SubscriptionEntry> {
-        let Ok(text) = std::fs::read_to_string(self.nodes_path()) else {
-            return Vec::new();
-        };
-        let Ok(document) = serde_json::from_str::<serde_json::Value>(&text) else {
+        let Some(document) = self.load_nodes_document() else {
             return Vec::new();
         };
         let mut out = Vec::new();
@@ -267,10 +298,59 @@ impl DataStore {
                 "count": flat.len(),
             },
         });
-        std::fs::write(
-            self.nodes_path(),
-            serde_json::to_string_pretty(&document).unwrap_or_default(),
-        )
+        // 序列化失败绝不能写空文件：那等于把用户的订阅全删了。
+        let text = serde_json::to_string_pretty(&document)
+            .map_err(|error| std::io::Error::other(format!("订阅序列化失败: {error}")))?;
+        write_atomic(&self.nodes_path(), &text)
+    }
+}
+
+/// 读文本文件并去掉 UTF-8 BOM。
+///
+/// 用记事本或 PowerShell 5.1 的 `-Encoding UTF8` 改过这两个文件会带 BOM，
+/// `serde_json::from_str` 遇到 BOM 会整份失败——表现成"订阅全没了"。
+fn read_text(path: &Path) -> std::io::Result<String> {
+    let bytes = std::fs::read(path)?;
+    let text = String::from_utf8_lossy(&bytes).to_string();
+    Ok(text.trim_start_matches('\u{feff}').to_string())
+}
+
+/// 先写临时文件再改名：中途被杀/断电不会留下半截 JSON。
+fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let temp = path.with_extension("json.tmp");
+    {
+        use std::io::Write;
+        let mut file = std::fs::File::create(&temp)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&temp, path)
+}
+
+/// 坏文件挪到一边留证，别让它继续挡着后面的读写。
+fn quarantine(path: &Path, reason: &str) {
+    if !path.exists() {
+        return;
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|item| item.as_secs())
+        .unwrap_or(0);
+    let backup = path.with_extension(format!("json.corrupt-{stamp}"));
+    if std::fs::rename(path, &backup).is_ok() {
+        if let Some(dir) = path.parent() {
+            xf_core::logging::log_line(
+                &dir.join("app.log"),
+                &format!(
+                    "[store] {reason}，已另存为 {}",
+                    backup.display()
+                ),
+                xf_core::logging::DEFAULT_MAX_BYTES,
+            );
+        }
     }
 }
 
@@ -403,6 +483,65 @@ mod tests {
         let loaded = store.load_subscriptions();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].name, "misub.example.xyz");
+        std::fs::remove_dir_all(store.user_dir()).ok();
+    }
+
+    fn write_json_with_bom(path: &std::path::Path, document: serde_json::Value) {
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice(serde_json::to_string_pretty(&document).unwrap().as_bytes());
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    /// 记事本/PowerShell 5.1 存过的 JSON 会带 BOM：带上就不能把订阅当成空的。
+    #[test]
+    fn a_byte_order_mark_does_not_empty_the_node_list() {
+        let store = temp_store();
+        store.ensure_dirs().unwrap();
+        write_json_with_bom(
+            &store.nodes_path(),
+            serde_json::json!({
+                "subscriptions": [{
+                    "id": 1,
+                    "url": "https://example.com/sub",
+                    "nodes": [{"proxy": {"name": "香港 01", "type": "ss", "server": "1.1.1.1", "port": 8388, "cipher": "aes-128-gcm", "password": "p"}}],
+                }],
+            }),
+        );
+        assert_eq!(store.load_nodes().len(), 1);
+        assert_eq!(store.load_subscriptions().len(), 1);
+        std::fs::remove_dir_all(store.user_dir()).ok();
+    }
+
+    /// 坏掉的 nodes.json 要挪到一边留证，而不是让后面的导入把它覆盖成只剩下的那一条。
+    #[test]
+    fn a_corrupt_nodes_file_is_quarantined() {
+        let store = temp_store();
+        store.ensure_dirs().unwrap();
+        std::fs::write(store.nodes_path(), "{\"subscriptions\": [").unwrap();
+        assert!(store.load_nodes().is_empty());
+        assert!(!store.nodes_path().exists(), "坏文件应被挪走");
+        let quarantined = std::fs::read_dir(store.data_dir())
+            .unwrap()
+            .filter_map(|item| item.ok())
+            .any(|item| item.file_name().to_string_lossy().contains("corrupt"));
+        assert!(quarantined, "应留下 .corrupt-<时间戳> 备份");
+        std::fs::remove_dir_all(store.user_dir()).ok();
+    }
+
+    /// 写盘先写临时文件再改名：中途被杀不会留下半截 JSON。
+    #[test]
+    fn settings_are_written_through_a_temp_file() {
+        let store = temp_store();
+        let settings = Settings {
+            mixed_port: 7891,
+            ..Settings::default()
+        };
+        store.save_settings(&settings).unwrap();
+        assert_eq!(store.load_settings().mixed_port, 7891);
+        assert!(
+            !store.settings_path().with_extension("json.tmp").exists(),
+            "临时文件不该留在数据目录里"
+        );
         std::fs::remove_dir_all(store.user_dir()).ok();
     }
 }

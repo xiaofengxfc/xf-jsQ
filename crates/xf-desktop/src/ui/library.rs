@@ -26,8 +26,13 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                     ui.add_space(8.0);
                     let installed_only = app.installed_only;
                     let categories = catalog::categories_of(&app.games, installed_only);
+                    // 当前分类被"只看已装"过滤掉时回退到「全部」，否则列表会是空的
+                    // 而分类条上没有任何高亮，看不出是筛选造成的。
+                    if !categories.contains(&app.game_category) {
+                        app.game_category = catalog::ALL_CATEGORIES.to_string();
+                    }
                     ui.horizontal_wrapped(|ui| {
-                        for category in categories.iter().take(8) {
+                        for category in categories.iter() {
                             let active = app.game_category == *category;
                             let label = RichText::new(category).size(12.0).color(if active {
                                 PRIMARY_DARK
@@ -274,10 +279,10 @@ fn show_stage(
                 ui.add_space(8.0);
                 let hint_text = match plan.mode {
                     regions::PlanMode::Direct => "该区服直连最快，不需要加速".to_string(),
-                    regions::PlanMode::Fallback => format!(
-                        "该区服没有对应区域的节点，将用延迟最低的线路（{} 个候选）",
-                        plan.candidates.len()
-                    ),
+                    regions::PlanMode::Fallback => {
+                        "该区服没有对应区域的节点，将用延迟最低的线路".to_string()
+                    }
+                    regions::PlanMode::Auto => "自动选择延迟最低的线路".to_string(),
                     _ => format!(
                         "已匹配 {} 个该区服节点，优先按延迟选路",
                         plan.candidates.len()
@@ -294,7 +299,8 @@ fn show_stage(
         let can_accelerate = !node_names.is_empty() && plan.mode != regions::PlanMode::Direct;
         let accelerating_this = connected
             && snapshot
-                .map(|item| !item.scope_global && item.target_label.contains(&game.name))
+                .and_then(|item| item.target_game_id.as_deref())
+                .map(|id| id == game.id)
                 .unwrap_or(false);
 
         // 卡片撑满左栏高度，操作区贴到卡片底部：否则按钮下面留一大片空白，像没排完版。

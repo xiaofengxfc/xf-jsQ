@@ -23,6 +23,8 @@ pub struct Tray {
     quit_item: MenuItem,
     elevate_item: MenuItem,
     connected: bool,
+    /// 上次写进托盘提示的文案：线路名变化时也要刷新。
+    tooltip: String,
 }
 
 /// 托盘图标：用编进 exe 的那份图（见 `crate::icon`），解不出来再退回纯色占位。
@@ -89,16 +91,19 @@ impl Tray {
             quit_item,
             elevate_item,
             connected: false,
+            tooltip: String::new(),
         })
     }
 
     /// 按连接状态启用/禁用「停止代理」，并更新提示文案。
     pub fn sync(&mut self, connected: bool, node: Option<&str>) {
-        if self.connected == connected {
+        let model = tray_model(connected, node, xf_win::admin::is_elevated());
+        // 线路名变了也要刷：窗口收进托盘后，提示文案是用户唯一能看到"现在走哪条线"的地方。
+        if self.connected == connected && self.tooltip == model.tooltip {
             return;
         }
         self.connected = connected;
-        let model = tray_model(connected, node, xf_win::admin::is_elevated());
+        self.tooltip = model.tooltip.clone();
         self.disconnect_item.set_enabled(model.disconnect_enabled);
         self.elevate_item.set_enabled(model.elevate_enabled);
         self._icon.set_tooltip(Some(&model.tooltip)).ok();

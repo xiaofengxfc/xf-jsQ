@@ -58,13 +58,26 @@ pub struct RegionPlan {
 /// 取最后一个命中的区域：机场习惯把中转链路写成「入口 出口」（沪日 / 上海 → 洛杉矶）。
 pub fn node_region(name: &str) -> String {
     let raw = name.trim().to_lowercase();
-    let text = strip_trailing_tag(&raw).to_string();
-    if text.is_empty() {
+    if raw.is_empty() {
         return String::new();
     }
+    let stripped = strip_trailing_tag(&raw);
+    if stripped.len() != raw.len() {
+        let found = match_region(stripped);
+        if !found.is_empty() {
+            return found;
+        }
+        // 剥掉结尾标记后什么都认不出来，说明那个短横段本身就是唯一的地区代码
+        // （`IEPL-HK`、`0.5x-HK`、`CN2-GIA-LAX`），退回去按完整名字判。
+    }
+    match_region(&raw)
+}
+
+/// "最后一个命中的区域胜出"：机场把中转写成「入口 出口」时，出口才是真正落地的地方。
+fn match_region(text: &str) -> String {
     let mut found = String::new();
     for (code, words) in REGION_WORDS {
-        if words.iter().any(|word| word_matches(&text, word)) {
+        if words.iter().any(|word| word_matches(text, word)) {
             found = (*code).to_string();
         }
     }
@@ -317,6 +330,14 @@ pub fn region_plan(region: Option<&Region>, node_names: &[&str]) -> RegionPlan {
         .collect();
     let indices = region_candidate_indices(region, node_names);
     if indices.is_empty() {
+        if targets.is_empty() {
+            // `target=auto` 的区服不限制出口：不是"没有区内线路"，别提示用户。
+            return RegionPlan {
+                mode: PlanMode::Auto,
+                candidates: Vec::new(),
+                targets,
+            };
+        }
         let mode = if targets.iter().any(|target| target == "cn") {
             PlanMode::Direct
         } else {

@@ -33,20 +33,32 @@ pub fn detect(store: &DataStore, settings: &Settings) -> Detection {
 
     for game in games.iter_mut() {
         let saved = settings.game_paths.get(&game.id).map(|item| item.as_str());
-        if let Some((app, _score)) = steam::find_steam_app(
+        if let Some((app, score)) = steam::find_steam_app(
             &steam_apps,
             steam::GameMatch {
                 steam_folders: &game.steam_folders,
                 path_hints: &game.path_hints,
                 name: &game.name,
                 detected_path: saved,
+                steam_app_id: game.steam_app_id,
             },
         ) {
+            // 只有"确定是这款"才算已安装：名字单向包含的假阳性（Hades 命中 Hades II、
+            // Raft 命中 Roadcraft）会把 A 的 appid 写到 B 上，点 A 却启动 B。
+            // 20 分是子串命中，60 分起才是目录/名字完全对上或 appid 相等。
+            if score < 60 {
+                // 记下这条安装目录：否则下面"本机装了但清单里没有"的循环会把它
+                // 再作为 steam:<appid> 加一遍，同一款游戏在列表里出现两条。
+                matched_dirs.push(app.install_dir.to_lowercase());
+                continue;
+            }
             game.installed = true;
             matched_dirs.push(app.install_dir.to_lowercase());
-            // 清单里的 steamAppId 与实测 appid 不一致时以实测为准：老条目偶尔写错。
-            if let Ok(value) = app.appid.trim().parse::<u64>() {
-                game.steam_app_id = Some(value);
+            // 名字子串命中（60 分）时以实测 appid 为准；appid 已相等就不用改。
+            if score >= 80 || game.steam_app_id.is_none() {
+                if let Ok(value) = app.appid.trim().parse::<u64>() {
+                    game.steam_app_id = Some(value);
+                }
             }
             if let Some(exe) = local_games::pick_game_executable(&app.dir, &game.path_hints) {
                 exes.insert(game.id.clone(), exe);
@@ -145,6 +157,14 @@ pub fn launch(
     exe: Option<&Path>,
     saved_path: Option<&String>,
 ) -> Result<String, String> {
+    // 没装却写了个 appid（清单里 500 多条天生带 appid）：拉起 `steam://rungameid/...`
+    // 只会弹安装页，而用户已经先被改过系统代理了。
+    if !game.installed {
+        return Err(format!(
+            "本机没有安装「{}」，先安装或指定它的启动程序",
+            game.name
+        ));
+    }
     if let Some(appid) = game.steam_app_id {
         return steam::launch_steam_game(&appid.to_string())
             .map(|_| "已交给 Steam 启动".to_string());
@@ -175,5 +195,5 @@ pub fn launch(
 
 /// 这款游戏能不能直接启动（界面上据此决定按钮是否可点）。
 pub fn can_launch(game: &Game, exe: Option<&Path>, saved_path: Option<&String>) -> bool {
-    game.steam_app_id.is_some() || exe.is_some() || saved_path.is_some()
+    game.installed && (game.steam_app_id.is_some() || exe.is_some() || saved_path.is_some())
 }

@@ -95,6 +95,36 @@ impl Settings {
                 }
             }
         }
+        // 数值字段可能是负数/小数/溢出（手改、跨版本同步都会），这类值能过类型检查但
+        // 反序列化会整份失败——一失败就把订阅地址也一起丢了。先夹到合法范围。
+        for (key, value) in usable.iter_mut() {
+            let Some(Value::Number(expected)) = default_map.get(key) else {
+                continue;
+            };
+            let Value::Number(number) = value else {
+                continue;
+            };
+            let raw = number.as_f64().unwrap_or(0.0);
+            let clamped = if raw.is_finite() {
+                raw.max(0.0).min(expected.as_f64().unwrap_or(0.0).max(0.0) * 1000.0)
+            } else {
+                0.0
+            };
+            *value = Value::from(clamped.trunc() as u64);
+        }
+        // 逐个字段单独验：结构体带 `#[serde(default)]`，单键能解析就说明这个字段本身没问题。
+        // 只有解析失败的字段才丢掉——整份重试再逐键回退会连带删掉字母序排在后面的好字段
+        //（`gamePaths` 坏掉就能把 `subscriptionUrl` 一起扔了，正好是这里想避免的事）。
+        for key in usable.keys().cloned().collect::<Vec<_>>() {
+            let Some(value) = usable.get(&key).cloned() else {
+                continue;
+            };
+            let mut single = Map::new();
+            single.insert(key.clone(), value);
+            if serde_json::from_value::<Self>(Value::Object(single)).is_err() {
+                usable.remove(&key);
+            }
+        }
         serde_json::from_value::<Self>(Value::Object(usable))
             .unwrap_or(defaults)
             .normalized()

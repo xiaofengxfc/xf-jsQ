@@ -178,7 +178,10 @@ pub fn network_fingerprint(network: Option<&NetworkInfo>, adapters: &[AdapterInf
     let adapter = network.map(|item| item.adapter.as_str()).unwrap_or("");
     let mut addresses: Vec<String> = adapters
         .iter()
+        // 和 `pick_adapter` 用同一套过滤：虚拟网卡（VMware/Hyper-V/Wi-Fi Direct/蓝牙 PAN）
+        // 地址增删不代表换网，把它们算进指纹会白白触发重建，几次之后就连自愈额度都用光。
         .filter(|item| !is_tunnel_interface(&item.desc))
+        .filter(|item| !is_virtual_adapter(&item.desc))
         .flat_map(|item| item.ipv4.iter().cloned())
         .filter(|address| !is_tunnel_address(address) && !address.starts_with("127."))
         .collect();
