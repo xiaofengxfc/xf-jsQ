@@ -5,7 +5,7 @@ members = ["crates/xf-core", "crates/xf-desktop", "crates/xf-ffi", "crates/xf-mi
 [workspace.package]
 edition = "2021"
 rust-version = "1.75"
-version = "0.8.0"
+version = "0.8.1"
 license = "MIT"
 
 [workspace.dependencies]

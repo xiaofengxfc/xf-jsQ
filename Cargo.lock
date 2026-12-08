@@ -4730,7 +4730,7 @@ checksum = "083a6e8d274c0502e7dc9b37f9bc26fdaf666efc9002c38815ea50d19a179aac"
 
 [[package]]
 name = "xf-core"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -4742,7 +4742,7 @@ dependencies = [
 
 [[package]]
 name = "xf-desktop"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "eframe",
  "png 0.18.1",
@@ -4757,7 +4757,7 @@ dependencies = [
 
 [[package]]
 name = "xf-ffi"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "serde_json",
  "uniffi",
@@ -4766,7 +4766,7 @@ dependencies = [
 
 [[package]]
 name = "xf-mihomo"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "reqwest",
  "serde_json",
@@ -4777,7 +4777,7 @@ dependencies = [
 
 [[package]]
 name = "xf-net"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "reqwest",
  "serde_json",
@@ -4787,7 +4787,7 @@ dependencies = [
 
 [[package]]
 name = "xf-win"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "serde_json",
  "windows-sys 0.61.2",
