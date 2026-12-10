@@ -1454,13 +1454,18 @@ impl Engine {
             self.pending_switch = None;
             return Ok(Some(best));
         }
-        let Some(best_avg) = self.latency_of(&best) else {
+        let Some(best_score) = self.score_of(&best) else {
             return Ok(current);
         };
-        let current_avg = current.as_deref().and_then(|name| self.latency_of(name));
+        // 比较用综合分：`fastest_node` 就是按分数排的，拿延迟去比会在"候选分数更低、
+        // 延迟略高"（抖动/丢包更好）时永远判成不值得换——界面把候选排在前面，
+        // 自动选路却一次也不动。手机端一直用分数，两端要同一口径。
+        let current_score = current.as_deref().and_then(|name| self.score_of(name));
+        // 日志和界面仍然显示真实延迟，不显示分数。
+        let best_ms = self.latency_of(&best).unwrap_or(best_score);
         if !self.connected {
             // 没连着时换线只是改偏好：没有正在跑的对局可拆，但也别为几毫秒反复改。
-            if !worth_switching(current_avg, best_avg) {
+            if !worth_switching(current_score, best_score) {
                 return Ok(current);
             }
             return self.select_fastest(respect_pin).await;
@@ -1468,8 +1473,8 @@ impl Engine {
         let now = now_ms();
         let (game_running, window) = self.game_window().await;
         let verdict = self.switch_guard.decide(
-            current.as_deref().map(|name| (name, current_avg)),
-            (&best, best_avg),
+            current.as_deref().map(|name| (name, current_score)),
+            (&best, best_score),
             window,
             now,
         );
@@ -1482,7 +1487,7 @@ impl Engine {
                     since: now,
                 });
             }
-            self.log_switch_hold(hold, &best, best_avg);
+            self.log_switch_hold(hold, &best, best_ms);
             return Ok(current);
         }
         self.pending_switch = None;
@@ -1498,9 +1503,23 @@ impl Engine {
         };
         self.push_log(
             "switch",
-            &format!("自动选路: {from} → {best}（{best_avg:.0}ms）{suffix}"),
+            &format!("自动选路: {from} → {best}（{best_ms:.0}ms）{suffix}"),
         );
         Ok(Some(best))
+    }
+
+    /// 选路用的综合分（延迟 + 抖动 + 丢包），与 `fastest_node` 的排序口径一致。
+    ///
+    /// 分数被作废（这一轮没测通、先留着上一轮延迟给界面看）时用延迟还原一个：
+    /// 无穷大参与比较会把"没测通一轮"算成"这条线路烂透了"，等于一次抖动就换线。
+    fn score_of(&self, name: &str) -> Option<f64> {
+        let row = self.latencies.iter().find(|item| item.name == name)?;
+        let avg = row.avg?;
+        Some(if row.score.is_finite() {
+            row.score
+        } else {
+            xf_core::session::score_of(avg, row.jitter, row.loss)
+        })
     }
 
     /// 某个节点实测到的平均延迟（没测过/不可用时为 None）。
@@ -2408,6 +2427,13 @@ mod tests {
         NodeLatency::sample(name, avg)
     }
 
+    fn latency_with_jitter(name: &str, avg: f64, jitter: f64) -> NodeLatency {
+        let mut row = NodeLatency::sample(name, avg);
+        row.jitter = jitter;
+        row.score = xf_core::session::score_of(avg, jitter, 0.0);
+        row
+    }
+
     fn game_target(region_nodes: Vec<String>) -> AccelTarget {
         AccelTarget::Game {
             profile: Some(GameProfile {
@@ -2615,6 +2641,42 @@ mod tests {
             .await
             .expect("不该出错");
         assert_eq!(switched.as_deref(), Some("日本 02"));
+    }
+
+    /// 当前线路延迟更低但抖得厉害（综合分更差）时，选路要按分数判，和节点列表的排序一致：
+    /// 拿延迟去比会把这种候选永远判成"不值得换"——界面把候选排在上面、自动选路却一次也不动。
+    #[tokio::test]
+    async fn the_switch_compares_the_same_score_as_the_node_list() {
+        let mut engine = engine_with_nodes(&["香港 01", "日本 02"]);
+        // 香港 100ms 但抖动 60（分数 190）；日本 120ms 很稳（分数 120）。
+        engine.latencies = vec![
+            latency_with_jitter("香港 01", 100.0, 60.0),
+            latency("日本 02", 120.0),
+        ];
+        engine.selected = Some("香港 01".to_string());
+        engine.connected = true;
+
+        let kept = engine.auto_pick_if_worth(false).await.expect("不该出错");
+        assert_eq!(kept.as_deref(), Some("香港 01"), "第一轮只记候选，不换线");
+        assert!(
+            engine
+                .logs
+                .iter()
+                .any(|line| line.line.contains("还需要再确认一轮")),
+            "分数更低就该进入确认流程，实际日志: {:?}",
+            engine
+                .logs
+                .iter()
+                .map(|line| line.line.clone())
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            !engine
+                .logs
+                .iter()
+                .any(|line| line.line.contains("领先幅度不够")),
+            "不能按延迟判成不值得换"
+        );
     }
 
     /// 已经连着时，自动测速发现更快的线路也不能立刻切：换线会把正在跑的对局拆掉。

@@ -3,7 +3,9 @@
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use serde_json::{json, Map, Value};
-use xf_core::protocols::{filter_clash_proxies, parse_node_uri, sanitize_proxy, Origin, ProxyNode};
+use xf_core::protocols::{
+    filter_clash_proxies, is_info_entry, parse_node_uri, sanitize_proxy, Origin, ProxyNode,
+};
 
 fn text(node: &ProxyNode, key: &str) -> Option<String> {
     node.proxy
@@ -212,4 +214,37 @@ fn one_bad_clash_node_does_not_sink_the_rest() {
     assert_eq!(nodes[0].origin, Origin::Clash);
     assert_eq!(errors.len(), 2);
     assert_eq!(errors[0].name, "坏 REALITY");
+}
+
+/// 机场把「剩余流量 / 套餐到期」写成假节点：它们能测通，还可能比真线路快，
+/// 所以必须在导入时认出来——否则自动选路会把当前线路切到「套餐到期：长期有效」。
+#[test]
+fn provider_info_entries_are_not_lines() {
+    // 真实订阅里出现过的写法。
+    for name in [
+        "剩余流量：968.02 GB",
+        "套餐到期：长期有效",
+        "剩余流量 100GB",
+        "到期时间：2026-01-01",
+        "距离下次重置：3 天",
+        "下次重置 12-01",
+        "套餐到期时间: 2026-06-01",
+        "官网：example.com",
+        "Traffic: 100GB",
+        "Expire Date: 2026-01-01",
+    ] {
+        assert!(is_info_entry(name), "应判成信息条目: {name}");
+    }
+    // 正常节点名里带「流量」「官网」不能误伤，含真实订阅里的名字。
+    for name in [
+        "🇯🇵 HY2-shlii-日本大流量落地",
+        "🇯🇵 VLESS-优选-shlii-日本大流量落地",
+        "官网加速",
+        "🇸🇬新加坡01-0.1倍 | 电信联通推荐",
+        "🇭🇰 VLESS-优选-独角鲸云-HK香港落地机-th",
+        "剩余流量节点-香港",
+        "",
+    ] {
+        assert!(!is_info_entry(name), "不该判成信息条目: {name}");
+    }
 }

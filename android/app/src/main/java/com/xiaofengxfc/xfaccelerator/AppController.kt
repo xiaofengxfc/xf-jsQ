@@ -235,6 +235,8 @@ object AppController {
         val merged = ArrayList<ProxyNode>()
         for (entry in subscriptions) {
             for (node in entry.nodes) {
+                // 机场的信息条目（剩余流量 / 套餐到期）不是线路：不进列表、不参与测速与选路。
+                if (isInfoEntry(node.name)) continue
                 val base = node.name.ifBlank { "未命名节点" }
                 val seenCount = seen[base] ?: 0
                 seen[base] = seenCount + 1
@@ -263,7 +265,7 @@ object AppController {
                     .put("id", entry.id)
                     .put("url", entry.url)
                     .put("name", entry.name)
-                    .put("count", entry.nodes.size)
+                    .put("count", entry.nodes.count { !isInfoEntry(it.name) })
                     .put("format", entry.format)
                     .put("importedAt", entry.importedAt)
             )
@@ -496,6 +498,9 @@ object AppController {
             }
             rebuildNodes()
             latencies.clear()
+            // 「没测过的节点优先」靠这个集合判断：不清的话，换订阅后所有同名节点都算测过，
+            // 新订阅里那些从没测过的线路永远排在批次末尾。
+            testedNodes.clear()
             testBatchCursor = 0
             // 已连接时不能只清空选中：内核还在跑旧配置、旧线路，
             // 界面却显示「自动选择」，之后自动选路与手动选节点都会对不上而静默失败。
@@ -534,6 +539,7 @@ object AppController {
         synchronized(subscriptions) { subscriptions.remove(target) }
         rebuildNodes()
         latencies.clear()
+        testedNodes.clear()
         selected = null
         prefs.selectedNode = ""
         NodeStore.saveSubscriptions(appContext, subscriptions)

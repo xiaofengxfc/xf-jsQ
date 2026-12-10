@@ -54,6 +54,41 @@ fn parses_clash_yaml() {
 }
 
 #[test]
+fn provider_info_entries_are_dropped_at_import() {
+    // 机场会把「剩余流量 / 套餐到期」写成一条能测通的假节点，导入时就该丢掉：
+    // 留着会被测速当成线路，还可能因为"最快"被自动选路挑中。
+    let yaml = [
+        "mixed-port: 7890",
+        "proxies:",
+        "  - name: 🇭🇰 香港 01",
+        "    type: trojan",
+        "    server: 3.3.3.3",
+        "    port: 443",
+        "    password: pass",
+        "    sni: example.com",
+        "  - name: 剩余流量：968.02 GB",
+        "    type: trojan",
+        "    server: 5.5.5.5",
+        "    port: 443",
+        "    password: pass",
+        "  - name: 套餐到期：长期有效",
+        "    type: trojan",
+        "    server: 5.5.5.6",
+        "    port: 443",
+        "    password: pass",
+        "  - name: 🇯🇵 HY2-shlii-日本大流量落地",
+        "    type: trojan",
+        "    server: 6.6.6.6",
+        "    port: 443",
+        "    password: pass",
+    ]
+    .join("\n");
+    let result = parse_subscription(&yaml, "", NOW_MS).expect("应解析成功");
+    let names: Vec<&str> = result.nodes.iter().map(|node| node.name.as_str()).collect();
+    assert_eq!(names, vec!["🇭🇰 香港 01", "🇯🇵 HY2-shlii-日本大流量落地"]);
+}
+
+#[test]
 fn malformed_yaml_falls_back_to_the_lenient_section_parser() {
     // 用制表符缩进：YAML 规范禁止，解析器会直接拒绝整份文档。
     // 个别机场的配置就是这样，旧版为它们保留了一条手写段解析的回退。

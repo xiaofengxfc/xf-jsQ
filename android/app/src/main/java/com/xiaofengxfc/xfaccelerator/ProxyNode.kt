@@ -14,6 +14,47 @@ data class ProxyNode(
     val proxy: Map<String, Any?>
 )
 
+/**
+ * 机场写在节点列表里的「信息条目」，不是可以加速的线路。
+ *
+ * 常见写法是 `剩余流量：968.02 GB`、`套餐到期：长期有效`：它们往往还指向一个真实入口，
+ * 所以测速能测通，甚至可能比真正的线路还快——于是自动选路会把当前线路切到
+ * 「套餐到期：长期有效」上，节点列表里也多出几条永远不该点的条目。
+ *
+ * 判定刻意收窄成「关键词 + 分隔符或数值」：正常节点名里出现「流量」「官网」
+ * （例如 `日本大流量落地`、`官网加速`）不能被误伤。与电脑端 xf-core 的
+ * `is_info_entry` 同源。
+ */
+fun isInfoEntry(name: String): Boolean {
+    val text = name.trim()
+    if (text.isEmpty()) return false
+    // 长关键词在前：`套餐到期时间：…` 要先被 `套餐到期时间` 认掉，
+    // 否则会被 `套餐到期` 截成「时间：…」而判不出来。
+    val keywords = listOf(
+        "距离下次重置时间",
+        "距离下次重置",
+        "套餐到期时间",
+        "流量重置时间",
+        "剩余流量",
+        "套餐到期",
+        "到期时间",
+        "下次重置",
+        "订阅链接",
+        "流量重置",
+        "官网",
+    )
+    for (keyword in keywords) {
+        if (!text.startsWith(keyword)) continue
+        val rest = text.removePrefix(keyword).trimStart()
+        // 关键词后面紧跟冒号或数字/日期，才是信息条目的写法。
+        val first = rest.firstOrNull() ?: return true
+        if (first == '：' || first == ':' || first.isDigit()) return true
+    }
+    val lower = text.lowercase()
+    return listOf("traffic:", "expire:", "expire date:", "expires:", "website:", "reset:", "subscription:")
+        .any { lower.startsWith(it) }
+}
+
 data class SubscriptionMeta(
     val url: String = "",
     val importedAt: String = "",

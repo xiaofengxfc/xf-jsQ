@@ -276,6 +276,7 @@ impl XfApp {
 
         app.spawn_detect();
         app.spawn_tick_loop();
+        app.spawn_startup_test();
         app.reload_subs();
         app
     }
@@ -384,6 +385,27 @@ impl XfApp {
                     guard.tick(now).await;
                 }
                 tokio::time::sleep(Duration::from_millis(1000)).await;
+            }
+        });
+    }
+
+    /// 启动后先测一遍延迟：没有数据时"建连选最快"无从判断，界面上一整列都是 `--`，
+    /// 用户点加速只能落在上次记住的那条线路上——这就是"开了加速不选最低延迟节点"。
+    ///
+    /// 未连接时的测速走临时内核（`ensure_test_client`），测完自己停掉，不碰系统代理；
+    /// 期间用户点了加速，`connect_scoped` 会把这一轮作废并按新数据重新开始。
+    fn spawn_startup_test(&self) {
+        let engine = self.engine.clone();
+        self.runtime.spawn(async move {
+            // 先把窗口画出来：拉起内核 + 扫全表会占住几秒。
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            let mut guard = engine.lock().await;
+            if guard.connected || guard.nodes.is_empty() {
+                return;
+            }
+            // 只填延迟、不改用户的线路偏好：偏好留给建连时的 `initial_node` 决定。
+            if let Err(error) = guard.start_test(TestIntent::MeasureOnly).await {
+                guard.push_log("warn", &format!("启动测速未能开始: {error}"));
             }
         });
     }

@@ -3,7 +3,9 @@
 //! 只负责"把一段文本变成节点列表"，网络请求不在这里——
 //! 这样这一层可以被两端共用，也能离线跑测试。
 
-use crate::protocols::{decode_base64, filter_clash_proxies, parse_node_uri, ProxyNode};
+use crate::protocols::{
+    decode_base64, filter_clash_proxies, is_info_entry, parse_node_uri, ProxyNode,
+};
 use crate::usage::iso_from_ms;
 use serde_json::Value;
 use std::collections::HashSet;
@@ -149,6 +151,10 @@ pub fn parse_subscription(
             }
         }
     }
+
+    // 机场把「剩余流量 / 套餐到期」这类信息写成假节点，它们能测通、还可能比真线路快，
+    // 留着会被测速当成线路、被自动选路挑中。导入时就丢掉，两端共用这一处判定。
+    nodes.retain(|node| !is_info_entry(&node.name));
 
     if nodes.is_empty() {
         let suffix = errors

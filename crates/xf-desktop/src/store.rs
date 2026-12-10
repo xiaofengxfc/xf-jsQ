@@ -166,6 +166,11 @@ impl DataStore {
                     "" => "未命名节点".to_string(),
                     value => value.to_string(),
                 };
+                // 旧数据里可能还留着机场的信息条目（剩余流量 / 套餐到期）：它们不是线路，
+                // 留着会被测速当成节点、被自动选路挑中。
+                if xf_core::protocols::is_info_entry(&base) {
+                    continue;
+                }
                 let mut name = base.clone();
                 let mut suffix = 1;
                 while used.contains(&name) {
@@ -211,7 +216,9 @@ impl DataStore {
                 .enumerate()
                 .filter_map(|(position, entry)| match entry.get("proxy") {
                     Some(serde_json::Value::Object(proxy)) => {
-                        Some(proxy_from_clash(proxy, position))
+                        let node = proxy_from_clash(proxy, position);
+                        // 信息条目不算线路：订阅页的节点数要和节点页显示的一致。
+                        (!xf_core::protocols::is_info_entry(&node.name)).then_some(node)
                     }
                     _ => None,
                 })
