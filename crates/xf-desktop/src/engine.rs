@@ -1111,7 +1111,12 @@ impl Engine {
             .count();
         self.shared.report(round.total, alive);
         self.shared.end_test();
-        self.push_log("info", &format!("测速完成: {alive}/{} 可用", round.total));
+        // 后台轮只测一批：把"全表可用数"写成本轮分母会得到「116/40 可用」这种读不通的日志。
+        // 本轮就 `round.total` 条，全表可用数单独报。
+        self.push_log(
+            "info",
+            &format!("测速完成: 本轮 {} 条，全表 {alive} 条可用", round.total),
+        );
         if !round.failed.is_empty() {
             let shown: Vec<String> = round
                 .failed
