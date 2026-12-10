@@ -15,8 +15,9 @@ use xf_core::protocols::ProxyNode;
 use xf_core::session::{
     auto_round_plan, core_exit_action, merge_latency, network_busy, pick_switch_target,
     plan_test_batch, probe_urls, should_abort_test_round, test_order, worth_switching, AutoRound,
-    CoreExitAction, DeadNodes, HealthCounter, NodeLatency, RecoverAction, RecoverReason,
-    RecoveryState, SwitchGuard, SwitchHold, NODE_FAILURE_THRESHOLD,
+    CoreExitAction, DeadNodes, GameTraffic, GameWindow, HealthCounter, NodeLatency, RecoverAction,
+    RecoverReason, RecoveryState, SwitchGuard, SwitchHold, GAME_ACTIVE_BYTES_PER_SEC,
+    GAME_BATCH_SIZE, NODE_FAILURE_THRESHOLD,
 };
 use xf_core::settings::Settings;
 use xf_core::usage::UsageStats;
@@ -105,6 +106,8 @@ pub enum TestIntent {
     AutoPick,
     /// 建连后补测、后台定期测速：只在用户没锁定时挑最快。
     Refresh,
+    /// 游戏正在跑：只测一小批候选，够自动选路判断有没有更好的线路。
+    GameBatch,
 }
 
 impl TestIntent {
@@ -114,7 +117,15 @@ impl TestIntent {
 
     /// 用户手动锁过线路时，后台测速不能把他挑的线路换掉。
     fn respect_pin(self) -> bool {
-        matches!(self, TestIntent::Refresh)
+        matches!(self, TestIntent::Refresh | TestIntent::GameBatch)
+    }
+
+    /// 后台轮的规模：游戏里只测一小批，不抢游戏带宽。
+    fn batch_size(self) -> usize {
+        match self {
+            TestIntent::GameBatch => GAME_BATCH_SIZE,
+            _ => TEST_BATCH_SIZE,
+        }
     }
 }
 
@@ -339,7 +350,30 @@ pub struct Engine {
     switch_guard: SwitchGuard,
     /// 上一次「暂缓换线」的日志内容：同一原因只记一次，别每分钟刷一行。
     last_switch_hold: Option<String>,
+    /// 游戏流量画像的缓存：一次决策里要读好几遍，别每次都等一个采样窗口。
+    game_traffic_cache: Option<(i64, GameTraffic)>,
+    /// 对局中被暂缓的换线：等流量落到大厅/空闲窗口就立刻落地。
+    pending_switch: Option<PendingSwitch>,
+    /// 上一次检查待换线窗口的时刻（按 5 秒节流，别每一拍都去采一次流量）。
+    last_pending_at: i64,
 }
+
+/// 对局中被暂缓的换线：候选已经确认过，只差一个没有对局流量的窗口。
+#[derive(Debug, Clone)]
+struct PendingSwitch {
+    name: String,
+    /// 记下来的时刻：太久等不到窗口就作废，重新测一轮再决定。
+    since: i64,
+}
+
+/// 游戏流量采样的观察窗口：两次 `/connections` 相减算速率。
+const GAME_TRAFFIC_WINDOW_MS: u64 = 700;
+/// 流量画像缓存时长：一次决策里"判定 + 写日志 + 待换线复查"会连着读几次。
+const GAME_TRAFFIC_CACHE_MS: i64 = 3_000;
+/// 待换线的复查间隔。
+const PENDING_CHECK_MS: i64 = 5_000;
+/// 待换线最多等这么久：再久数据也旧了，等下一轮测速重新判定。
+const PENDING_TTL_MS: i64 = 600_000;
 
 /// 按连接目标算出内核配置参数。
 ///
@@ -456,6 +490,23 @@ pub(crate) fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// 两次采样之间，同一批连接多走了多少字节（按连接 id 逐条算）。
+///
+/// 新建的连接（上一次采样里没有的 id）带来的字节全算增量；消失的连接不管——
+/// 它的字节已经算在更早的窗口里了。
+fn traffic_delta(previous: &[(String, u64)], current: &[(String, u64)]) -> u64 {
+    let mut delta = 0_u64;
+    for (id, bytes) in current {
+        let before = previous
+            .iter()
+            .find(|(item, _)| item == id)
+            .map(|(_, value)| *value)
+            .unwrap_or(0);
+        delta += bytes.saturating_sub(before);
+    }
+    delta
+}
+
 /// 这条线路是否可选：有区服约束时只在区内找，否则全表。
 fn node_allowed(name: &str, pool: Option<&[String]>, nodes: &[ProxyNode]) -> bool {
     match pool {
@@ -538,6 +589,9 @@ impl Engine {
             temp_core: None,
             switch_guard: SwitchGuard::default(),
             last_switch_hold: None,
+            game_traffic_cache: None,
+            pending_switch: None,
+            last_pending_at: 0,
         };
         engine.push_log(
             "info",
@@ -799,6 +853,9 @@ impl Engine {
         self.retry_at = 0;
         // 新连接从头算起：上一条连接的换线冷却、候选确认都不该带过来。
         self.switch_guard.reset();
+        self.pending_switch = None;
+        self.game_traffic_cache = None;
+        self.last_pending_at = 0;
         self.last_switch_hold = None;
         self.shared.end_test();
         self.shared.clear_traffic();
@@ -946,12 +1003,13 @@ impl Engine {
     fn begin_test_round(&mut self, names: Vec<String>, intent: TestIntent) {
         // 后台轮次只测一批：当前线路 + 没测过的 + 历史最优 + 轮转补足。
         // 用户自己点的「全部测速」仍然测全表——那是他明确要看所有节点。
-        let names = if intent == TestIntent::Refresh {
+        // 游戏里再缩到 `GAME_BATCH_SIZE`：刷新候选够用，又不占游戏带宽。
+        let names = if matches!(intent, TestIntent::Refresh | TestIntent::GameBatch) {
             let (batch, cursor) = plan_test_batch(
                 &names,
                 &self.latencies,
                 self.selected.as_deref(),
-                TEST_BATCH_SIZE,
+                intent.batch_size(),
                 self.test_batch_cursor,
             );
             self.test_batch_cursor = cursor;
@@ -1308,8 +1366,9 @@ impl Engine {
     /// 自动换线（测速批次/轮次结束后调用，不是用户点的「自动选择」）。
     ///
     /// 和 `select_fastest` 的区别全在 `SwitchGuard` 上：必须有确实的领先幅度、
-    /// 连续两轮确认、过了换线冷却；游戏正在跑时除非当前线路烂到不能玩，否则不换——
-    /// 换一次线等于把玩家正在跑的对局拆掉重来，这就是"加速器一测速就掉线"的根源。
+    /// 连续两轮确认、过了换线冷却。游戏正在跑时看的是**游戏流量窗口**而不是
+    /// "游戏进程在不在"：对局流量正在跑才保持当前线路，大厅/排队/对局结束这些
+    /// 没有对局流量的窗口照常换——这正是"游戏期间也能自动选择"的落点。
     async fn auto_pick_if_worth(&mut self, respect_pin: bool) -> Result<Option<String>, String> {
         if respect_pin && self.settings.pinned_node && self.selected.is_some() {
             return Ok(self.selected.clone());
@@ -1320,6 +1379,7 @@ impl Engine {
         };
         let current = self.selected.clone();
         if current.as_deref() == Some(best.as_str()) {
+            self.pending_switch = None;
             return Ok(Some(best));
         }
         let Some(best_avg) = self.latency_of(&best) else {
@@ -1334,23 +1394,39 @@ impl Engine {
             return self.select_fastest(respect_pin).await;
         }
         let now = now_ms();
+        let (game_running, window) = self.game_window().await;
         let verdict = self.switch_guard.decide(
             current.as_deref().map(|name| (name, current_avg)),
             (&best, best_avg),
-            self.accelerated_game_running(),
+            window,
             now,
         );
         if let Err(hold) = verdict {
+            // 对局流量正热：把候选记下来，等流量落到大厅/空闲窗口立刻落地，
+            // 不必等下一个测速间隔（对局可能刚好在这时候结束）。
+            if hold == SwitchHold::GameRunning {
+                self.pending_switch = Some(PendingSwitch {
+                    name: best.clone(),
+                    since: now,
+                });
+            }
             self.log_switch_hold(hold, &best, best_avg);
             return Ok(current);
         }
+        self.pending_switch = None;
         self.apply_selection(&best).await?;
         self.switch_guard.record_switch(current.as_deref(), now);
         self.last_switch_hold = None;
         let from = current.unwrap_or_else(|| "初始".to_string());
+        // 只有游戏在跑时窗口才有意义：没游戏时一律是 Idle，写出来只是噪音。
+        let suffix = if game_running {
+            format!("（{}窗口）", window.label())
+        } else {
+            String::new()
+        };
         self.push_log(
             "switch",
-            &format!("自动选路: {from} → {best}（{best_avg:.0}ms）"),
+            &format!("自动选路: {from} → {best}（{best_avg:.0}ms）{suffix}"),
         );
         Ok(Some(best))
     }
@@ -1380,11 +1456,52 @@ impl Engine {
         );
     }
 
+    /// 对局中被暂缓的换线：隔几秒看一眼流量，落到大厅/空闲窗口就立刻落地。
+    ///
+    /// 没有这一段的话，候选要等到下一个测速间隔（默认 60 秒）才可能被换上——
+    /// 而对局可能在这中间就结束了，白白多跑一段慢线路。
+    async fn try_pending_switch(&mut self, now: i64) {
+        let Some(pending) = self.pending_switch.clone() else {
+            return;
+        };
+        if !self.connected {
+            self.pending_switch = None;
+            return;
+        }
+        // 等太久还没等到窗口：数据也旧了，交给下一轮测速重新判定。
+        if now - pending.since > PENDING_TTL_MS {
+            self.pending_switch = None;
+            return;
+        }
+        if now - self.last_pending_at < PENDING_CHECK_MS {
+            return;
+        }
+        // 候选节点已经从订阅里消失（刷新订阅）或没测出延迟：不用再等了。
+        if !self
+            .latencies
+            .iter()
+            .any(|row| row.name == pending.name && row.avg.is_some())
+        {
+            self.pending_switch = None;
+            return;
+        }
+        self.last_pending_at = now;
+        let (_, window) = self.game_window().await;
+        if window.is_active() {
+            return;
+        }
+        if let Err(error) = self.auto_pick_if_worth(true).await {
+            self.push_log("warn", &format!("自动选路失败: {error}"));
+        }
+    }
+
     /// 把线路写进内核的 GAME 组，并落盘/发布。
     ///
     /// 未连接时只记偏好（下次建连直接用它）：这时候没有真正的内核分组可切，
     /// 临时测速内核上的 GAME 组也不代表用户的连接。
     async fn apply_selection(&mut self, name: &str) -> Result<(), String> {
+        // 线路已经换成这条了：之前排队等窗口的候选自动作废。
+        self.pending_switch = None;
         if self.connected {
             let client = self
                 .client
@@ -1435,6 +1552,7 @@ impl Engine {
         self.shared.publish_node(self.selected.as_deref());
         // 换线偏好变了：自动选路的候选从头算，别接着上一个候选的确认次数。
         self.switch_guard.note_selected(name, now_ms());
+        self.pending_switch = None;
         self.last_switch_hold = None;
         self.push_log(
             "switch",
@@ -1609,14 +1727,14 @@ impl Engine {
                 not_before,
                 false,
             ),
-            AutoRound::FullTest
+            AutoRound::FullTest | AutoRound::GameBatch
         );
         let busy = if due {
             self.network_is_busy().await
         } else {
             false
         };
-        match auto_round_plan(
+        let action = match auto_round_plan(
             now,
             self.last_full_test_at,
             interval_ms,
@@ -1635,6 +1753,15 @@ impl Engine {
                 }
                 "full-test"
             }
+            AutoRound::GameBatch => {
+                // 游戏里不做全量，但也不能一直不测：一小批候选够自动选路判断，
+                // 探测走的是别的节点，不碰游戏正在用的那条连接。
+                if let Err(error) = self.start_test(TestIntent::GameBatch).await {
+                    self.push_log("warn", &format!("游戏内测速未能启动: {error}"));
+                    self.full_test_retry_at = now + 60_000;
+                }
+                "game-batch"
+            }
             AutoRound::ProbeCurrent => {
                 // 轻量探测按「自动测速间隔」节流。每一拍（1 秒）都发一次真实探测的话，
                 // 既一直占着代理带宽，又会让两次抖动就触发换线。
@@ -1642,11 +1769,15 @@ impl Engine {
                 if now - self.last_probe_at >= probe_interval {
                     self.last_probe_at = now;
                     self.probe_current().await;
+                    self.try_pending_switch(now).await;
                     return "probe";
                 }
                 "probe-wait"
             }
-        }
+        };
+        // 对局中被暂缓的换线：不占测速的那几拍里盯一眼流量窗口。
+        self.try_pending_switch(now).await;
+        action
     }
 
     /// 正在加速的那款游戏是否在运行：游戏里每 5 分钟扫一遍全部节点会直接造成卡顿。
@@ -1670,6 +1801,71 @@ impl Engine {
             },
         )
         .is_some()
+    }
+
+    /// 此刻能不能安全换线：返回（游戏是否在跑, 换线窗口）。
+    ///
+    /// 实测（mihomo 1.19.34，长连接中途 `PUT /proxies/GAME`）：换组不会拆掉已经建立的
+    /// 连接，旧连接继续走老线路，只有新连接走新线路。所以游戏里的风险不是"换线拆了
+    /// 正在跑的对局"，而是"游戏新开的会话换了出口 IP，服务端认不出这是同一个人"。
+    /// 判定因此看的是 GAME 分组上此刻有没有对局流量，而不是"游戏进程在不在"。
+    async fn game_window(&mut self) -> (bool, GameWindow) {
+        if !self.accelerated_game_running() {
+            return (false, GameWindow::Idle);
+        }
+        let traffic = self.game_traffic().await;
+        (true, GameWindow::from_traffic(traffic.as_ref()))
+    }
+
+    /// GAME 分组上的游戏流量画像（连接数 + 收发速率）。
+    ///
+    /// 读不到（内核没起、接口报错）返回 None，由 `GameWindow::from_traffic` 按最保守的
+    /// "对局中"处理：宁可这一轮不换，也不赌一次掉线。
+    ///
+    /// 速率按**连接 id 逐条求增量**：游戏/下载会不断新建和关闭连接，拿两次采样的
+    /// 总量相减会把"旧连接关掉、新连接刚开"算成 0 增量，正在跑的对局会被判成没流量。
+    ///
+    /// 两个采样窗口取较大值：高延迟线路上单条 TCP 是一阵一阵到的（2 秒 RTT 时每两秒
+    /// 才来一批），一个 700ms 窗口可能正好落在空档里，那会把正在跑的对局判成空闲。
+    async fn game_traffic(&mut self) -> Option<GameTraffic> {
+        let client = self.client.as_ref().cloned()?;
+        let now = now_ms();
+        if let Some((at, value)) = self.game_traffic_cache {
+            if now - at < GAME_TRAFFIC_CACHE_MS {
+                return Some(value);
+            }
+        }
+        let mut previous = client.game_connections("GAME").await.ok()?;
+        // 一条都没有：换线碰不到任何在跑的会话，不用再等一个采样窗口。
+        if previous.is_empty() {
+            let value = GameTraffic {
+                connections: 0,
+                bytes_per_sec: 0,
+            };
+            self.game_traffic_cache = Some((now_ms(), value));
+            return Some(value);
+        }
+        let mut connections = previous.len();
+        let mut best = 0_u64;
+        for _ in 0..2 {
+            tokio::time::sleep(Duration::from_millis(GAME_TRAFFIC_WINDOW_MS)).await;
+            let current = client.game_connections("GAME").await.ok()?;
+            connections = connections.max(current.len());
+            let delta = traffic_delta(&previous, &current);
+            let rate = (delta as f64 / (GAME_TRAFFIC_WINDOW_MS as f64 / 1000.0)) as u64;
+            best = best.max(rate);
+            previous = current;
+            // 已经判得出"在对局里交换数据"就不用再等第二个窗口了。
+            if best >= GAME_ACTIVE_BYTES_PER_SEC {
+                break;
+            }
+        }
+        let value = GameTraffic {
+            connections,
+            bytes_per_sec: best,
+        };
+        self.game_traffic_cache = Some((now_ms(), value));
+        Some(value)
     }
 
     /// 换 Wi-Fi / 拔网线 / 切热点：指纹变了就得重建连接。
@@ -1838,6 +2034,7 @@ impl Engine {
         self.shared.publish_node(self.selected.as_deref());
         // 救援换线同样是"换线"：冷却与回头门槛从这里重新算，别马上又跳回去。
         self.switch_guard.record_switch(from.as_deref(), now_ms());
+        self.pending_switch = None;
         self.last_switch_hold = None;
         self.push_log("switch", &format!("当前线路不可用，已切换到 {name}"));
         true
@@ -1947,6 +2144,9 @@ impl Engine {
         self.probe_failures = 0;
         self.full_test_retry_at = 0;
         self.switch_guard.reset();
+        self.pending_switch = None;
+        self.game_traffic_cache = None;
+        self.last_pending_at = 0;
         self.last_switch_hold = None;
         self.shared.end_test();
         self.shared.clear_traffic();

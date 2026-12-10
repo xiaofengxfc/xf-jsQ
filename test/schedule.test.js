@@ -1,7 +1,8 @@
 import test from "node:test";
 import "./setup.mjs";
 import assert from "node:assert/strict";
-import { AcceleratorApp, shouldRunFullTest, upgradeSettings } from "../src/app.js";
+import { AcceleratorApp, upgradeSettings } from "../src/app.js";
+import { shouldRunFullTest } from "../src/latency.js";
 
 const MINUTE = 60 * 1000;
 
@@ -124,4 +125,26 @@ test("静默期内只探当前线路，不做全量", async () => {
   await AcceleratorApp.prototype.autoRound.call(app);
   assert.equal(app.fullRuns, 0);
   assert.equal(app.probes, 1);
+});
+
+test("游戏正在跑时不做全量，但每到一个间隔测一小批候选", async () => {
+  const app = schedulingApp({ acceleratedGameRunning: () => true });
+  await AcceleratorApp.prototype.autoRound.call(app);
+  assert.equal(app.fullRuns, 1, "游戏里也要有数据，否则自动选路拿着几十分钟前的延迟");
+  assert.equal(app.testedNames.length, 8, "只测一小批，不占游戏带宽");
+  assert.ok(app.testedNames.includes("n0"), "当前线路每轮都要测");
+});
+
+test("游戏里刚测过就只探当前线路，不再叠加一批", async () => {
+  const app = schedulingApp({ acceleratedGameRunning: () => true, lastFullTestAt: Date.now() });
+  await AcceleratorApp.prototype.autoRound.call(app);
+  assert.equal(app.fullRuns, 0);
+  assert.equal(app.probes, 1);
+});
+
+test("游戏里代理上有大流量（更新/下载）时整轮跳过", async () => {
+  const app = schedulingApp({ acceleratedGameRunning: () => true, networkBusy: async () => true });
+  await AcceleratorApp.prototype.autoRound.call(app);
+  assert.equal(app.fullRuns, 0);
+  assert.equal(app.probes, 0);
 });

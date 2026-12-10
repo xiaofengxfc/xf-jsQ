@@ -42,6 +42,21 @@ object AppController {
     private const val TEST_BATCH_SIZE = 40
 
     /**
+     * 游戏正在跑时一轮只测这么多条：够自动选路刷新"当前线路 + 几条最优候选"，
+     * 又不占游戏带宽（探测本身是几十字节的 204，走的是别的节点，不碰游戏那条连接）。
+     */
+    private const val GAME_BATCH_SIZE = 8
+
+    /** 游戏流量采样窗口：两次 /connections 相减算速率。 */
+    private const val GAME_TRAFFIC_WINDOW_MS = 700L
+
+    /** 流量画像缓存：一次决策里"判定 + 写日志 + 待换线复查"会连着读几次。 */
+    private const val GAME_TRAFFIC_CACHE_MS = 3_000L
+
+    /** 对局中被暂缓的换线：隔这么久复查一次流量窗口。 */
+    private const val PENDING_CHECK_MS = 15_000L
+
+    /**
      * 当前线路连续探测失败多少轮才整体重建。
      *
      * 心跳每 10 秒一轮，3 轮（以前的值）意味着只要节点抖 30 秒就重建一次内核，
@@ -149,6 +164,12 @@ object AppController {
 
     /** 上一次「暂缓换线」的日志内容：同一原因只记一次，别每轮刷一行。 */
     @Volatile private var lastSwitchHold: String? = null
+
+    /** 对局中被暂缓的换线：等流量落到大厅/空闲窗口再落地（见 [tryPendingSwitch]）。 */
+    @Volatile private var pendingSwitch: String? = null
+
+    /** 游戏流量画像缓存（采样时刻 → 画像）：一次决策里要读好几遍。 */
+    @Volatile private var gameTrafficCache: Pair<Long, GameTraffic>? = null
 
     /** 心跳自愈：连接后每 10 秒校验一次内核与当前线路。 */
     private var healthLoop: Thread? = null
@@ -634,31 +655,125 @@ object AppController {
     private fun applyAutoSelection() {
         if (!prefs.autoSelect || prefs.pinnedNode) return
         val best = bestNode(poolNodes()) ?: return
-        if (best == selected) return
+        if (best == selected) {
+            pendingSwitch = null
+            return
+        }
         val bestLatency = latencies[best] ?: return
         // 稳定策略按综合分比（抖动与丢包也算进去）；日志里仍然显示真实延迟。
         val bestScore = bestLatency.score.roundToInt()
         val currentScore = selected?.let { latencies[it]?.score?.roundToInt() }
         // 未连接时也走同一套稳定策略：影子采样每轮都会刷新候选，只比幅度的话
         // 几条相差不多的线路会一分钟换一个偏好（日志里就是来回跳）。
-        val hold = switchGuard.decide(selected, currentScore, best, bestScore, System.currentTimeMillis())
+        val window = gameWindow()
+        val hold = switchGuard.decide(selected, currentScore, best, bestScore, window, System.currentTimeMillis())
         if (hold != null) {
-            logSwitchHold(hold, best, bestLatency.avg)
+            // 对局流量正热：把候选记下来，等流量落到大厅/空闲窗口立刻落地，
+            // 不必等下一个测速间隔（对局可能刚好在这时候结束）。
+            if (hold == SwitchGuard.Hold.GAME_ACTIVE) pendingSwitch = best
+            logSwitchHold(hold, best, bestLatency.avg, window)
             return
         }
-        switchTo(best, bestLatency.avg)
+        pendingSwitch = null
+        switchTo(best, bestLatency.avg, window)
+    }
+
+    /**
+     * 此刻能不能安全换线。
+     *
+     * 只有"游戏"范围下 GAME 分组上跑的就是这款游戏的流量，才能按它判断；
+     * 全局/规则范围里那组连接混着浏览器与下载，拿它当"对局流量"会永远不敢换线。
+     */
+    private fun gameWindow(): GameWindow {
+        if (!connected || activeScope != "game") return GameWindow.IDLE
+        return GameWindow.fromTraffic(gameTraffic())
+    }
+
+    /**
+     * GAME 分组上的游戏流量画像（连接数 + 收发速率）。
+     *
+     * 换线影响的就是这一批连接：内核换组不拆已建立的连接，只有新连接走新线路，
+     * 所以"此刻有没有对局流量"等价于"这组连接有没有在收发"。
+     *
+     * 速率按**连接 id 逐条求增量**：游戏/下载会不断新建和关闭连接，拿两次采样的
+     * 总量相减会把"旧连接关掉、新连接刚开"算成 0 增量，正在跑的对局会被判成没流量
+     * （实测：4 条并行下载在 700ms 里换了连接，总量反而变小，窗口被误判成"低流量"）。
+     *
+     * 两个采样窗口取较大值：高延迟线路上单条 TCP 是一阵一阵到的（2 秒 RTT 时每两秒
+     * 才来一批），一个 700ms 窗口可能正好落在空档里，那会把正在跑的对局判成空闲。
+     */
+    private fun gameTraffic(): GameTraffic? {
+        val now = System.currentTimeMillis()
+        val cached = gameTrafficCache
+        if (cached != null && now - cached.first < GAME_TRAFFIC_CACHE_MS) return cached.second
+        var previous = sampleGameTraffic() ?: return null
+        // 一条都没有：换线碰不到任何在跑的会话，不用再等一个采样窗口。
+        if (previous.isEmpty()) {
+            val idle = GameTraffic(0, 0)
+            gameTrafficCache = now to idle
+            return idle
+        }
+        var connections = previous.size
+        var best = 0L
+        for (round in 0 until 2) {
+            try {
+                Thread.sleep(GAME_TRAFFIC_WINDOW_MS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return null
+            }
+            val current = sampleGameTraffic() ?: return null
+            connections = maxOf(connections, current.size)
+            var delta = 0L
+            for ((id, bytes) in current) {
+                // 第一次采样里没有的 id 是这 700ms 里新建的连接：它带来的字节全算增量。
+                delta += (bytes - (previous[id] ?: 0L)).coerceAtLeast(0)
+            }
+            best = maxOf(best, delta * 1000 / GAME_TRAFFIC_WINDOW_MS)
+            previous = current
+            // 已经判得出"在对局里交换数据"就不用再等第二个窗口了。
+            if (best >= GameWindow.ACTIVE_BYTES_PER_SEC) break
+        }
+        val value = GameTraffic(connections = connections, bytesPerSec = best)
+        gameTrafficCache = System.currentTimeMillis() to value
+        return value
+    }
+
+    /** 一次采样：GAME 分组上每条连接自建立以来的累计收发字节（连接 id → 字节）。 */
+    private fun sampleGameTraffic(): Map<String, Long>? = try {
+        val payload = JSONObject(MihomoManager.connectionsJson())
+        val list = payload.optJSONArray("connections") ?: JSONArray()
+        val out = HashMap<String, Long>()
+        for (index in 0 until list.length()) {
+            val item = list.optJSONObject(index) ?: continue
+            val chains = item.optJSONArray("chains") ?: continue
+            var inGroup = false
+            for (chain in 0 until chains.length()) {
+                if (chains.optString(chain) == "GAME") {
+                    inGroup = true
+                    break
+                }
+            }
+            if (!inGroup) continue
+            out[item.optString("id")] = item.optLong("download", 0) + item.optLong("upload", 0)
+        }
+        out
+    } catch (_: Exception) {
+        // 读不到就交给调用方按"对局中"处理：宁可这轮不换，也不赌一次掉线。
+        null
     }
 
     /** 「暂缓换线」只记一次同类日志：每轮测速刷一行会把真正有用的日志挤掉。 */
-    private fun logSwitchHold(hold: SwitchGuard.Hold, best: String, bestAvg: Int) {
+    private fun logSwitchHold(hold: SwitchGuard.Hold, best: String, bestAvg: Int, window: GameWindow) {
         val key = hold.reason + ":" + best
         if (lastSwitchHold == key) return
         lastSwitchHold = key
-        log("暂不自动换线（" + hold.reason + "）：候选 " + best + " 为 " + bestAvg + "ms")
+        val detail = if (hold == SwitchGuard.Hold.GAME_ACTIVE) "（" + window.label + "）" else ""
+        log("暂不自动换线（" + hold.reason + detail + "）：候选 " + best + " 为 " + bestAvg + "ms")
     }
 
     /** 立刻切到这条线路（该不该切由调用方判断）。 */
-    private fun switchTo(name: String, avg: Int) {
+    private fun switchTo(name: String, avg: Int, window: GameWindow = GameWindow.IDLE) {
         val from = selected
         if (connected) {
             // 切换失败就不能改状态：否则界面显示走新线路、内核其实还在旧线路上，
@@ -674,9 +789,33 @@ object AppController {
         prefs.selectedNode = name
         // 换过线就进入冷却：刚换完立刻又换，等于把连接连着重置两次。
         switchGuard.recordSwitch(from, System.currentTimeMillis())
+        // 线路已经换成这条了：排队等窗口的候选与流量画像一起作废。
+        pendingSwitch = null
+        gameTrafficCache = null
         lastSwitchHold = null
-        log("自动选路: " + (from ?: "初始") + " → " + name + " (" + avg + "ms)", "switch")
+        val suffix = if (activeScope == "game") "（" + window.label + "窗口）" else ""
+        log("自动选路: " + (from ?: "初始") + " → " + name + " (" + avg + "ms)" + suffix, "switch")
         syncNotificationNode()
+    }
+
+    /**
+     * 对局中被暂缓的换线：回到自动循环时只重判一次，不再探测。
+     *
+     * 探测留给正常间隔——对局里每 15 秒发一轮真实探测既占带宽，
+     * 又会让"两次抖动"凑成换线理由。
+     */
+    private fun tryPendingSwitch() {
+        val pending = pendingSwitch ?: return
+        if (!connected) {
+            pendingSwitch = null
+            return
+        }
+        if (latencies[pending] == null) {
+            // 候选已经没测出延迟（订阅刷新/节点失效）：不用再等了。
+            pendingSwitch = null
+            return
+        }
+        applyAutoSelection()
     }
 
     /**
@@ -774,6 +913,9 @@ object AppController {
     /**
      * 测一批候选：当前线路 + 没测过的 + 历史最优 + 游标轮转的那部分。
      * 不再每个间隔都全量测 178 个节点：绝大多数探测只是在重新确认"这条已知很慢"。
+     *
+     * 游戏范围下再缩到 [GAME_BATCH_SIZE]：游戏里不做全量，但也不能一直不测——
+     * 否则自动选路手里全是几十分钟前的数据，"游戏期间也能自动选择"等于没做。
      */
     private fun testBatch(quiet: Boolean) {
         val plan = Latency.planBatch(
@@ -781,7 +923,7 @@ object AppController {
             latencies = latencies,
             tested = testedNodes,
             current = selected,
-            limit = TEST_BATCH_SIZE,
+            limit = if (connected && activeScope == "game") GAME_BATCH_SIZE else TEST_BATCH_SIZE,
             cursor = testBatchCursor,
         )
         testBatchCursor = plan.cursor
@@ -805,12 +947,18 @@ object AppController {
         autoLoop = Thread {
             try {
                 while (!Thread.currentThread().isInterrupted) {
-                    Thread.sleep(seconds * 1000L)
+                    // 对局中被暂缓的换线：只隔一小会儿复查流量窗口，不再整轮探测。
+                    val pending = pendingSwitch
+                    Thread.sleep(if (pending != null) PENDING_CHECK_MS else seconds * 1000L)
                     if (testing || busy != null || nodes.isEmpty()) continue
                     // 已连接时后台也要刷新延迟；未连接时只在界面前台才测，避免空转耗电。
                     if (!connected && !appVisible) continue
                     try {
-                        runScheduledRound()
+                        if (pendingSwitch != null && connected) {
+                            tryPendingSwitch()
+                        } else {
+                            runScheduledRound()
+                        }
                     } catch (_: Exception) {
                     }
                 }
@@ -924,6 +1072,9 @@ object AppController {
             connecting = false
             // 新连接从头算起：上一条连接的换线冷却、候选确认都不该带过来。
             switchGuard.reset()
+            // 线路偏好/连接变了：排队等窗口的候选与流量画像一起作废。
+            pendingSwitch = null
+            gameTrafficCache = null
             lastSwitchHold = null
             prefs.selectedNode = selected ?: ""
             if (selected != null) {
@@ -1123,6 +1274,9 @@ object AppController {
             healthFailures = 0
             nodeFailures = 0
             switchGuard.reset()
+            // 线路偏好/连接变了：排队等窗口的候选与流量画像一起作废。
+            pendingSwitch = null
+            gameTrafficCache = null
             lastSwitchHold = null
             stopHealthLoop()
             unwatchNetwork()
@@ -1225,6 +1379,9 @@ object AppController {
             prefs.selectedNode = next.key
             // 救援换线同样是"换线"：冷却与回头门槛从这里重新算，别马上又跳回去。
             switchGuard.recordSwitch(from, System.currentTimeMillis())
+            // 线路偏好/连接变了：排队等窗口的候选与流量画像一起作废。
+            pendingSwitch = null
+            gameTrafficCache = null
             lastSwitchHold = null
             log("当前线路不可用，已切换到 " + next.key + "（" + next.value.avg + "ms）", "switch")
             syncNotificationNode()
@@ -1375,6 +1532,9 @@ object AppController {
             val bestAvg = best?.let { latencies[it]?.avg }
             // 用户手动动作：自动选路的候选从这里重新算。
             switchGuard.noteSelected(null, System.currentTimeMillis())
+            // 线路偏好/连接变了：排队等窗口的候选与流量画像一起作废。
+            pendingSwitch = null
+            gameTrafficCache = null
             lastSwitchHold = null
             if (best != null && bestAvg != null) {
                 switchTo(best, bestAvg)
@@ -1395,6 +1555,9 @@ object AppController {
             if (connected) MihomoManager.select("GAME", node.name)
             // 用户自己挑的线路：自动选路的冷却与候选都从这里重新算。
             switchGuard.noteSelected(node.name, System.currentTimeMillis())
+            // 线路偏好/连接变了：排队等窗口的候选与流量画像一起作废。
+            pendingSwitch = null
+            gameTrafficCache = null
             lastSwitchHold = null
             log("已选择节点: " + node.name)
             // 手动选到区外节点不拦着用户，但要说清代价：这条线路不经过本区服机房。

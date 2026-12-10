@@ -24,6 +24,53 @@ export function scoreOf(avg, jitter = 0, loss = 0) {
   return Math.round(Number(avg) + Number(jitter || 0) * 1.5 + Number(loss || 0) * 800);
 }
 
+/** 游戏里一轮小批测速的规模：够刷新"当前线路 + 几条最优候选"，又不占游戏带宽。 */
+export const GAME_BATCH_SIZE = 8;
+
+/**
+ * 走 GAME 分组的流量达到这个速率，就按"对局中"处理。
+ *
+ * 门槛刻意压得极低，只用来区分"在对局里交换数据"和"完全没有交换"：
+ * 在线对局是"小包高频"，位置同步加语音也就几 KB/s；而高延迟线路上单条 TCP
+ * 在 700ms 采样窗口里也就能挪几百字节（实测 3.6 秒 RTT 满速下载只到 1～3KB/s）。
+ * 大厅/加载页要么完全没包（idle），要么是 CDN 大包的突发（会判成 active，宁可保守）。
+ */
+export const GAME_ACTIVE_BYTES_PER_SEC = 512;
+
+/**
+ * 此刻能不能安全换线。
+ *
+ * 实测（mihomo 1.19.34，长连接中途 `PUT /proxies/GAME`）：换组不会拆掉已经建立的连接，
+ * 旧连接继续走老线路，只有新连接走新线路。所以游戏里的风险不是"换线拆了正在跑的对局"，
+ * 而是"游戏新开的会话换了出口 IP，服务端认不出这是同一个人"。
+ * 判定因此看 GAME 分组上此刻有没有对局流量，而不是"游戏进程在不在"。
+ *
+ * 返回 "idle" | "light" | "active"。
+ */
+export function gameWindowOf(traffic) {
+  // 读不到流量（内核接口失败）按最保守的算：宁可这轮不换，也不赌一次掉线。
+  if (!traffic) return "active";
+  if (!traffic.connections) return "idle";
+  return traffic.bytesPerSec >= GAME_ACTIVE_BYTES_PER_SEC ? "active" : "light";
+}
+
+/**
+ * 从选路上下文里取游戏流量窗口。
+ *
+ * `gameRunning` 只有"在跑/没跑"两态（旧调用点），对不上"对局流量正在跑"这个真正的判据；
+ * 给了 `gameWindow` 就用它，否则按进程状态退化成"有游戏就是对局中"——宁可少换，不能多断。
+ */
+export function switchWindow(context = {}) {
+  const window = context.gameWindow;
+  if (window === "idle" || window === "light" || window === "active") return window;
+  return context.gameRunning === true ? "active" : "idle";
+}
+
+/** 游戏里当前线路是不是已经烂到"不换也是掉线"：只有这时才值得在对局中换线。 */
+export function gameLineUnusable(currentAvg, bestAvg) {
+  return Number(currentAvg) > 300 && Number(currentAvg) >= Number(bestAvg) * 3;
+}
+
 function stats(values, failures, samples) {
   if (!values.length) {
     return { min: null, avg: null, max: null, jitter: null, loss: 1, score: Number.POSITIVE_INFINITY };
@@ -215,6 +262,36 @@ export function planTestBatch(options = {}) {
   return { names, cursor, full: false };
 }
 
+/**
+ * 自动测速的调度：游戏正在跑时不做全量扫描（只探当前线路）；
+ * 否则按 fullTestInterval 定期全量扫一次，中间只做轻量探测。
+ * 抽成纯函数是为了能用单测锁住"不再每 60 秒全量测 178 个节点"。
+ */
+export function shouldRunFullTest({ now, lastFullAt, fullIntervalMs, gameRunning, notBefore = 0 }) {
+  if (gameRunning) return false;
+  // 刚连上（或刚从异常里恢复）时先别扫：178 个节点的探测会和用户刚打开的页面/游戏抢带宽。
+  if (Number(now) < Number(notBefore || 0)) return false;
+  const interval = Math.max(60000, Number(fullIntervalMs) || 300000);
+  return Number(now) - Number(lastFullAt || 0) >= interval;
+}
+
+/**
+ * 这一拍该做什么：跳过 / 全量一批 / 游戏内小批 / 只探当前线路。
+ *
+ * 游戏正在跑时不做全量（178 个节点的探测会把带宽和连接数占满），但也不能一直不测：
+ * 那样自动选路手里全是几十分钟前的数据，"游戏期间也能自动选择"等于没做。
+ * 折中是每到一个间隔只测一小批候选——探测走的是别的节点，不碰游戏正在用的那条连接。
+ */
+export function planAutoRound({ now, lastFullAt, fullIntervalMs, gameRunning, notBefore = 0, networkBusy = false }) {
+  if (networkBusy) return "skip";
+  const interval = Math.max(60000, Number(fullIntervalMs) || 300000);
+  if (gameRunning) {
+    if (Number(now) < Number(notBefore || 0)) return "probe";
+    return Number(now) - Number(lastFullAt || 0) >= interval ? "game-batch" : "probe";
+  }
+  return shouldRunFullTest({ now, lastFullAt, fullIntervalMs, gameRunning, notBefore }) ? "full" : "probe";
+}
+
 export async function measureNode(core, node, options = {}) {
   const samples = Math.max(1, Number(options.samples) || 3);
   const url = options.url || "https://www.gstatic.com/generate_204";
@@ -370,12 +447,14 @@ export class AutoSelector {
   /**
    * 一轮测速/探测后的选路。
    *
-   * `context.gameRunning`：加速的游戏正在跑。这时只有当前线路已烂到不能玩
-   * （>300ms 且比候选慢 3 倍）才允许为速度换线，否则保持——换线就是让玩家掉线。
+   * `context.gameWindow`（或旧调用点的 `context.gameRunning`）：此刻的游戏流量窗口。
+   * 对局流量正在跑时只有当前线路已经烂到不能玩才换——换线本身不拆已建立的连接，
+   * 但游戏新开的会话会换出口 IP，玩家那边就是一次掉线。等流量落到大厅/加载那种
+   * 心跳级（light）或者对局结束（idle）再换，这才是"游戏期间也能自动选择"。
    */
   update(results, context = {}) {
     const now = Number(context.now) || Date.now();
-    const gameRunning = context.gameRunning === true;
+    const window = switchWindow(context);
     const usable = results
       .filter((item) => Number.isFinite(item.score) && item.avg !== null)
       .sort((a, b) => a.score - b.score);
@@ -407,8 +486,8 @@ export class AutoSelector {
     if (this.candidate.count < this.confirm) {
       return { changed: false, pending: { ...this.candidate }, best, hold: "unconfirmed" };
     }
-    if (gameRunning && !(currentResult.avg > 300 && currentResult.avg >= best.avg * 3)) {
-      return { changed: false, current: this.current, best, hold: "game-running" };
+    if (window === "active" && !gameLineUnusable(currentResult.avg, best.avg)) {
+      return { changed: false, current: this.current, best, hold: "game-running", gameWindow: window };
     }
     if (this.lastSwitchAt > 0 && now - this.lastSwitchAt < this.cooldownMs) {
       return { changed: false, current: this.current, best, hold: "cooling" };

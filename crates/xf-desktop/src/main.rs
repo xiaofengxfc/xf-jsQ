@@ -40,6 +40,8 @@ struct Options {
     headless: bool,
     select: Option<String>,
     set_port: Option<u32>,
+    /// 按某款游戏建连（id 或名字）：无界面自检与「只加速这款游戏」走同一条路径。
+    game: Option<String>,
     help: bool,
     check_update: bool,
     install_update: Option<String>,
@@ -62,6 +64,7 @@ fn parse_args() -> Options {
         headless: false,
         select: None,
         set_port: None,
+        game: None,
         help: false,
         check_update: false,
         install_update: None,
@@ -116,6 +119,12 @@ fn parse_args() -> Options {
                 options.headless = true;
                 if let Some(value) = args.next() {
                     options.set_port = value.parse().ok();
+                }
+            }
+            "--game" => {
+                options.headless = true;
+                if let Some(value) = args.next() {
+                    options.game = Some(value);
                 }
             }
             "--help" | "-h" => options.help = true,
@@ -466,6 +475,35 @@ async fn run_headless(options: Options) {
         AccelTarget::Global
     } else if options.rule {
         AccelTarget::Rule
+    } else if let Some(game) = options.game.clone() {
+        // 和界面「只加速这款游戏」同一条路径：按 id 或名字找到清单条目，
+        // 用它的进程/安装目录做分流，区服沿用上次选的那一个。
+        let detection = games::detect(&engine.store, &engine.settings);
+        let Some(found) = detection
+            .games
+            .iter()
+            .find(|item| item.id == game || item.name == game)
+        else {
+            eprintln!("找不到游戏: {game}（用 --game <id|名字>）");
+            std::process::exit(2);
+        };
+        let exe = detection.exes.get(&found.id);
+        let regions = xf_core::regions::game_regions_for(&found.id, None);
+        let saved = engine
+            .settings
+            .game_regions
+            .get(&found.id)
+            .cloned()
+            .unwrap_or_default();
+        let region = xf_core::regions::pick_region(&regions, &saved).cloned();
+        let node_names: Vec<String> = engine.nodes.iter().map(|node| node.name.clone()).collect();
+        let refs: Vec<&str> = node_names.iter().map(String::as_str).collect();
+        let plan = xf_core::regions::region_plan(region.as_ref(), &refs);
+        println!("游戏: {}（{}）", found.name, found.id);
+        AccelTarget::Game {
+            profile: Some(games::profile_for(found, exe.map(|path| path.as_path()))),
+            region_nodes: plan.candidates,
+        }
     } else {
         AccelTarget::Game {
             profile: None,

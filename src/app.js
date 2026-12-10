@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process";
 import { PROJECT_ROOT, MihomoCore, corePath, isAdmin } from "./core.js";
 import { fetchSubscription } from "./subscription.js";
 import { buildMihomoConfig, renderMihomoConfig } from "./config.js";
-import { measureAll, AutoSelector, BACKUP_TEST_URLS, allProbesFailed, mergeProbeResult, planTestBatch } from "./latency.js";
+import { measureAll, AutoSelector, BACKUP_TEST_URLS, allProbesFailed, gameWindowOf, mergeProbeResult, planAutoRound, planTestBatch, GAME_BATCH_SIZE } from "./latency.js";
 import { backupSystemProxy, clearSystemProxy, getSystemProxy, setSystemProxy } from "./systemproxy.js";
 import { browseForExecutable, findSteamApp, launchSteam, launchSteamGame, resolveSteamRoot, steamInfo } from "./steam.js";
 import { gameLibraryMethods } from "./app-games.js";
@@ -85,18 +85,12 @@ const FULL_TEST_GRACE_MS = 90000;
  */
 const TEST_BATCH_SIZE = 40;
 
-/**
- * 自动测速的调度：游戏正在跑时不做全量扫描（只探当前线路）；
- * 否则按 fullTestInterval 定期全量扫一次，中间只做轻量探测。
- * 抽成纯函数是为了能用单测锁住"不再每 60 秒全量测 178 个节点"。
- */
-export function shouldRunFullTest({ now, lastFullAt, fullIntervalMs, gameRunning, notBefore = 0 }) {
-  if (gameRunning) return false;
-  // 刚连上（或刚从异常里恢复）时先别扫：178 个节点的探测会和用户刚打开的页面/游戏抢带宽。
-  if (Number(now) < Number(notBefore || 0)) return false;
-  const interval = Math.max(60000, Number(fullIntervalMs) || 300000);
-  return Number(now) - Number(lastFullAt || 0) >= interval;
-}
+/** 游戏流量采样窗口：两次 /connections 相减算速率。 */
+const GAME_TRAFFIC_WINDOW_MS = 700;
+/** 流量画像缓存时长：一次决策里"判定 + 写日志 + 待换线复查"会连着读几次。 */
+const GAME_TRAFFIC_CACHE_MS = 3000;
+/** 对局中被暂缓的换线：隔这么久复查一次流量窗口。 */
+const PENDING_CHECK_MS = 15000;
 
 const EDITABLE_SETTINGS = new Set([
   "subscriptionUrl", "mode", "autoSelect", "testUrl", "autoInterval", "fullTestInterval", "samples",
@@ -190,6 +184,11 @@ export class AcceleratorApp {
     // 全量测速的最早开始时刻：刚连上时先让连接跑一会儿，别一建连就扫 178 个节点。
     this.fullTestNotBefore = 0;
     this.gameRunningCache = null;
+    // 游戏流量画像缓存（{at, value}）：一次决策里会被读好几次。
+    this.gameTrafficCache = null;
+    // 对局中被暂缓的换线（候选名 + 复查定时器）：等流量落到大厅/空闲窗口再落地。
+    this.pendingSwitch = null;
+    this.pendingTimer = null;
     this.proxyCache = { at: 0, value: getSystemProxy() };
     this.coreVersion = this.detectCoreVersion();
     this.scheduler = globalThis["set" + "Interval"];
@@ -517,6 +516,9 @@ export class AcceleratorApp {
       this.latencies.clear();
       this.resetTestState();
       this.selector.reset();
+      // 线路偏好/连接变了：排队等窗口的候选与流量画像一起作废。
+      this.clearPendingSwitch();
+      this.gameTrafficCache = null;
       this.selected = null;
       this.settings.subscriptionUrl = this.subscriptions.map((item) => item.url).join("\n");
       this.persistSubscriptions();
@@ -541,6 +543,9 @@ export class AcceleratorApp {
     this.latencies.clear();
     this.resetTestState();
     this.selector.reset();
+    // 线路偏好/连接变了：排队等窗口的候选与流量画像一起作废。
+    this.clearPendingSwitch();
+    this.gameTrafficCache = null;
     this.selected = null;
     this.settings.subscriptionUrl = this.subscriptions.map((item) => item.url).join("\n");
     this.persistSubscriptions();
@@ -689,16 +694,18 @@ export class AcceleratorApp {
     // 按区服加速时只在区内节点里自动切换：跨区节点哪怕更快，也是把玩家送去了另一个洲。
     const pool = this.regionPool();
     const usable = pool ? results.filter((item) => pool.has(item.name)) : results;
-    // 游戏正在跑时自动换线等于让玩家掉线：交给选择器的稳定策略判断要不要保持。
+    // 游戏正在跑时看的是游戏流量窗口而不是"进程在不在"：对局流量正在跑才保持线路，
+    // 大厅/排队/对局结束这些没有对局流量的窗口照常换。
     const gameRunning = this.connected ? this.acceleratedGameRunning() : false;
-    const decision = this.selector.update(usable, { gameRunning });
+    const gameWindow = gameRunning ? gameWindowOf(await this.gameTraffic()) : "idle";
+    const decision = this.selector.update(usable, { gameWindow });
     this.lastDecision = { ...decision, at: new Date().toISOString(), region: this.activeRegion?.id || null };
     if (decision.changed) {
       try {
         await this.core.select("GAME", decision.name);
       } catch (error) {
         // 切换指令没发出去（内核重启/接口报错）：把选择器退回实际在用的线路，
-        // 否则它会认为已经切过去了，下一轮 best === current 再也不会重试。
+        // 否则它会认为已经切过去了，之后 best === current 再也不会重试。
         this.selector.revert(decision.from, decision.name);
         this.log("切换线路失败: " + error.message, "error");
         return { ...decision, changed: false };
@@ -708,12 +715,116 @@ export class AcceleratorApp {
       writeJson(SETTINGS_FILE, this.settings);
       this.lastSwitch = new Date().toISOString();
       this.lastSwitchHold = null;
+      this.clearPendingSwitch();
       const latency = decision.best?.avg ?? results.find((item) => item.name === decision.name)?.avg ?? "-";
-      this.log("自动选路: " + (decision.from || "初始") + " → " + decision.name + " (" + latency + "ms)", "switch");
+      // 只有游戏在跑时窗口才有意义：没游戏时一律是 idle，写出来只是噪音。
+      const label = gameWindow === "active" ? "对局进行中" : "游戏低流量";
+      const suffix = gameRunning ? "（" + label + "窗口）" : "";
+      this.log("自动选路: " + (decision.from || "初始") + " → " + decision.name + " (" + latency + "ms)" + suffix, "switch");
     } else if (decision.hold) {
+      // 对局流量正热：把候选记下来，等流量落到大厅/空闲窗口立刻落地，
+      // 不必等下一个测速间隔（对局可能刚好在这时候结束）。
+      if (decision.hold === "game-running" && decision.best?.name) this.schedulePendingSwitch(decision.best.name);
       this.logSwitchHold(decision.hold, decision.best);
     }
     return decision;
+  }
+
+  /**
+   * GAME 分组上的游戏流量画像（连接数 + 收发速率）；读不到返回 null。
+   *
+   * 换线影响的就是这一批连接：内核换组不拆已建立的连接，只有新连接走新线路，
+   * 所以"此刻有没有对局流量"等价于"这组连接有没有在收发"。
+   *
+   * 速率按**连接 id 逐条求增量**：游戏/下载会不断新建和关闭连接，拿两次采样的
+   * 总量相减会把"旧连接关掉、新连接刚开"算成 0 增量，正在跑的对局会被判成没流量。
+   * 两个采样窗口取较大值：高延迟线路上单条 TCP 是一阵一阵到的，一个窗口可能正落在空档里。
+   */
+  async gameTraffic() {
+    if (!this.core?.running) return null;
+    const now = Date.now();
+    if (this.gameTrafficCache && now - this.gameTrafficCache.at < GAME_TRAFFIC_CACHE_MS) return this.gameTrafficCache.value;
+    let previous = null;
+    try {
+      previous = await this.core.gameConnections("GAME");
+    } catch {
+      return null;
+    }
+    // 一条都没有：换线碰不到任何在跑的会话，不用再等一个采样窗口。
+    if (!previous.length) {
+      const value = { connections: 0, bytesPerSec: 0 };
+      this.gameTrafficCache = { at: now, value };
+      return value;
+    }
+    let connections = previous.length;
+    let best = 0;
+    for (let round = 0; round < 2; round += 1) {
+      await new Promise((resolve) => globalThis["set" + "Timeout"](resolve, GAME_TRAFFIC_WINDOW_MS));
+      let current = null;
+      try {
+        current = await this.core.gameConnections("GAME");
+      } catch {
+        return null;
+      }
+      connections = Math.max(connections, current.length);
+      const before = new Map(previous);
+      let delta = 0;
+      for (const [id, bytes] of current) {
+        // 上一次采样里没有的 id 是这 700ms 里新建的连接：它带来的字节全算增量。
+        delta += Math.max(0, bytes - (before.get(id) ?? 0));
+      }
+      best = Math.max(best, delta / (GAME_TRAFFIC_WINDOW_MS / 1000));
+      previous = current;
+      // 已经判得出"在对局里交换数据"就不用再等第二个窗口了。
+      if (best >= GAME_ACTIVE_BYTES_PER_SEC) break;
+    }
+    const value = { connections, bytesPerSec: best };
+    this.gameTrafficCache = { at: Date.now(), value };
+    return value;
+  }
+
+  /**
+   * 对局中被暂缓的换线：隔一会儿只重判一次，不再探测。
+   *
+   * 探测留给正常间隔——对局里每 15 秒发一轮真实探测既占带宽，
+   * 又会让"两次抖动"凑成换线理由。
+   */
+  schedulePendingSwitch(name) {
+    this.pendingSwitch = name;
+    if (this.pendingTimer) return;
+    this.pendingTimer = globalThis["set" + "Timeout"](() => {
+      this.pendingTimer = null;
+      this.applyPendingSwitch().catch((error) => this.log("待换线复查失败: " + error.message, "error"));
+    }, PENDING_CHECK_MS);
+  }
+
+  async applyPendingSwitch() {
+    const name = this.pendingSwitch;
+    if (!name || !this.connected) {
+      this.clearPendingSwitch();
+      return;
+    }
+    // 候选已经没测出延迟（订阅刷新/节点失效）：不用再等了。
+    if (this.latencies.get(name)?.avg == null) {
+      this.clearPendingSwitch();
+      return;
+    }
+    const pool = this.regionPool();
+    const known = this.nodes
+      .filter((node) => !pool || pool.has(node.name))
+      .map((node) => this.latencies.get(node.name))
+      .filter((item) => item && item.avg !== null);
+    if (!known.length) {
+      this.clearPendingSwitch();
+      return;
+    }
+    await this.applyDecision(known);
+  }
+
+  clearPendingSwitch() {
+    this.pendingSwitch = null;
+    if (this.pendingTimer) globalThis["clear" + "Timeout"](this.pendingTimer);
+    this.pendingTimer = null;
   }
 
   /** 「暂缓换线」只记一次同类日志：测速/探测每轮都会来，刷屏会把有用的日志挤掉。 */
@@ -721,7 +832,7 @@ export class AcceleratorApp {
     const labels = {
       "not-worth": "新线路领先幅度不够",
       "unconfirmed": "候选线路还需要再确认一轮",
-      "game-running": "游戏正在运行，保持当前线路",
+      "game-running": "对局进行中，保持当前线路",
       "cooling": "刚换过线路，冷却中",
     };
     const key = reason + ":" + (best?.name || "");
@@ -842,6 +953,9 @@ export class AcceleratorApp {
         this.settings.gameRegions = { ...(this.settings.gameRegions || {}), [this.activeGame.id]: region.id };
       }
       this.selector.reset();
+      // 新连接从头算起：排队等窗口的候选与流量画像一起作废。
+      this.clearPendingSwitch();
+      this.gameTrafficCache = null;
       this.selector.current = target;
       this.selector.noteSelected(target);
       this.lastSwitchHold = null;
@@ -918,6 +1032,9 @@ export class AcceleratorApp {
       this.coreRestarts = [];
       this.stopHealthLoop();
       this.selector.reset();
+      // 线路偏好/连接变了：排队等窗口的候选与流量画像一起作废。
+      this.clearPendingSwitch();
+      this.gameTrafficCache = null;
       this.lastSwitchHold = null;
       this.proxyCache = { at: 0, value: getSystemProxy() };
       this.log("已断开连接");
@@ -935,6 +1052,9 @@ export class AcceleratorApp {
       this.settings.pinnedNode = false;
       writeJson(SETTINGS_FILE, this.settings);
       this.selector.reset();
+      // 线路偏好/连接变了：排队等窗口的候选与流量画像一起作废。
+      this.clearPendingSwitch();
+      this.gameTrafficCache = null;
       this.lastSwitchHold = null;
       this.startAutoLoop();
       this.log("已切换为自动选择节点");
@@ -950,6 +1070,9 @@ export class AcceleratorApp {
     this.selector.current = name;
     // 用户自己挑的线路：自动选路的冷却与候选都从这里重新算。
     this.selector.noteSelected(name);
+    // 线路偏好/连接变了：排队等窗口的候选与流量画像一起作废。
+    this.clearPendingSwitch();
+    this.gameTrafficCache = null;
     this.lastSwitchHold = null;
     this.startAutoLoop();
     this.log("手动选择节点: " + name);
@@ -1094,27 +1217,34 @@ export class AcceleratorApp {
     if (this.autoRunning || this.busy || !this.connected || this.warming) return;
     this.autoRunning = true;
     try {
-      const due = shouldRunFullTest({
+      const fullIntervalMs = Math.max(60, Number(this.settings.fullTestInterval) || 300) * 1000;
+      // 游戏正在跑时不做全量测速（178 个节点的探测会占用连接与带宽，游戏里就是抖动/卡顿），
+      // 但也不能一直不测：改成每到一个间隔只测一小批候选。
+      const gameRunning = this.acceleratedGameRunning();
+      const base = {
         now: Date.now(),
         lastFullAt: this.lastFullTestAt,
-        fullIntervalMs: Math.max(60, Number(this.settings.fullTestInterval) || 300) * 1000,
-        // 游戏正在跑时不做全量测速：178 个节点的探测会占用连接与带宽，游戏里就是抖动/卡顿。
-        gameRunning: this.acceleratedGameRunning(),
+        fullIntervalMs,
+        gameRunning,
         notBefore: this.fullTestNotBefore,
-      });
-      if (due) {
-        // 代理正被下载/视频占满时也不扫：全量测速要开十几个并发连接，
-        // 抢的正是用户此刻最在意的带宽。等下一轮再看。
-        if (await this.networkBusy()) {
-          this.log("当前有流量在跑，后台全量测速稍后再做");
-          return;
-        }
+      };
+      const planned = planAutoRound(base);
+      // 采样流量速率要等 700ms，只有「确实到点该测速」时才值得付这个代价。
+      // 代理正被下载/视频占满时也不扫：全量测速要开十几个并发连接，
+      // 抢的正是用户此刻最在意的带宽。等下一轮再看。
+      const busy = planned === "full" || planned === "game-batch" ? await this.networkBusy() : false;
+      const action = planAutoRound({ ...base, networkBusy: busy });
+      if (action === "skip") {
+        this.log("当前有流量在跑，后台测速稍后再做");
+        return;
+      }
+      if (action === "full" || action === "game-batch") {
         const batch = planTestBatch({
           nodes: this.nodes.map((node) => node.name),
           latencies: this.latencies,
           testedNodes: this.testedNodes,
           current: this.selected,
-          limit: TEST_BATCH_SIZE,
+          limit: action === "game-batch" ? GAME_BATCH_SIZE : TEST_BATCH_SIZE,
           cursor: this.testBatchCursor,
         });
         this.testBatchCursor = batch.cursor;

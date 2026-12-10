@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { AutoSelector } from "../src/latency.js";
+import { AutoSelector, GAME_ACTIVE_BYTES_PER_SEC, gameLineUnusable, gameWindowOf } from "../src/latency.js";
 
 const row = (name, score, avg = score) => ({ name, score, avg, min: avg, jitter: 0, loss: 0 });
 
@@ -39,7 +39,7 @@ test("当前节点失效时切换", () => {
 test("游戏正在运行时不为速度换线，只有当前线路烂到不能玩才换走", () => {
   const selector = new AutoSelector({ margin: 20, confirm: 1 });
   selector.update([row("A", 60), row("B", 120)]);
-  // 游戏里换一次线就是掉一次线：候选快一倍也不值得。
+  // 对局流量正在跑：候选快一倍也不值得，游戏新开的会话会换出口 IP。
   const held = selector.update([row("A", 120), row("B", 60)], { gameRunning: true });
   assert.equal(held.changed, false);
   assert.equal(held.hold, "game-running");
@@ -47,6 +47,29 @@ test("游戏正在运行时不为速度换线，只有当前线路烂到不能�
   const rescued = selector.update([row("A", 900), row("B", 60)], { gameRunning: true });
   assert.equal(rescued.changed, true);
   assert.equal(rescued.name, "B");
+});
+
+test("游戏没有对局流量时照常自动选路（大厅/排队/对局结束）", () => {
+  for (const gameWindow of ["light", "idle"]) {
+    const selector = new AutoSelector({ margin: 20, confirm: 1 });
+    selector.update([row("A", 60), row("B", 120)], { gameWindow });
+    const decision = selector.update([row("A", 120), row("B", 60)], { gameWindow });
+    assert.equal(decision.changed, true, gameWindow + " 窗口下该换");
+    assert.equal(decision.name, "B");
+  }
+});
+
+test("流量窗口按 GAME 分组上的速率判定，读不到就按对局中算", () => {
+  assert.equal(gameWindowOf(null), "active", "内核接口失败时宁可这轮不换");
+  assert.equal(gameWindowOf({ connections: 0, bytesPerSec: 0 }), "idle");
+  assert.equal(gameWindowOf({ connections: 2, bytesPerSec: 256 }), "light");
+  assert.equal(gameWindowOf({ connections: 3, bytesPerSec: GAME_ACTIVE_BYTES_PER_SEC }), "active");
+});
+
+test("只在没有对局流量时才允许为速度换线", () => {
+  assert.equal(gameLineUnusable(600, 60), true);
+  assert.equal(gameLineUnusable(280, 60), false, "没到 300ms 不算不能玩");
+  assert.equal(gameLineUnusable(600, 250), false, "只慢 2.4 倍，换了也没救");
 });
 
 test("换线后冷却期内不再换，冷却结束才允许再切", () => {

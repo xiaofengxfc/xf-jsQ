@@ -621,4 +621,29 @@ export class MihomoCore {
       upload: Number(payload?.uploadTotal) || 0,
     };
   }
+
+  /**
+   * 某个分组上每条连接自建立以来的累计收发字节（连接 id → 字节）。
+   *
+   * 换线影响的就是这一批连接：内核换组不拆已建立的连接，只有新连接走新线路，
+   * 所以"此刻有没有对局流量"就等价于"这组连接有没有在收发"。
+   * `chains` 是 `[节点名, 分组名]`（实测 1.19.34），按分组名精确匹配，不做子串判断。
+   *
+   * 返回**逐条**的累计字节而不是总量：连接会随请求不断新建/关闭，拿"两次采样的总量
+   * 相减"会把"旧连接关了、新连接刚开始"算成 0 增量——游戏里明明在跑，却被判成没流量。
+   */
+  async gameConnections(group = "GAME") {
+    const payload = await this.request("/connections", { timeout: 3000 });
+    const list = Array.isArray(payload?.connections) ? payload.connections : [];
+    const items = [];
+    for (const item of list) {
+      const chains = Array.isArray(item?.chains) ? item.chains : [];
+      if (!chains.includes(group)) continue;
+      items.push([
+        String(item?.id || ""),
+        (Number(item.download) || 0) + (Number(item.upload) || 0),
+      ]);
+    }
+    return items;
+  }
 }
