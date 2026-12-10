@@ -260,6 +260,21 @@ fn default_region_prefers_intl_for_intl_clients() {
 }
 
 #[test]
+fn super_animal_royale_uses_the_four_in_game_regions() {
+    // 游戏主菜单只有 AS / NA / EU / SA 四档，没有国服。
+    let regions = game_regions_for("superanimalroyale", None);
+    let ids: Vec<&str> = regions.iter().map(|item| item.id.as_str()).collect();
+    assert_eq!(ids, ["asia", "na", "eu", "sa"]);
+    let targets: Vec<&str> = regions.iter().map(|item| item.target.as_str()).collect();
+    assert_eq!(targets, ["asia", "na", "eu", "br"], "南美服落到巴西节点");
+    assert!(
+        regions.iter().all(|item| item.target != "cn"),
+        "多一条国服条目会让国区玩家被判成直连"
+    );
+    assert_eq!(default_region_id(&regions, false), "asia", "默认亚服");
+}
+
+#[test]
 fn every_mobile_game_id_has_regions() {
     // 手机端和电脑端共用一张表：缺条目就意味着手机上看不到区服选择。
     let android_ids = [

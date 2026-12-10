@@ -799,6 +799,37 @@ pub(crate) static GAME_REGIONS: &[(&str, &[RawRegion])] = &[
             },
         ],
     ),
+    // 超级动物大逃杀：游戏主菜单只有 NA / EU / SA / AS 四个分区，没有国服
+    // （国区玩家也连 AS），所以不设 target=cn 的条目——那会判成「无需加速」。
+    (
+        "superanimalroyale",
+        &[
+            RawRegion {
+                id: "asia",
+                name: "亚服",
+                target: "asia",
+                domains: &[],
+            },
+            RawRegion {
+                id: "na",
+                name: "美服",
+                target: "na",
+                domains: &[],
+            },
+            RawRegion {
+                id: "eu",
+                name: "欧服",
+                target: "eu",
+                domains: &[],
+            },
+            RawRegion {
+                id: "sa",
+                name: "南美服",
+                target: "br",
+                domains: &[],
+            },
+        ],
+    ),
     (
         "naraka",
         &[
