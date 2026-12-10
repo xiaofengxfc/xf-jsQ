@@ -198,6 +198,14 @@ export const GAME_SERVER_REGIONS = {
     { id: "na", name: "美服", target: "na" },
     { id: "eu", name: "欧服", target: "eu" },
   ],
+  // 超级动物大逃杀：游戏主菜单只有 NA / EU / SA / AS 四个分区，
+  // 没有国服（国区玩家也连 AS），所以这里不设 target=cn 的条目——那会判成「无需加速」。
+  superanimalroyale: [
+    { id: "asia", name: "亚服", target: "asia" },
+    { id: "na", name: "美服", target: "na" },
+    { id: "eu", name: "欧服", target: "eu" },
+    { id: "sa", name: "南美服", target: "br" },
+  ],
   naraka: [
     { id: "cn", name: "国服", target: "cn" },
     { id: "asia", name: "亚服", target: "asia" },

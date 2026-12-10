@@ -123,6 +123,18 @@ test("区服表覆盖多区服游戏与只在国内发行的游戏", () => {
   assert.deepEqual(gameRegionsFor("steam"), []);
 });
 
+test("超级动物大逃杀：按游戏内四个分区（AS/NA/EU/SA）加速，没有国服", () => {
+  const regions = gameRegionsFor("superanimalroyale");
+  assert.deepEqual(regions.map((item) => item.id), ["asia", "na", "eu", "sa"]);
+  assert.deepEqual(regions.map((item) => item.target), ["asia", "na", "eu", "br"]);
+  assert.equal(pickRegion(regions, "").id, "asia", "默认亚服");
+  // 游戏没有国服：多一个 target=cn 的条目会让国区玩家被判定成「无需加速」而拦住建连。
+  assert.ok(!regions.some((item) => item.target === "cn"));
+  // 清单里认得出这款游戏，界面才会去取区服方案。
+  const entry = catalogEntry(getGame("superanimalroyale"), 0, null, {});
+  assert.deepEqual(entry.regions.map((item) => item.id), ["asia", "na", "eu", "sa"]);
+});
+
 test("清单里带 regions 的游戏也能用（为清单生成留的通道）", () => {
   const game = { id: "custom", regions: [{ id: "sea", name: "东南亚服", target: "sea", domains: ["Example.COM", "bad domain"] }] };
   assert.deepEqual(gameRegionsFor("custom", game), [{ id: "sea", name: "东南亚服", target: "sea", domains: ["example.com"] }]);

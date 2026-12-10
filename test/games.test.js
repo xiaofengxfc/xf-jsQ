@@ -35,9 +35,9 @@ test("手游清单与电脑端分开放", () => {
   }
 });
 
-test("包含超级大动物逃杀与街霸 6", () => {
+test("包含超级动物大逃杀与街霸 6", () => {
   const animal = getGame("superanimalroyale");
-  assert.equal(animal.name, "超级大动物逃杀");
+  assert.equal(animal.name, "超级动物大逃杀");
   assert.ok(animal.processes.includes("Super Animal Royale.exe"));
   const sf6 = getGame("sf6");
   assert.equal(sf6.name, "街霸6");
