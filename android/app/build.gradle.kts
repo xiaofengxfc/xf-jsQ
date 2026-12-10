@@ -6,7 +6,7 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-val appVersionName = (project.findProperty("versionName") as String?) ?: "0.8.6"
+val appVersionName = (project.findProperty("versionName") as String?) ?: "0.8.7"
 // 鐗堟湰鍙峰缁堢敱 appVersionName 鎺ㄥ锛氬彧浼?-PversionName 鏃朵篃瑕佽兘绠楀嚭姝ｇ殑 versionCode锛?
 // 鍚﹀垯 versionCode 浼氳惤鍒?0锛孏radle 鐩存帴鎷掔粷鏋勫缓锛圕I 灏辨槸鍙紶 versionName 鐨勶級銆?
 val appVersionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull()
