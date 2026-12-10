@@ -13,17 +13,19 @@ use xf_core::config::{build_config, render_yaml, ConfigSettings, GameProfile, Tu
 use xf_core::latency::BACKUP_TEST_URLS;
 use xf_core::protocols::ProxyNode;
 use xf_core::session::{
-    auto_round_plan, core_exit_action, merge_latency, network_busy, pick_switch_target,
-    plan_test_batch, probe_urls, should_abort_test_round, test_order, worth_switching, AutoRound,
-    CoreExitAction, DeadNodes, GameTraffic, GameWindow, HealthCounter, NodeLatency, RecoverAction,
-    RecoverReason, RecoveryState, SwitchGuard, SwitchHold, GAME_ACTIVE_BYTES_PER_SEC,
-    GAME_BATCH_SIZE, NODE_FAILURE_THRESHOLD,
+    auto_round_plan, core_exit_action, merge_latency, merge_probe_failure, network_busy,
+    pick_switch_target, plan_test_batch, probe_urls, should_abort_test_round, test_order,
+    worth_switching, AutoRound, CoreExitAction, DeadNodes, GameTraffic, GameWindow, HealthCounter,
+    NodeLatency, RecoverAction, RecoverReason, RecoveryState, SwitchGuard, SwitchHold,
+    GAME_ACTIVE_BYTES_PER_SEC, GAME_BATCH_SIZE, NODE_FAILURE_THRESHOLD,
 };
 use xf_core::settings::Settings;
 use xf_core::usage::UsageStats;
 use xf_mihomo::client::CoreClient;
 use xf_mihomo::process::{reap_stale, CoreProcess};
 use xf_win::ports::{pick_free_port, pick_free_udp_port};
+
+use tokio::task::JoinSet;
 
 const MEASURE_CONCURRENCY: usize = 8;
 const MEASURE_TIMEOUT_MS: u64 = 5000;
@@ -333,6 +335,8 @@ pub struct Engine {
     last_probe_at: i64,
     /// 全量测速起不来（内核缺失/端口全占）后的重试时刻：别把下一次拖满一个完整间隔。
     full_test_retry_at: i64,
+    /// 上一拍判定"代理上正跑着流量"后的撤退时刻：到点之前不再重新采样。
+    auto_busy_retreat_at: i64,
     /// 恢复失败后要在这个时刻再试一次，否则会永远停在「已断开」。
     retry_at: i64,
     /// 实际在用的本地代理端口（配置端口被占时内核会换一个）。
@@ -374,6 +378,11 @@ const GAME_TRAFFIC_CACHE_MS: i64 = 3_000;
 const PENDING_CHECK_MS: i64 = 5_000;
 /// 待换线最多等这么久：再久数据也旧了，等下一轮测速重新判定。
 const PENDING_TTL_MS: i64 = 600_000;
+/// 判定"网络正忙"之后的撤退时长。
+///
+/// 采样一次要等 700ms 的窗口，而常驻循环是每秒一拍：不撤退的话，用户在看视频/
+/// 下载的时候每一拍都要先等这 700ms 才轮到心跳和界面，且结果永远是同一个"忙"。
+const AUTO_BUSY_RETREAT_MS: i64 = 30_000;
 
 /// 按连接目标算出内核配置参数。
 ///
@@ -413,7 +422,48 @@ fn settings_for_target(settings: &Settings, target: &AccelTarget, secret: &str) 
     config
 }
 
-/// 一批节点并发测速：每批 `MEASURE_CONCURRENCY` 个，一批测完再下一批。
+/// 一发一个节点的探测：主目标不通就地换备选目标。
+///
+/// 抽成自由函数是因为它要被并发池反复调用，闭包捕获会让借用关系纠缠不清。
+fn spawn_probe(
+    tasks: &mut JoinSet<NodeLatency>,
+    client: &CoreClient,
+    url: &str,
+    fallbacks: &[String],
+    name: &str,
+    timeout_ms: u64,
+) {
+    let client = client.clone();
+    let url = url.to_string();
+    let fallbacks = fallbacks.to_vec();
+    let name = name.to_string();
+    tasks.spawn(async move {
+        let mut value = client.proxy_delay(&name, &url, timeout_ms).await.ok();
+        // 主目标不通就地换备选目标：排队等整轮测完再补一遍，总耗时会翻倍。
+        if value.is_none() {
+            for fallback in &fallbacks {
+                if let Ok(delay) = client
+                    .proxy_delay(&name, fallback, timeout_ms.max(7000))
+                    .await
+                {
+                    value = Some(delay);
+                    break;
+                }
+            }
+        }
+        match value {
+            Some(delay) => NodeLatency::sample(name, delay as f64),
+            None => NodeLatency::unmeasured(name),
+        }
+    });
+}
+
+/// 一批节点并发测速：固定 `MEASURE_CONCURRENCY` 个并发位，谁先测完谁补下一个。
+///
+/// 以前是按 `MEASURE_CONCURRENCY` 切块、一块测完才开下一块。只要块里有一条线路
+/// 三个目标全超时（5 秒 + 备选各 7 秒，最坏 19 秒），块里另外 7 个并发位就干等着：
+/// 178 个节点的订阅里有十几条死线路时，整轮的时间基本由这些等待堆出来。
+/// 现在改成滚动推进，慢的那条只占自己那一个并发位，其余位置照常往前测。
 ///
 /// 传了 `shared` 就每测完一个节点就把进度往前推一格：界面上的「测速中 12/178」
 /// 和进度条靠它，全测完才更新等于整轮都停在 0/178。
@@ -426,48 +476,39 @@ async fn measure_batch(
     fallback_urls: &[String],
 ) -> Vec<NodeLatency> {
     let mut results = Vec::with_capacity(names.len());
-    for chunk in names.chunks(MEASURE_CONCURRENCY) {
-        if let Some(shared) = shared {
-            if shared.test_cancelled() {
-                break;
+    let cancelled = || {
+        shared
+            .map(|status| status.test_cancelled())
+            .unwrap_or(false)
+    };
+    if names.is_empty() || cancelled() {
+        return results;
+    }
+    let concurrency = MEASURE_CONCURRENCY.min(names.len()).max(1);
+    let mut queue = names.iter();
+    let mut tasks: JoinSet<NodeLatency> = JoinSet::new();
+    for _ in 0..concurrency {
+        let Some(name) = queue.next() else { break };
+        spawn_probe(&mut tasks, client, url, fallback_urls, name, timeout_ms);
+    }
+    while let Some(joined) = tasks.join_next().await {
+        if let Ok(item) = joined {
+            if let Some(shared) = shared {
+                shared.tested.fetch_add(1, Ordering::SeqCst);
+                if item.avg.is_some() {
+                    shared.alive.fetch_add(1, Ordering::SeqCst);
+                }
             }
+            results.push(item);
         }
-        let mut tasks = tokio::task::JoinSet::new();
-        for name in chunk {
-            let client = client.clone();
-            let url = url.to_string();
-            let fallbacks = fallback_urls.to_vec();
-            let name = name.clone();
-            tasks.spawn(async move {
-                let mut value = client.proxy_delay(&name, &url, timeout_ms).await.ok();
-                // 主目标不通就地换备选目标：排队等整轮测完再补一遍，总耗时会翻倍。
-                if value.is_none() {
-                    for fallback in &fallbacks {
-                        if let Ok(delay) = client
-                            .proxy_delay(&name, fallback, timeout_ms.max(7000))
-                            .await
-                        {
-                            value = Some(delay);
-                            break;
-                        }
-                    }
-                }
-                match value {
-                    Some(delay) => NodeLatency::sample(name, delay as f64),
-                    None => NodeLatency::unmeasured(name),
-                }
-            });
+        // 点「停止加速」时立刻收手：剩下的节点还在等超时，不 abort 的话
+        // 界面要等最慢的那条（十几秒）跑完才拿得到引擎锁。
+        if cancelled() {
+            tasks.abort_all();
+            break;
         }
-        while let Some(joined) = tasks.join_next().await {
-            if let Ok(item) = joined {
-                if let Some(shared) = shared {
-                    shared.tested.fetch_add(1, Ordering::SeqCst);
-                    if item.avg.is_some() {
-                        shared.alive.fetch_add(1, Ordering::SeqCst);
-                    }
-                }
-                results.push(item);
-            }
+        if let Some(name) = queue.next() {
+            spawn_probe(&mut tasks, client, url, fallback_urls, name, timeout_ms);
         }
     }
     results
@@ -581,6 +622,7 @@ impl Engine {
             probe_failures: 0,
             last_probe_at: 0,
             full_test_retry_at: 0,
+            auto_busy_retreat_at: 0,
             retry_at: 0,
             active_mixed_port: 0,
             proxy_applied: false,
@@ -850,6 +892,7 @@ impl Engine {
         self.probe_failures = 0;
         self.last_probe_at = 0;
         self.full_test_retry_at = 0;
+        self.auto_busy_retreat_at = 0;
         self.retry_at = 0;
         // 新连接从头算起：上一条连接的换线冷却、候选确认都不该带过来。
         self.switch_guard.reset();
@@ -1150,8 +1193,11 @@ impl Engine {
                     // 成功：并进统计，而不是整条覆盖——整条覆盖会把上一轮的抖动与丢包
                     // 惩罚抹成单点值，排序于是跟着单次抖动走。
                     Some(delay) => *existing = merge_latency(Some(existing), &item.name, delay),
-                    // 没测通：照实记成不可用。
-                    None => *existing = item,
+                    // 没测通：先记一次失败，连续两轮都没通才照实标成不可用。
+                    // 以前这里直接整条替换，一次超时就把线路的延迟、抖动、样本全抹掉，
+                    // 当前线路当场变"不可用"，自动选路立刻按"救"把它换走——
+                    // 用户看到的是「线路时不时自己跳一下」。
+                    None => *existing = merge_probe_failure(Some(existing), &item.name),
                 }
             }
             None => self.latencies.push(item),
@@ -1722,23 +1768,22 @@ impl Engine {
             // 别把下一次拖满一个完整间隔。
             .max(self.full_test_retry_at);
         let game_running = self.accelerated_game_running();
+        // 上一拍判定过"代理上正跑着流量"：撤退期内直接按忙处理，不再花 700ms 重新采样。
+        let retreating = now < self.auto_busy_retreat_at;
         // 采样流量速率要等 700ms，只有「确实到点该测速」时才值得付这个代价。
-        let due = matches!(
-            auto_round_plan(
-                now,
-                self.last_full_test_at,
-                interval_ms,
-                game_running,
-                not_before,
-                false,
-            ),
-            AutoRound::FullTest | AutoRound::GameBatch
-        );
-        let busy = if due {
-            self.network_is_busy().await
-        } else {
-            false
-        };
+        let due = !retreating
+            && matches!(
+                auto_round_plan(
+                    now,
+                    self.last_full_test_at,
+                    interval_ms,
+                    game_running,
+                    not_before,
+                    false,
+                ),
+                AutoRound::FullTest | AutoRound::GameBatch
+            );
+        let busy = retreating || (due && self.network_is_busy().await);
         let action = match auto_round_plan(
             now,
             self.last_full_test_at,
@@ -1747,7 +1792,12 @@ impl Engine {
             not_before,
             busy,
         ) {
-            AutoRound::Skip => "skip",
+            AutoRound::Skip => {
+                if !retreating {
+                    self.auto_busy_retreat_at = now + AUTO_BUSY_RETREAT_MS;
+                }
+                "skip"
+            }
             AutoRound::FullTest => {
                 // 不再在这里同步跑完整轮：起一轮分批测速，首批测完就先选线，
                 // 其余节点由后面几拍补测。用户手动锁定过线路时不动他的选择。
@@ -1928,7 +1978,13 @@ impl Engine {
         )
     }
 
-    /// 轻量轮：只重测当前线路；连续两次失败就换一条能用的。
+    /// 轻量轮：当前线路 + 两条最优候选，同一批并发探测。
+    ///
+    /// 以前是先探当前线路、通了之后再串行探候选：一拍里引擎锁要占满两轮超时时间，
+    /// 候选拿到的还是几秒后的延迟，"当前 vs 候选"根本不是同一时刻的对照。
+    /// 三条一起发出去，耗时等于最慢的那一条，对照也落在同一个时间点上。
+    ///
+    /// 当前线路连续 `NODE_FAILURE_THRESHOLD` 次没测通才标死并换一条能用的。
     async fn probe_current(&mut self) -> bool {
         let Some(client) = self.client.as_ref().cloned() else {
             return false;
@@ -1940,50 +1996,59 @@ impl Engine {
         else {
             return false;
         };
-        match self.probe_node(&client, &name, 5000).await {
-            Ok(delay) => {
-                // 轻量探测能通就说明线路可用：把两路失败计数与「需要重建」计数一起清掉。
-                // 否则心跳侧早先的失败会继续累计，线路明明能用也会被整体重建一次。
-                self.node_failures = 0;
-                self.probe_failures = 0;
-                self.health.reset();
-                self.recovery.settle_stable(now_ms());
-                self.merge_latency(&name, delay as f64);
-                // 候选也跟着刷一遍：换线判断要拿同一时刻的数据比，不能是几分钟前的旧值。
-                self.probe_candidates().await;
-                true
-            }
-            Err(error) => {
-                // 轻量轮与心跳各算各的连续失败：同一拍里两路各超时一次不算"连续两次"。
-                self.probe_failures += 1;
-                self.push_log(
-                    "warn",
-                    &format!(
-                        "当前线路探测失败 {}/{}: {error}",
-                        self.probe_failures, NODE_FAILURE_THRESHOLD
-                    ),
-                );
-                if self.probe_failures >= NODE_FAILURE_THRESHOLD {
-                    self.probe_failures = 0;
-                    self.dead.mark(&name, now_ms());
-                    self.switch_node().await;
-                }
-                false
+        let mut names = vec![name.clone()];
+        for candidate in self.best_candidates(2) {
+            if !names.contains(&candidate) {
+                names.push(candidate);
             }
         }
+        let targets = probe_urls(&self.settings.test_url, &BACKUP_TEST_URLS);
+        let results = measure_batch(&client, &targets[0], &names, 5000, None, &targets[1..]).await;
+        let mut current: Option<NodeLatency> = None;
+        for item in results {
+            if item.name == name {
+                current = Some(item);
+                continue;
+            }
+            // 候选探不通不改写旧数据：一次失败说明不了什么，换线仍然只看当前线路。
+            if item.avg.is_some() {
+                self.record_latency(item);
+            }
+        }
+        let Some(current) = current else {
+            return false;
+        };
+        if current.avg.is_some() {
+            // 轻量探测能通就说明线路可用：把两路失败计数与「需要重建」计数一起清掉。
+            // 否则心跳侧早先的失败会继续累计，线路明明能用也会被整体重建一次。
+            self.node_failures = 0;
+            self.probe_failures = 0;
+            self.health.reset();
+            self.recovery.settle_stable(now_ms());
+            self.record_latency(current);
+            return true;
+        }
+        // 轻量轮与心跳各算各的连续失败：同一拍里两路各超时一次不算"连续两次"。
+        self.probe_failures += 1;
+        self.push_log(
+            "warn",
+            &format!(
+                "当前线路探测失败 {}/{}: 主目标与备选目标都没测通",
+                self.probe_failures, NODE_FAILURE_THRESHOLD
+            ),
+        );
+        if self.probe_failures >= NODE_FAILURE_THRESHOLD {
+            self.probe_failures = 0;
+            self.dead.mark(&name, now_ms());
+            self.switch_node().await;
+        }
+        false
     }
 
-    /// 影子采样：轻量轮除了当前线路，再顺手探一两条最优候选。
-    ///
-    /// 以前换线判断拿的是候选几分钟前的旧延迟，和当前线路的实时值根本不是同一时刻：
-    /// 真快了 50ms 的候选被旧数据拖住，已经变慢的候选又靠旧数据排在前面。
-    /// 多两次探测的代价，换的是"当前 vs 候选"同一时刻的对照。
-    async fn probe_candidates(&mut self) {
-        let Some(client) = self.client.as_ref().cloned() else {
-            return;
-        };
+    /// 区内（没有区服约束时是全表）分数最低的几条候选线路，供轻量轮做同一时刻的对照。
+    fn best_candidates(&self, limit: usize) -> Vec<String> {
         let pool = self.target.region_pool();
-        let mut candidates: Vec<NodeLatency> = self
+        let mut rows: Vec<&NodeLatency> = self
             .latencies
             .iter()
             .filter(|row| row.avg.is_some())
@@ -1992,25 +2057,16 @@ impl Engine {
                 Some(names) => names.contains(&row.name),
                 None => true,
             })
-            .cloned()
             .collect();
-        candidates.sort_by(|left, right| {
+        rows.sort_by(|left, right| {
             left.score
                 .partial_cmp(&right.score)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
-        let names: Vec<String> = candidates.into_iter().take(2).map(|row| row.name).collect();
-        if names.is_empty() {
-            return;
-        }
-        let targets = probe_urls(&self.settings.test_url, &BACKUP_TEST_URLS);
-        let results = measure_batch(&client, &targets[0], &names, 4000, None, &targets[1..]).await;
-        for item in results {
-            // 候选探不通不改写旧数据：一次失败说明不了什么，换线仍然只看当前线路。
-            if item.avg.is_some() {
-                self.record_latency(item);
-            }
-        }
+        rows.into_iter()
+            .take(limit)
+            .map(|row| row.name.clone())
+            .collect()
     }
 
     /// 换到实测可用、延迟最低的另一条线路；没有就不动（交回上层整体重建）。
@@ -2148,6 +2204,7 @@ impl Engine {
         self.node_failures = 0;
         self.probe_failures = 0;
         self.full_test_retry_at = 0;
+        self.auto_busy_retreat_at = 0;
         self.switch_guard.reset();
         self.pending_switch = None;
         self.game_traffic_cache = None;
@@ -2433,6 +2490,59 @@ mod tests {
         assert_eq!(round.quick, 3, "节点少于首批条数时首批就是全部");
         // 首批必须真的首批：整轮仍然把全部节点测完，不能漏。
         assert_eq!(round.queue.len(), 3);
+    }
+
+    /// 一轮没测通不能把线路判死：留着上一轮的延迟（界面照常显示），但把分数作废，
+    /// 不让自动选路把连接切到一条刚才根本走不通的线路上；连续两轮没通才标成不可用。
+    ///
+    /// 以前这里整条覆盖，一次超时就把延迟、抖动、样本全抹掉，当前线路当场变"不可用"，
+    /// 自动选路按"救"立刻换走——用户看到的是「线路时不时自己跳一下」。
+    #[test]
+    fn one_failed_round_does_not_kill_a_measured_line() {
+        let mut engine = engine_with_nodes(&["香港 01", "日本 02"]);
+        engine.latencies = vec![latency("香港 01", 40.0), latency("日本 02", 120.0)];
+
+        engine.record_latency(NodeLatency::unmeasured("香港 01"));
+        let row = engine
+            .latencies
+            .iter()
+            .find(|item| item.name == "香港 01")
+            .expect("记录还在");
+        assert_eq!(row.avg, Some(40.0), "一次没测通先保留上一轮延迟");
+        assert!(!row.score.is_finite(), "分数要作废");
+        assert_eq!(
+            xf_core::session::fastest_node(&engine.latencies, None).as_deref(),
+            Some("日本 02"),
+            "刚没测通的线路不能当选最快"
+        );
+
+        engine.record_latency(NodeLatency::unmeasured("香港 01"));
+        let row = engine
+            .latencies
+            .iter()
+            .find(|item| item.name == "香港 01")
+            .expect("记录还在");
+        assert_eq!(row.avg, None, "连续两轮都没通才判不可用");
+    }
+
+    /// 轻量轮要拿同一时刻的数据比：候选按分数取最低的，区服加速时只看区内。
+    #[test]
+    fn the_light_round_compares_the_current_line_with_two_candidates() {
+        let mut engine = engine_with_nodes(&["香港 01", "日本 02", "洛杉矶 03"]);
+        engine.latencies = vec![
+            latency("香港 01", 200.0),
+            latency("日本 02", 60.0),
+            latency("洛杉矶 03", 30.0),
+        ];
+        engine.selected = Some("香港 01".to_string());
+        assert_eq!(
+            engine.best_candidates(2),
+            vec!["洛杉矶 03".to_string(), "日本 02".to_string()]
+        );
+
+        // 区服池只放香港/日本：区外再快也不能当候选，否则等于把游戏搬到别的服务器。
+        engine.target = game_target(vec!["香港 01".to_string(), "日本 02".to_string()]);
+        assert_eq!(engine.best_candidates(2), vec!["日本 02".to_string()]);
     }
 
     /// 补测之后只快一点点不换线：换一次等于把正在跑的连接重来一遍。

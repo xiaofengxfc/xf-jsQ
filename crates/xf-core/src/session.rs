@@ -323,6 +323,8 @@ pub struct NodeLatency {
     pub samples: u32,
     /// 上一个原始样本：抖动按相邻样本差算，不拿它跟均值比。
     pub last: Option<f64>,
+    /// 连续多少轮没测通：一次超时不足以判死，够数才把线路翻成不可用。
+    pub fail_streak: u32,
 }
 
 impl NodeLatency {
@@ -336,6 +338,7 @@ impl NodeLatency {
             score: f64::INFINITY,
             samples: 0,
             last: None,
+            fail_streak: 0,
         }
     }
 
@@ -350,6 +353,7 @@ impl NodeLatency {
             score: value,
             samples: 1,
             last: Some(value),
+            fail_streak: 0,
         }
     }
 }
@@ -391,6 +395,40 @@ pub fn merge_latency(previous: Option<&NodeLatency>, name: &str, delay: f64) -> 
         score: score_of(avg, jitter, loss),
         samples: (prior.samples + 1).min(50),
         last: Some(value),
+        fail_streak: 0,
+    }
+}
+
+/// 连续这么多轮都没测通才判线路不可用。
+///
+/// 一次超时说明不了什么：机场出口抖一下、测速目标被干扰、内核正好在重建，
+/// 都会让某一轮整条线路探不通。按"一次就判死"处理，用户看到的是
+/// 「节点时不时全变灰」「线路自己跳来跳去」。
+pub const LATENCY_FAIL_CONFIRM_ROUNDS: u32 = 2;
+
+/// 把"这一轮所有测速目标都没通"并进既有的测速记录。
+///
+/// 还没到确认轮数时保留上一轮的延迟（界面靠 `avg` 是否为空区分不可用，所以必须留着），
+/// 但分数作废成无穷大：这条线路这一轮确实没测通，不能带着旧分数继续参与排序，
+/// 否则自动选路会把它当成"看起来最好"的那条切过去。
+pub fn merge_probe_failure(previous: Option<&NodeLatency>, name: &str) -> NodeLatency {
+    let streak = previous.map(|item| item.fail_streak).unwrap_or(0) + 1;
+    let prior = previous.filter(|item| item.avg.is_some() && streak < LATENCY_FAIL_CONFIRM_ROUNDS);
+    let Some(prior) = prior else {
+        return NodeLatency {
+            fail_streak: streak,
+            ..NodeLatency::unmeasured(name)
+        };
+    };
+    NodeLatency {
+        name: name.to_string(),
+        avg: prior.avg,
+        jitter: prior.jitter,
+        loss: prior.loss,
+        score: f64::INFINITY,
+        samples: prior.samples,
+        last: prior.last,
+        fail_streak: streak,
     }
 }
 
@@ -800,10 +838,13 @@ pub fn test_order(
 }
 
 /// 延迟最低的节点（用于"自动选择"显示真实线路）。
+///
+/// 分数被作废（无穷大）的线路不算可用：那是这一轮没测通、只是先留着上一轮延迟给界面看的，
+/// 挑它等于把连接切到一条刚才根本走不通的线路上。
 pub fn fastest_node(nodes: &[NodeLatency], allowed: Option<&[String]>) -> Option<String> {
     nodes
         .iter()
-        .filter(|node| node.avg.is_some())
+        .filter(|node| node.avg.is_some() && node.score.is_finite())
         .filter(|node| match allowed {
             Some(pool) => pool.contains(&node.name),
             None => true,

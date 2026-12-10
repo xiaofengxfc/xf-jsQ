@@ -4,11 +4,11 @@
 use xf_core::latency::BACKUP_TEST_URLS;
 use xf_core::session::{
     auto_round_plan, core_exit_action, fastest_node, full_test_not_before, game_line_unusable,
-    health_gap_is_wake, network_busy, pick_recovery_node, pick_switch_target, probe_urls,
-    should_abort_test_round, should_run_full_test, test_order, worth_switching, AutoRound,
-    CoreExitAction, DeadNodes, GameTraffic, GameWindow, HealthCounter, NodeLatency, RecoverAction,
-    RecoverReason, RecoveryState, SwitchGuard, SwitchHold, FULL_TEST_FLOOR_MS,
-    GAME_ACTIVE_BYTES_PER_SEC, NETWORK_BUSY_BYTES_PER_SEC, SWITCH_BACKOFF_MS,
+    health_gap_is_wake, merge_latency, merge_probe_failure, network_busy, pick_recovery_node,
+    pick_switch_target, probe_urls, should_abort_test_round, should_run_full_test, test_order,
+    worth_switching, AutoRound, CoreExitAction, DeadNodes, GameTraffic, GameWindow, HealthCounter,
+    NodeLatency, RecoverAction, RecoverReason, RecoveryState, SwitchGuard, SwitchHold,
+    FULL_TEST_FLOOR_MS, GAME_ACTIVE_BYTES_PER_SEC, NETWORK_BUSY_BYTES_PER_SEC, SWITCH_BACKOFF_MS,
     SWITCH_CONFIRM_GAP_MS, SWITCH_COOLDOWN_MS,
 };
 
@@ -248,6 +248,46 @@ fn no_healthy_alternative_means_no_switch() {
     let mut dead = DeadNodes::default();
     dead.mark("B", 0);
     assert_eq!(pick_switch_target(Some("A"), &nodes, None, &dead, 0), None);
+}
+
+/// 一轮没测通不能当线路死了：先把上一轮的数据留着（界面照它显示延迟），
+/// 但分数作废，让它不参与排序；连续两轮都没通才真的标成不可用。
+#[test]
+fn a_single_failed_round_keeps_the_line_but_disqualifies_it() {
+    let good = NodeLatency::sample("A", 80.0);
+    let once = merge_probe_failure(Some(&good), "A");
+    assert_eq!(once.avg, Some(80.0), "一次没测通先留着上一轮延迟给界面");
+    assert!(
+        !once.score.is_finite(),
+        "分数要作废，不能带着旧分数被选路挑中"
+    );
+    assert_eq!(once.fail_streak, 1);
+
+    let twice = merge_probe_failure(Some(&once), "A");
+    assert_eq!(twice.avg, None, "连续两轮都没通才判不可用");
+    assert_eq!(twice.fail_streak, 2);
+
+    // 从没测通过、又没测通的节点：没有旧数据可留，照实标成不可用。
+    let never = merge_probe_failure(None, "B");
+    assert_eq!(never.avg, None);
+}
+
+/// 刚没测通的线路不能当选"最快"，恢复一次就重新回到候选里。
+#[test]
+fn a_line_that_just_failed_is_not_a_candidate() {
+    let failed = merge_probe_failure(Some(&NodeLatency::sample("A", 40.0)), "A");
+    let healthy = NodeLatency::sample("B", 120.0);
+    let nodes = vec![failed, healthy.clone()];
+    assert_eq!(fastest_node(&nodes, None), Some("B".to_string()));
+
+    let recovered = merge_latency(Some(&nodes[0]), "A", 45.0);
+    assert_eq!(recovered.fail_streak, 0, "测通一次就把连续失败清零");
+    let nodes = vec![recovered, healthy];
+    assert_eq!(
+        fastest_node(&nodes, None),
+        Some("A".to_string()),
+        "恢复之后 A 比 B 快，应该重新排到最前"
+    );
 }
 
 #[test]
