@@ -1062,7 +1062,13 @@ object AppController {
             val pool = poolNodes()
             val remembered = selected?.takeIf { current -> pool.any { it.name == current } }
             // 没测速时 bestNode() 是空的，直接退回候选里的第一条，连接不该依赖测速结果。
-            selected = remembered ?: bestNode(pool) ?: pool.firstOrNull()?.name
+            // 没被手动锁定时先按已知延迟挑最快：记住的那条可能早就不是最快的一条，
+            // 用户看到的是"开了加速还落在一条慢线路上"。
+            selected = if (prefs.pinnedNode) {
+                remembered ?: bestNode(pool) ?: pool.firstOrNull()?.name
+            } else {
+                bestNode(pool) ?: remembered ?: pool.firstOrNull()?.name
+            }
             if (selected.isNullOrBlank()) throw IllegalStateException("没有可用节点，请先导入订阅")
             // mihomo 只负责本地 SOCKS/HTTP 代理；TUN 转发交给 tun2socks。
             val config = MihomoConfig.build(

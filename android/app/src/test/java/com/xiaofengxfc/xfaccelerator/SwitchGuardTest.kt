@@ -46,6 +46,22 @@ class SwitchGuardTest {
     }
 
     @Test
+    fun theConfirmationSurvivesTheFastestLineChangingItsName() {
+        // 两条候选只差几毫秒、每隔一轮轮流当第一（同机场的节点非常常见）：
+        // 确认的是"当前线路被明显更快的线路压过"，不能因为候选改名就从头再数，
+        // 否则永远凑不满两轮，自动选路一次也不会换到更快的线路上。
+        val guard = SwitchGuard()
+        assertEquals(
+            SwitchGuard.Hold.UNCONFIRMED,
+            guard.decide("A", 200, "B", 62, GameWindow.IDLE, minute)
+        )
+        assertNull(
+            "最快的那条换了个名字，但当前线路确实一直输，该换就换",
+            guard.decide("A", 200, "C", 60, GameWindow.IDLE, minute + SwitchGuard.CONFIRM_GAP_MS)
+        )
+    }
+
+    @Test
     fun aSwitchStartsACooldown() {
         val guard = SwitchGuard()
         var now = minute

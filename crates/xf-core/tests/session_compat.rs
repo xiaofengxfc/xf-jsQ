@@ -452,6 +452,33 @@ fn a_clearly_faster_line_needs_a_second_round_before_it_steals_the_line() {
 }
 
 #[test]
+fn the_confirmation_survives_the_fastest_line_changing_its_name() {
+    // 两条候选只差几毫秒、每隔一轮轮流当第一（订阅里同机场的节点非常常见）：
+    // 确认的是"当前线路被明显更快的线路压过"，不能因为候选改名就从头再数，
+    // 否则永远凑不满两轮，自动选路一次也不会换到更快的线路上。
+    let mut guard = SwitchGuard::default();
+    assert_eq!(
+        guard.decide(
+            Some(("A", Some(200.0))),
+            ("B", 62.0),
+            GameWindow::Idle,
+            MINUTE
+        ),
+        Err(SwitchHold::Unconfirmed)
+    );
+    assert_eq!(
+        guard.decide(
+            Some(("A", Some(200.0))),
+            ("C", 60.0),
+            GameWindow::Idle,
+            MINUTE + SWITCH_CONFIRM_GAP_MS
+        ),
+        Ok(()),
+        "最快的那条换了个名字，但当前线路确实一直输，该换就换"
+    );
+}
+
+#[test]
 fn a_switch_resets_the_confirmation_and_starts_a_cooldown() {
     let mut guard = SwitchGuard::default();
     let start = MINUTE;

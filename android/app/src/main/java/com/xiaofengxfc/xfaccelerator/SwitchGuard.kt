@@ -84,7 +84,7 @@ class SwitchGuard(
         GAME_ACTIVE("对局进行中，保持当前线路"),
     }
 
-    private class Candidate(val name: String, var rounds: Int, var lastAt: Long)
+    private class Candidate(var name: String, var rounds: Int, var lastAt: Long)
 
     private var lastSwitchAt = 0L
 
@@ -169,15 +169,23 @@ class SwitchGuard(
         return null
     }
 
-    /** 记一轮"这个候选明显更快"，返回它已经连续确认了多少轮。 */
+    /**
+     * 记一轮"当前线路被明显更快的线路压过"，返回已经连续确认了多少轮。
+     *
+     * 确认的是"当前线路确实该换"，不是"某一个节点名连续赢两轮"。两条只差几毫秒的
+     * 候选每隔一轮轮流当第一时，按名字清零等于永远凑不满两轮——用户看到的是
+     * 「明明有快一倍的节点，自动选路一次也没换过去」。换线目标始终是当轮最快的那条，
+     * 所以候选改名不影响这条证据；防止来回横跳仍然靠冷却与回头门槛。
+     */
     private fun confirmRounds(name: String, now: Long): Int {
         val current = candidate
-        if (current != null && current.name == name) {
+        if (current != null) {
             // 同一次测速里的多次选路（每批一次、轮次结束一次）不算两轮。
             if (now - current.lastAt >= confirmGapMs) {
                 current.rounds += 1
                 current.lastAt = now
             }
+            current.name = name
             return current.rounds
         }
         candidate = Candidate(name, 1, now)
@@ -208,7 +216,7 @@ class SwitchGuard(
         /** 同一个候选两次确认之间至少隔这么久。 */
         const val CONFIRM_GAP_MS = 45_000L
 
-        /** 同一个候选要确认的轮数。 */
+        /** "当前线路被明显更快的线路压过"要确认的轮数。 */
         const val CONFIRM_ROUNDS = 2
 
         /** 刚被换走的线路在这段时间内回头要更难。 */

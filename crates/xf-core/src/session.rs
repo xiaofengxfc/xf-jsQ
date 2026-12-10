@@ -556,7 +556,7 @@ pub const SWITCH_COOLDOWN_MS: i64 = 90_000;
 /// 同一个候选线路两次确认之间至少隔这么久。一轮测速里首批选路、补测重选、轮次结束
 /// 都会调一次选路；不拉开间隔的话，同一次抖动会被当成"连续两轮确认"。
 pub const SWITCH_CONFIRM_GAP_MS: i64 = 45_000;
-/// 同一个候选线路要确认的轮数：单轮测速的偶发抢先不算数。
+/// "当前线路被明显更快的线路压过"要确认的轮数：单轮测速的偶发抢先不算数。
 pub const SWITCH_CONFIRM_ROUNDS: u32 = 2;
 /// 刚被换走的线路在这段时间内回头要更难：A→B→A 来回跳，游戏里就是连着掉两次。
 pub const SWITCH_BACKOFF_MS: i64 = 600_000;
@@ -762,19 +762,25 @@ impl SwitchGuard {
         Ok(())
     }
 
-    /// 记一轮"这个候选明显更快"，返回它已经连续确认了多少轮。
+    /// 记一轮"当前线路被明显更快的线路压过"，返回已经连续确认了多少轮。
+    ///
+    /// 确认的是"当前线路确实该换"，不是"某一个节点名连续赢两轮"。两条只差几毫秒的
+    /// 候选每隔一轮轮流当第一时，按名字清零等于永远凑不满两轮——用户看到的是
+    /// 「明明有快一倍的节点，自动选路一次也没换过去」。换线目标始终是当轮最快的那条，
+    /// 所以候选改名不影响这条证据；防止来回横跳仍然靠冷却与回头门槛。
     fn candidate_rounds(&mut self, name: &str, now: i64) -> u32 {
         match &mut self.candidate {
-            Some(candidate) if candidate.name == name => {
+            Some(candidate) => {
                 // 同一次测速里的多次选路（首批、补测、轮次结束）不算两轮。
                 if now - candidate.last_at >= SWITCH_CONFIRM_GAP_MS {
                     candidate.rounds += 1;
                     candidate.last_at = now;
                 }
+                candidate.name = name.to_string();
                 candidate.rounds
             }
-            other => {
-                *other = Some(SwitchCandidate {
+            None => {
+                self.candidate = Some(SwitchCandidate {
                     name: name.to_string(),
                     rounds: 1,
                     last_at: now,

@@ -937,26 +937,32 @@ impl Engine {
         Ok(())
     }
 
-    /// 建连时该用哪条线路：记住的那条（且仍在本区内、最近没被判失效）→ 区内最快的 → 区服第一条。
+    /// 建连时该用哪条线路：区内最快的（用户没锁定时）→ 记住的那条 → 区服第一条。
+    ///
+    /// 先挑最快、而不是先挑"上次记住的那条"：记住的线路可能早就掉到 200ms 了，
+    /// 用户开加速看到的就是"明明列表里有 30ms 的节点，却落在慢线路上"。
+    /// 手动锁定过的线路（`pinned_node`）仍然优先：那是用户特意挑的。
     ///
     /// 「最近失效」必须跳过：自愈重连时如果继续选回刚判死的线路，只会把恢复次数耗光，
     /// 用户看到的是"一直在自动恢复，最后放弃"。
     fn initial_node(&self, target: &AccelTarget) -> Option<String> {
         let pool = target.region_pool();
         let now = now_ms();
+        if !self.settings.pinned_node {
+            let usable: Vec<NodeLatency> = self
+                .latencies
+                .iter()
+                .filter(|row| !self.dead.is_dead(&row.name, now))
+                .cloned()
+                .collect();
+            if let Some(best) = xf_core::session::fastest_node(&usable, pool.as_deref()) {
+                return Some(best);
+            }
+        }
         if let Some(name) = self.selected.clone() {
             if node_allowed(&name, pool.as_deref(), &self.nodes) && !self.dead.is_dead(&name, now) {
                 return Some(name);
             }
-        }
-        let usable: Vec<NodeLatency> = self
-            .latencies
-            .iter()
-            .filter(|row| !self.dead.is_dead(&row.name, now))
-            .cloned()
-            .collect();
-        if let Some(best) = xf_core::session::fastest_node(&usable, pool.as_deref()) {
-            return Some(best);
         }
         if let Some(names) = pool {
             return names
@@ -1839,6 +1845,12 @@ impl Engine {
                 if now - self.last_probe_at >= probe_interval {
                     self.last_probe_at = now;
                     self.probe_current().await;
+                    // 轻量轮也要重新评估换线：这一轮已经拿到"当前线路 vs 两条候选"
+                    // 同一时刻的对照，却要等到 5 分钟一批的后台测速才判一次的话，
+                    // 用户看到的就是"开着加速一直不换到延迟更低的节点"。
+                    if let Err(error) = self.auto_pick_if_worth(true).await {
+                        self.push_log("warn", &format!("自动选路失败: {error}"));
+                    }
                     self.try_pending_switch(now).await;
                     return "probe";
                 }
@@ -2424,12 +2436,25 @@ mod tests {
         assert_eq!(engine.initial_node(&target).as_deref(), Some("日本 02"));
     }
 
-    /// 记住的线路仍在区内时优先用它：用户上次挑的线路不该被"最快"顶掉。
+    /// 没被手动锁定时建连要用已知最快的一条：记住的线路可能早就掉到 200ms 了，
+    /// 先挑它再等两轮确认，用户看到的就是"开加速还落在一条慢线路上"。
     #[test]
-    fn connect_keeps_the_remembered_node_inside_the_pool() {
+    fn connect_picks_the_known_fastest_node_when_not_pinned() {
         let mut engine = engine_with_nodes(&["香港 01", "日本 02"]);
         engine.latencies = vec![latency("香港 01", 200.0), latency("日本 02", 20.0)];
         engine.selected = Some("香港 01".to_string());
+        engine.settings.pinned_node = false;
+        let target = game_target(vec!["香港 01".to_string(), "日本 02".to_string()]);
+        assert_eq!(engine.initial_node(&target).as_deref(), Some("日本 02"));
+    }
+
+    /// 用户手动锁定过的线路仍然优先：那是他自己挑的，不该被"最快"顶掉。
+    #[test]
+    fn connect_keeps_the_pinned_node_inside_the_pool() {
+        let mut engine = engine_with_nodes(&["香港 01", "日本 02"]);
+        engine.latencies = vec![latency("香港 01", 200.0), latency("日本 02", 20.0)];
+        engine.selected = Some("香港 01".to_string());
+        engine.settings.pinned_node = true;
         let target = game_target(vec!["香港 01".to_string(), "日本 02".to_string()]);
         assert_eq!(engine.initial_node(&target).as_deref(), Some("香港 01"));
     }
