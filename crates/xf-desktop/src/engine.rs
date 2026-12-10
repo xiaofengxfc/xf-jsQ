@@ -466,7 +466,8 @@ fn spawn_probe(
 /// 现在改成滚动推进，慢的那条只占自己那一个并发位，其余位置照常往前测。
 ///
 /// 传了 `shared` 就每测完一个节点就把进度往前推一格：界面上的「测速中 12/178」
-/// 和进度条靠它，全测完才更新等于整轮都停在 0/178。
+/// 和进度条靠它，全测完才更新等于整轮都停在 0/178。轻量轮的探测也传它（只为了
+/// 响应「停止加速」的取消），但那时候没有轮次在跑，计数不会被推。
 async fn measure_batch(
     client: &CoreClient,
     url: &str,
@@ -479,6 +480,12 @@ async fn measure_batch(
     let cancelled = || {
         shared
             .map(|status| status.test_cancelled())
+            .unwrap_or(false)
+    };
+    // 有轮次在跑才推计数：轻量轮借用同一个入口，不该把「测速中 3/3」写到界面上。
+    let counting = || {
+        shared
+            .map(|status| status.test_running.load(Ordering::SeqCst))
             .unwrap_or(false)
     };
     if names.is_empty() || cancelled() {
@@ -494,9 +501,11 @@ async fn measure_batch(
     while let Some(joined) = tasks.join_next().await {
         if let Ok(item) = joined {
             if let Some(shared) = shared {
-                shared.tested.fetch_add(1, Ordering::SeqCst);
-                if item.avg.is_some() {
-                    shared.alive.fetch_add(1, Ordering::SeqCst);
+                if counting() {
+                    shared.tested.fetch_add(1, Ordering::SeqCst);
+                    if item.avg.is_some() {
+                        shared.alive.fetch_add(1, Ordering::SeqCst);
+                    }
                 }
             }
             results.push(item);
@@ -2003,7 +2012,17 @@ impl Engine {
             }
         }
         let targets = probe_urls(&self.settings.test_url, &BACKUP_TEST_URLS);
-        let results = measure_batch(&client, &targets[0], &names, 5000, None, &targets[1..]).await;
+        // 探测要能被「停止加速」打断：三条候选最长各要串三个目标，不响应取消的话
+        // 断开任务得等信息探完才拿得到引擎锁，用户看到的是"点了停止没反应"。
+        let results = measure_batch(
+            &client,
+            &targets[0],
+            &names,
+            5000,
+            Some(self.shared.as_ref()),
+            &targets[1..],
+        )
+        .await;
         let mut current: Option<NodeLatency> = None;
         for item in results {
             if item.name == name {
