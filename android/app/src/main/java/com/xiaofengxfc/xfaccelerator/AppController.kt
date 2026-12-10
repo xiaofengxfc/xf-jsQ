@@ -32,9 +32,6 @@ object AppController {
     /** 节点名 → 连续几轮没测通。一次失败不算不可用，连续两轮才翻成不可用。 */
     private val failStreaks = ConcurrentHashMap<String, Int>()
 
-    /** 连续多少轮没测通才把节点判成不可用。 */
-    private const val FAIL_CONFIRM_ROUNDS = 2
-
     /**
      * 后台一轮测速的规模。只测这么多条（当前线路 + 没测过的 + 历史最优 + 轮转补足），
      * 而不是把 178 个节点全扫一遍：绝大多数探测只是在重新确认"这条已知很慢"。
@@ -429,7 +426,12 @@ object AppController {
 
     fun bestNode(pool: List<ProxyNode> = nodes): String? {
         return pool
-            .mapNotNull { node -> latencies[node.name]?.takeIf { it.avg > 0 }?.let { node.name to it.score } }
+            // 分数作废（无穷大）的线路不算可用：那是这一轮没测通、只留着上一轮延迟给界面看的，
+            // 选它等于把连接切到一条刚才根本走不通的线路上。
+            .mapNotNull { node ->
+                latencies[node.name]?.takeIf { it.avg > 0 && it.score.isFinite() }
+                    ?.let { node.name to it.score }
+            }
             .minByOrNull { it.second }
             ?.first
     }
@@ -625,10 +627,12 @@ object AppController {
                 log("本轮 " + total + " 个节点全部没测通，按测速目标不可达处理，保留上一轮结果", "error")
             } else {
                 for (name in failedNames) {
-                    // 一次没测通不算不可用：上一轮还能用的节点先留着，连续两轮都失败才翻成不可用。
+                    // 一次没测通不算不可用：延迟留着给界面显示，只把分数作废——分数是选路的
+                    // 唯一依据，留着旧分数会让自动选路把连接切到一条刚才根本走不通的线路上。
                     val streak = (failStreaks[name] ?: 0) + 1
                     failStreaks[name] = streak
-                    if (streak >= FAIL_CONFIRM_ROUNDS || latencies[name] == null) latencies.remove(name)
+                    val settled = Latency.settleFailure(latencies[name], streak)
+                    if (settled == null) latencies.remove(name) else latencies[name] = settled
                 }
             }
             applyAutoSelection()
@@ -662,7 +666,12 @@ object AppController {
         val bestLatency = latencies[best] ?: return
         // 稳定策略按综合分比（抖动与丢包也算进去）；日志里仍然显示真实延迟。
         val bestScore = bestLatency.score.roundToInt()
-        val currentScore = selected?.let { latencies[it]?.score?.roundToInt() }
+        // 当前线路上一轮没测通时分数会被作废（它不再当候选），但延迟还在：比较用还原出来的
+        // 分数，别让无穷大把"没测通一轮"算成"这条线路已经烂透了"，那等于一次抖动就换线。
+        val currentScore = selected?.let { latencies[it] }?.let { record ->
+            (if (record.score.isFinite()) record.score else Latency.scoreOf(record.avg, record.jitter, record.loss))
+                .roundToInt()
+        }
         // 未连接时也走同一套稳定策略：影子采样每轮都会刷新候选，只比幅度的话
         // 几条相差不多的线路会一分钟换一个偏好（日志里就是来回跳）。
         val window = gameWindow()
@@ -838,62 +847,65 @@ object AppController {
         return list.sortedWith(knownFirst)
     }
 
-    /** 轻量轮：重测当前线路，顺手刷新最优候选，再决定是否切换。 */
+    /**
+     * 轻量轮：当前线路 + 两条最优候选，同一批并发探测。
+     *
+     * 以前先探当前线路、成功后再串行探候选：一拍里要串两个超时，候选拿到的还是几秒后的
+     * 延迟，"当前 vs 候选"根本不在同一时刻。三条一起提交，耗时等于最慢的那一条，
+     * 结果落在同一个时间点上。当前线路连续探测失败的重建交给心跳。
+     */
     private fun probeCurrentNode() {
         val candidates = poolNodes()
         val name = selected?.takeIf { current -> candidates.any { it.name == current } }
             ?: bestNode(candidates)
             ?: candidates.firstOrNull()?.name
             ?: return
-        try {
-            val delay = probeDelay(name, 5000)
-            latencies[name] = Latency.merge(latencies[name], delay)
-            testedNodes.add(name)
-            lastTestAt = System.currentTimeMillis()
-        } catch (_: Exception) {
+        val results = probeNodes((listOf(name) + candidateNames(2)).distinct())
+        val delay = results[name]
+        if (delay == null) {
             // 探测失败不改旧数据，下一轮再试。
             return
         }
-        probeCandidateNodes()
+        latencies[name] = Latency.merge(latencies[name], delay)
+        testedNodes.add(name)
+        lastTestAt = System.currentTimeMillis()
+        for ((other, value) in results) {
+            if (other == name) continue
+            if (value == null) {
+                // 候选一次没测通不改旧数据：连续确认交给整轮测速里的 failStreak 结算。
+                failStreaks[other] = (failStreaks[other] ?: 0) + 1
+            } else {
+                latencies[other] = Latency.merge(latencies[other], value)
+                testedNodes.add(other)
+            }
+        }
         applyAutoSelection()
     }
 
     /**
-     * 影子采样：轻量轮除了当前线路，再顺手探一两条最优候选。
+     * 区内（没有区服约束时是全表）分数最低的几条候选，给轻量轮做同一时刻的对照。
      *
-     * 以前换线判断拿的是候选几分钟前的旧延迟，和当前线路的实时值根本不是同一时刻：
-     * 真快了 50ms 的候选被旧数据拖住，已经变慢的候选又靠旧数据排在前面。
-     * 多两次探测的代价，换的是"当前 vs 候选"同一时刻的对照。
+     * 分数作废的线路排在最后但不当场丢掉：轻量轮顺手再探一次，正是它们重新回到候选的
+     * 路径（否则要等下一轮批次测速的游标轮转才轮得到）。
      */
-    internal fun probeCandidateNodes(limit: Int = 2): List<String> {
+    private fun candidateNames(limit: Int = 2): List<String> {
         if (limit <= 0) return emptyList()
         val poolNames = poolNodes().map { it.name }.toHashSet()
-        val candidates = latencies.entries
+        return latencies.entries
             .filter { it.key != selected && it.key in poolNames }
             .sortedBy { it.value.score }
             .take(limit)
             .map { it.key }
-        if (candidates.isEmpty()) return emptyList()
-        val tasks = candidates.map { name ->
+    }
+
+    /** 一批节点并发探测：返回 名字 → 延迟（没测通的记 null）。 */
+    private fun probeNodes(names: List<String>, timeoutMs: Int = 5000): Map<String, Int?> {
+        val tasks = names.map { name ->
             name to executor.submit(
-                java.util.concurrent.Callable { runCatching { probeDelay(name, 4000) }.getOrNull() }
+                java.util.concurrent.Callable { runCatching { probeDelay(name, timeoutMs) }.getOrNull() }
             )
         }
-        for ((name, task) in tasks) {
-            val delay = try {
-                task.get()
-            } catch (_: Exception) {
-                null
-            }
-            if (delay != null) {
-                latencies[name] = Latency.merge(latencies[name], delay)
-                testedNodes.add(name)
-            } else {
-                // 候选一次没测通不改旧数据：连续确认交给整轮测速里的 failStreak 结算。
-                failStreaks[name] = (failStreaks[name] ?: 0) + 1
-            }
-        }
-        return candidates
+        return tasks.associate { (name, task) -> name to runCatching { task.get() }.getOrNull() }
     }
 
     /**

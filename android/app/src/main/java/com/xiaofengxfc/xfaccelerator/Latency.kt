@@ -38,6 +38,22 @@ object Latency {
     /** 综合分：延迟 + 抖动 + 丢包。测速统计与单次探测都走这里，免得两处各算一套。 */
     fun scoreOf(avg: Int, jitter: Int, loss: Double): Double = avg + jitter * 1.5 + loss * 800.0
 
+    /** 连续这么多轮都没测通才判线路不可用：一次超时说明不了什么。 */
+    const val FAIL_CONFIRM_ROUNDS = 2
+
+    /**
+     * 一轮没测通之后的结算：null 表示照实标成不可用，否则返回"延迟留着、分数作废"的记录。
+     *
+     * 界面上不可用是靠记录不存在表达的，所以还没到确认轮数时必须把记录留着（延迟照常显示）；
+     * 但分数是选路的唯一依据，留着旧分数会让自动选路把连接切到一条刚才根本走不通的线路
+     * 上——那正是"线路自己乱跳"的来源。
+     */
+    fun settleFailure(prior: NodeLatency?, streak: Int): NodeLatency? = when {
+        prior == null -> null
+        streak >= FAIL_CONFIRM_ROUNDS -> null
+        else -> prior.copy(score = Double.POSITIVE_INFINITY)
+    }
+
     /**
      * 把一次成功探测并进已有统计（心跳、影子采样都走这里）。
      *

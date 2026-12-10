@@ -97,4 +97,31 @@ class LatencyTest {
         }
         assertEquals("轮转要把整张表都覆盖到", 100, seen.size)
     }
+
+    /** 一轮没测通不能当线路死了：延迟留着给界面，但分数作废，选路不能再挑它。 */
+    @Test
+    fun aSingleFailedRoundKeepsTheLatencyButVoidsTheScore() {
+        val measured = Latency.merge(null, 80)
+        val settled = Latency.settleFailure(measured, 1)!!
+        assertEquals("延迟要留着，界面照常显示", 80, settled.avg)
+        assertFalse("分数作废，不能再被自动选路挑中", settled.score.isFinite())
+        assertTrue(settled.score > settled.avg)
+    }
+
+    /** 连续两轮都没通才照实标成不可用；从没测通过的节点第一次失败就直接结算掉。 */
+    @Test
+    fun onlyTheSecondConsecutiveFailureMarksTheLineUnusable() {
+        val measured = Latency.merge(null, 80)
+        assertEquals(null, Latency.settleFailure(measured, Latency.FAIL_CONFIRM_ROUNDS))
+        assertEquals("没有旧数据可留时照实标不可用", null, Latency.settleFailure(null, 1))
+    }
+
+    /** 分数作废以后又测通了：统计照常合并，分数回到有限值，重新回到候选里。 */
+    @Test
+    fun aVoidedLineComesBackAfterOneGoodProbe() {
+        val voided = Latency.settleFailure(Latency.merge(null, 80), 1)!!
+        val recovered = Latency.merge(voided, 70)
+        assertTrue(recovered.score.isFinite())
+        assertTrue("复位后要按新样本重新排", recovered.avg in 71..80)
+    }
 }
