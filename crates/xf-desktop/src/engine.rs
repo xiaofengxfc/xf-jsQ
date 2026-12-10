@@ -27,7 +27,13 @@ use xf_win::ports::{pick_free_port, pick_free_udp_port};
 
 use tokio::task::JoinSet;
 
-const MEASURE_CONCURRENCY: usize = 8;
+/// 并发探测数：全表测速的耗时几乎就是 节点数 ÷ 并发数 × 单节点往返。
+///
+/// 手机端同一个内核一直是 16 个（AppController 的线程池），电脑端原来只有 8 个。
+/// 同一份 132 节点订阅交替各跑三轮：8 个并发 73–83 秒，16 个并发 48–58 秒，
+/// 全表快约三成，可用节点数没有差别（128–130/132 都一样）。游戏内的批次只有 8 条，
+/// 本来就小于这个数，不会因此给对局多开连接。
+const MEASURE_CONCURRENCY: usize = 16;
 const MEASURE_TIMEOUT_MS: u64 = 5000;
 const READY_TIMEOUT: Duration = Duration::from_secs(20);
 /// 首批先测这么多条「上次测出延迟最快的」线路：测完这批就选线连上，
