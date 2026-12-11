@@ -78,18 +78,6 @@ Section "主程序" SecMain
   ; 让打包当场报错，比把坏包发给用户强。
   File "${ROOT}\core\wintun.dll"
 
-  ; 游戏清单与图标资源。
-  SetOutPath "$INSTDIR\shared"
-  File "${ROOT}\shared\games-catalog.json"
-  SetOutPath "$INSTDIR\public"
-  File /nonfatal "${ROOT}\public\icon-192.png"
-  File /nonfatal "${ROOT}\public\icon-512.png"
-  File /nonfatal "${ROOT}\public\icon.svg"
-  ; 游戏库封面：程序按清单里的 icon 字段在 <exe目录>\public\game-covers 下找。
-  ; 少了这一层，装完的客户端游戏库就只有首字母色块。
-  SetOutPath "$INSTDIR\public\game-covers"
-  File /nonfatal "${ROOT}\public\game-covers\*.*"
-
   WriteRegStr HKCU "Software\XFAccelerator" "InstallDir" "$INSTDIR"
   ; 任务栏/通知归属要和程序里 SetCurrentProcessExplicitAppUserModelID 一致。
   WriteRegStr HKCU "Software\Classes\AppUserModelId\${APP_ID}" "DisplayName" "${APP_NAME}"

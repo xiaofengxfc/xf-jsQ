@@ -1,9 +1,9 @@
 {
   "name": "xf-accelerator",
-  "version": "0.8.7",
+  "version": "0.8.8",
   "private": true,
   "type": "module",
-  "description": "基于 mihomo 内核的节点游戏加速器：游戏库、自动路径检测、自动测速选优",
+  "description": "基于 mihomo 内核的节点代理客户端：全局/规则代理、订阅导入、自动测速选优",
   "author": "xiaofengxfc",
   "main": "electron/main.mjs",
   "scripts": {
