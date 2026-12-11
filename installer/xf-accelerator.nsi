@@ -78,6 +78,11 @@ Section "主程序" SecMain
   ; 让打包当场报错，比把坏包发给用户强。
   File "${ROOT}\core\wintun.dll"
 
+  ; 0.8.7 及更早版本还带游戏清单与封面，现在已经没有代码读它们：
+  ; 升级时不删掉，这 6 MB 会一直留在安装目录里。
+  RMDir /r "$INSTDIR\public"
+  RMDir /r "$INSTDIR\shared"
+
   WriteRegStr HKCU "Software\XFAccelerator" "InstallDir" "$INSTDIR"
   ; 任务栏/通知归属要和程序里 SetCurrentProcessExplicitAppUserModelID 一致。
   WriteRegStr HKCU "Software\Classes\AppUserModelId\${APP_ID}" "DisplayName" "${APP_NAME}"
