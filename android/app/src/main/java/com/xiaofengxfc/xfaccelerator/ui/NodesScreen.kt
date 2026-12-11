@@ -36,9 +36,7 @@ fun NodesScreen(state: XfUiState) {
     var query by remember { mutableStateOf("") }
     val keyword = query.trim().lowercase()
     val nodes = snapshot?.nodes.orEmpty().filter {
-        keyword.isEmpty() ||
-            it.name.lowercase().contains(keyword) ||
-            state.regionName(it.region).contains(keyword)
+        keyword.isEmpty() || it.name.lowercase().contains(keyword)
     }
     val testing = snapshot?.testRunning == true
 
@@ -60,7 +58,7 @@ fun NodesScreen(state: XfUiState) {
                 OutlinedTextField(
                     value = query,
                     onValueChange = { query = it },
-                    placeholder = { Text("搜索节点 / 区域") },
+                    placeholder = { Text("搜索节点") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -139,9 +137,8 @@ fun NodesScreen(state: XfUiState) {
                             overflow = TextOverflow.Ellipsis,
                         )
                         Spacer(Modifier.height(2.dp))
-                        val region = state.regionName(node.region)
                         Text(
-                            "${if (region.isEmpty()) "未知区域" else region} · ${node.type} · ${node.server}",
+                            "${node.type} · ${node.server}",
                             style = MaterialTheme.typography.labelSmall,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,

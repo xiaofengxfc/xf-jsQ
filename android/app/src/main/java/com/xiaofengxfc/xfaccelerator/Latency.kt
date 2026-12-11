@@ -7,7 +7,7 @@ import kotlin.math.roundToInt
  * 一条线路的测速记录。
  *
  * 除了平均延迟还要留着抖动与丢包：只按平均值排序会偏爱"偶尔很快、经常抽"的线路，
- * 游戏里就是延迟忽高忽低。`score` 是三者合成的结果，选路一律按它排。
+ * 用户感受到的就是延迟忽高忽低。`score` 是三者合成的结果，选路一律按它排。
  */
 data class NodeLatency(
     val avg: Int,

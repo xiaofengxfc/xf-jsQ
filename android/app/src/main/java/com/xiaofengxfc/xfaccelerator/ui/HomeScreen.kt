@@ -34,7 +34,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 
 @Composable
-fun HomeScreen(state: XfUiState, onGoGames: () -> Unit) {
+fun HomeScreen(state: XfUiState) {
     val snapshot = state.snapshot
     val connected = snapshot?.connected ?: false
     val connecting = snapshot?.connecting ?: false
@@ -206,31 +206,6 @@ fun HomeScreen(state: XfUiState, onGoGames: () -> Unit) {
                     SectionTitle("先导入订阅")
                     Spacer(Modifier.height(4.dp))
                     Hint("订阅里带着节点列表；导入一次之后会自动后台测速选路。")
-                }
-            }
-        } else {
-            item {
-                SectionCard(padding = 14.dp) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) {
-                            Text("要只加速一款游戏？", style = MaterialTheme.typography.titleMedium)
-                            Spacer(Modifier.height(2.dp))
-                            Hint("游戏页可以按区服单独加速并直接打开游戏。")
-                        }
-                        Surface(
-                            modifier = Modifier.clickable { onGoGames() },
-                            color = SurfaceSoft,
-                            shape = RoundedCornerShape(10.dp),
-                            border = BorderStroke(1.dp, Border),
-                        ) {
-                            Text(
-                                "去游戏页",
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                                style = MaterialTheme.typography.labelMedium,
-                                color = TextMain,
-                            )
-                        }
-                    }
                 }
             }
         }

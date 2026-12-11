@@ -1,61 +1,12 @@
 package com.xiaofengxfc.xfaccelerator
 
 /**
- * 此刻能不能安全换线。
- *
- * 实测（mihomo 1.19.34，长连接中途 `PUT /proxies/GAME`）：换组不会拆掉已经建立的连接，
- * 旧连接继续走老线路，只有新连接走新线路。所以游戏里的风险不是"换线拆了正在跑的对局"，
- * 而是"游戏新开的会话换了出口 IP，服务端认不出这是同一个人"。
- * 判定因此看 GAME 分组上此刻有没有对局流量，而不是"游戏进程在不在"。
- *
- * 与电脑端 xf-core 的 `GameWindow` 同源。
- */
-enum class GameWindow(val label: String) {
-    /** 没有游戏流量：换线不影响任何在跑的会话。 */
-    IDLE("游戏空闲"),
-
-    /** 有游戏连接，但只有心跳级流量（大厅/排队/加载）：换线风险低。 */
-    LIGHT("游戏低流量"),
-
-    /** 对局流量正在跑：换线会让新会话换出口 IP，游戏可能判掉线。 */
-    ACTIVE("对局进行中");
-
-    val isActive: Boolean get() = this == ACTIVE
-
-    companion object {
-        /**
-         * 走 GAME 分组的流量达到这个速率，就按"对局中"处理。
-         *
-         * 门槛刻意压得极低，只用来区分"在对局里交换数据"和"完全没有交换"：
-         * 在线对局是"小包高频"，位置同步加语音也就几 KB/s；而高延迟线路上单条 TCP
-         * 在 700ms 采样窗口里也就能挪几百字节（实测 3.6 秒 RTT 满速下载只到 1～3KB/s）。
-         * 大厅/加载页要么完全没包（IDLE），要么是 CDN 大包的突发（会判成 ACTIVE，宁可保守）。
-         */
-        const val ACTIVE_BYTES_PER_SEC = 512L
-
-        /** 读不到流量数据（内核接口失败）按最保守的算：宁可这轮不换，也不赌一次掉线。 */
-        fun fromTraffic(traffic: GameTraffic?): GameWindow = when {
-            traffic == null -> ACTIVE
-            traffic.connections == 0 -> IDLE
-            traffic.bytesPerSec >= ACTIVE_BYTES_PER_SEC -> ACTIVE
-            else -> LIGHT
-        }
-    }
-}
-
-/** GAME 分组上的游戏流量画像：连接数 + 收发速率。 */
-data class GameTraffic(val connections: Int, val bytesPerSec: Long)
-
-/**
  * 自动换线的稳定策略：领先门槛、连续确认、换线冷却、回头门槛。
  *
- * 自动换线拆掉的是一条正在跑的对局——游戏里就是一次掉线，所以判定要比"谁更快"严格：
- * 领先幅度够 20ms 且 20% 才值得考虑，还要连续两轮确认（同一次测速里的多批选路不算两轮），
+ * 自动换线会把之后新建的连接切到新线路（内核换组不拆已建立的连接），
+ * 所以判定要比"谁更快"严格：领先幅度够 20ms 且 20% 才值得考虑，
+ * 还要连续两轮确认（同一次测速里的多批选路不算两轮），
  * 换过线之后有 90 秒冷却，刚换走的线路十分钟内回头要 1.5 倍门槛，避免 A→B→A 来回跳。
- *
- * 游戏期间不再"一律不动"：手机端拿不到前台游戏的进程状态，但 GAME 分组上有没有对局流量
- * 是内核直接给的（见 [GameWindow]）。大厅/排队/对局结束这些窗口照常换线，
- * 只有对局流量正在跑时才保持，等下一个窗口。
  *
  * 规则与电脑端 xf-core 的 `SwitchGuard` 同源。
  */
@@ -79,9 +30,6 @@ class SwitchGuard(
 
         /** 同一个候选还没被连续确认。 */
         UNCONFIRMED("候选线路还需要再确认一轮"),
-
-        /** 对局流量正在跑，当前线路还能用：等一个没有对局流量的窗口再换。 */
-        GAME_ACTIVE("对局进行中，保持当前线路"),
     }
 
     private class Candidate(var name: String, var rounds: Int, var lastAt: Long)
@@ -132,9 +80,6 @@ class SwitchGuard(
      *
      * 当前线路没有可用延迟（没测过/探测失败）时属于"救"而不是"优化"，
      * 不受冷却与确认限制——否则会把用户困在一条死线路上。
-     *
-     * `window` 是此刻的游戏流量窗口：对局流量正在跑时不为速度换线，
-     * 除非当前线路已经烂到不能玩（不换也是掉线）。
      */
     @Synchronized
     fun decide(
@@ -142,7 +87,6 @@ class SwitchGuard(
         currentAvg: Int?,
         bestName: String,
         bestAvg: Int,
-        window: GameWindow,
         now: Long,
     ): Hold? {
         if (currentName == null) {
@@ -164,7 +108,6 @@ class SwitchGuard(
             return Hold.NOT_WORTH
         }
         if (confirmRounds(bestName, now) < CONFIRM_ROUNDS) return Hold.UNCONFIRMED
-        if (window.isActive && !lineUnusable(currentAvg, bestAvg)) return Hold.GAME_ACTIVE
         if (lastSwitchAt > 0 && now - lastSwitchAt < COOLDOWN_MS) return Hold.COOLING_DOWN
         return null
     }
@@ -197,10 +140,6 @@ class SwitchGuard(
         return now - at <= BACKOFF_MS
     }
 
-    /** 游戏里当前线路是不是已经烂到"不换也是掉线"：只有这时才值得在对局中换线。 */
-    private fun lineUnusable(currentAvg: Int, bestAvg: Int): Boolean =
-        currentAvg > GAME_HOLD_SLOW_MS && currentAvg >= bestAvg * GAME_HOLD_SLOW_FACTOR
-
     private fun prune(now: Long) {
         left.entries.removeAll { now - it.value > BACKOFF_MS }
     }
@@ -224,11 +163,5 @@ class SwitchGuard(
 
         /** 回头门槛的放大倍数（领先幅度与领先比例一起放大）。 */
         const val BACKOFF_FACTOR = 1.5
-
-        /** 游戏里当前线路慢到这个绝对值以上…… */
-        const val GAME_HOLD_SLOW_MS = 300
-
-        /** ……并且比候选慢这么多倍，才算"确实不能玩了"。 */
-        const val GAME_HOLD_SLOW_FACTOR = 3
     }
 }

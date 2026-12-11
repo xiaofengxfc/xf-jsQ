@@ -279,9 +279,7 @@ class MihomoTileService : TileService() {
             }
             connected -> {
                 state = Tile.STATE_ACTIVE
-                // 按区服加速时把区服也写上：磁贴副标题能看出正在加速哪个服。
-                val region = AppController.activeRegion?.name
-                subtitle = "代理中 · " + (if (region != null) region + " · " else "") + (AppController.selected ?: "自动选择")
+                subtitle = "代理中 · " + (AppController.selected ?: "自动选择")
             }
             interrupted -> {
                 state = Tile.STATE_INACTIVE

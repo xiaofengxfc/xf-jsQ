@@ -216,8 +216,6 @@ object MihomoManager {
         request("/proxies/" + encoded, "PUT", body, 5000)
     }
 
-    fun connectionsJson(): String = request("/connections", timeoutMs = 2500)
-
     fun readLogTail(maxLines: Int = 120): List<String> {
         return try {
             val file = logFile ?: return emptyList()

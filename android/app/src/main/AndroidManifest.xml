@@ -1,6 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:tools="http://schemas.android.com/tools">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
@@ -10,9 +9,6 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
-    <!-- Android 11+ 默认只看得到少量应用，扫描已安装游戏必须声明这条，否则列表永远是空的。 -->
-    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"
-        tools:ignore="QueryAllPackagesPermission" />
 
     <application
         android:allowBackup="true"
@@ -26,7 +22,7 @@
         android:usesCleartextTraffic="true">
 
         <!-- Compose 界面：应用入口，也是控制中心磁贴长按与「连接」通知的落点。
-             一屏四页（加速 / 游戏 / 节点 / 设置），VPN 授权与前台服务仍走平台代码。 -->
+             一屏三页（代理 / 节点 / 设置），VPN 授权与前台服务仍走平台代码。 -->
         <activity
             android:name=".ComposeActivity"
             android:exported="true"

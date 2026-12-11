@@ -33,7 +33,6 @@ import androidx.compose.ui.unit.dp
 import com.xiaofengxfc.xfaccelerator.ui.Border
 import com.xiaofengxfc.xfaccelerator.ui.BottomNav
 import com.xiaofengxfc.xfaccelerator.ui.NavEntry
-import com.xiaofengxfc.xfaccelerator.ui.GamesScreen
 import com.xiaofengxfc.xfaccelerator.ui.HomeScreen
 import com.xiaofengxfc.xfaccelerator.ui.NodesScreen
 import com.xiaofengxfc.xfaccelerator.ui.SettingsScreen
@@ -45,7 +44,7 @@ import com.xiaofengxfc.xfaccelerator.ui.XfUiState
 import kotlinx.coroutines.delay
 
 /**
- * 应用入口：代理、游戏、节点、设置四页，外加全局的提示条。
+ * 应用入口：加速、节点、设置三页，外加全局的提示条。
  *
  * 界面只读 [AppController] 的状态、只调它导出的动作；VPN 授权与
  * 前台服务的生命周期仍由平台代码负责。
@@ -90,7 +89,7 @@ class ComposeActivity : ComponentActivity() {
         AppController.onAppForeground()
     }
 
-    /** 界面进后台：已连接时循环继续跑（切到游戏后仍要选路），未连接才停，省电。 */
+    /** 界面进后台：已连接时循环继续跑（切到后台后仍要选路），未连接才停，省电。 */
     override fun onStop() {
         AppController.onAppBackground()
         super.onStop()
@@ -123,7 +122,6 @@ class ComposeActivity : ComponentActivity() {
 
 private val navEntries = listOf(
     NavEntry("home", "代理"),
-    NavEntry("games", "游戏"),
     NavEntry("nodes", "节点"),
     NavEntry("settings", "设置"),
 )
@@ -154,7 +152,6 @@ private fun AppShell(activity: ComponentActivity, connectOnOpen: Boolean) {
 
     LaunchedEffect(Unit) {
         state.poll()
-        state.refreshGames()
         state.refreshSubscriptions()
         // 磁贴点按进来的情况：直接开始连接，不用用户再点一次。
         if (connectOnOpen) {
@@ -188,10 +185,9 @@ private fun AppShell(activity: ComponentActivity, connectOnOpen: Boolean) {
             Column(Modifier.fillMaxSize()) {
                 Box(Modifier.weight(1f)) {
                     when (tab) {
-                        "games" -> GamesScreen(state)
                         "nodes" -> NodesScreen(state)
                         "settings" -> SettingsScreen(state)
-                        else -> HomeScreen(state, onGoGames = { tab = "games" })
+                        else -> HomeScreen(state)
                     }
                 }
                 state.busyLabel?.let { label ->

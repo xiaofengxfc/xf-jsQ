@@ -11,9 +11,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import com.xiaofengxfc.xfaccelerator.AppController
-import com.xiaofengxfc.xfaccelerator.GameLibrary
 import com.xiaofengxfc.xfaccelerator.MihomoVpnService
-import com.xiaofengxfc.xfaccelerator.XfCore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -29,7 +27,6 @@ data class NodeItem(
     val server: String,
     val latency: Int?,
     val tested: Boolean,
-    val region: String,
 )
 
 data class LogRow(val time: String, val level: String, val line: String)
@@ -39,7 +36,7 @@ data class StatusSnapshot(
     val connected: Boolean,
     val connecting: Boolean,
     val recovering: Boolean,
-    /// 正在按新模式重建连接（全局 ↔ 规则 ↔ 单游戏）：这期间 connected 已经变 false。
+    /// 正在按新模式重建连接（全局 ↔ 规则）：这期间 connected 已经变 false。
     val restarting: Boolean,
     val scope: String,
     val selected: String?,
@@ -56,30 +53,12 @@ data class StatusSnapshot(
     val autoSelect: Boolean,
     val interval: Int,
     val testUrl: String,
-    /// 上次给「正在加速的那款游戏」选的区服 id；空串表示还没选过。
-    val gameRegion: String,
     val mixedPort: Int,
     val download: Long,
     val upload: Long,
     val coreVersion: String,
     val logs: List<LogRow>,
-) {
-    val scopeGlobal: Boolean get() = scope != "game"
-    val scopeLabel: String get() = if (scopeGlobal) "全局代理" else "游戏代理"
-}
-
-data class GameItem(
-    val id: String,
-    val name: String,
-    val category: String,
-    val short: String,
-    val installed: Boolean,
-    val packages: List<String>,
-    val icon: String?,
-    val regions: List<GameRegion>,
 )
-
-data class GameRegion(val id: String, val name: String, val target: String)
 
 data class SubItem(
     val id: Int,
@@ -112,7 +91,6 @@ private fun parseNodes(array: JSONArray?): List<NodeItem> {
                 server = item.optString("server"),
                 latency = latency,
                 tested = item.optBoolean("tested", false),
-                region = item.optString("region"),
             ),
         )
     }
@@ -168,54 +146,12 @@ fun readStatus(): StatusSnapshot {
         autoSelect = settings?.optBoolean("autoSelect", true) ?: true,
         interval = settings?.optInt("autoInterval", 60) ?: 60,
         testUrl = settings?.optString("testUrl").orEmpty(),
-        gameRegion = settings?.optString("gameRegion").orEmpty(),
         mixedPort = settings?.optInt("mixedPort", 7890) ?: 7890,
         download = status.optJSONObject("stats")?.optLong("download", 0L) ?: 0L,
         upload = status.optJSONObject("stats")?.optLong("upload", 0L) ?: 0L,
         coreVersion = core?.optString("version").orEmpty(),
         logs = parseLogs(status.optJSONArray("logs")),
     )
-}
-
-fun readGames(): List<GameItem> {
-    val array = GameLibrary.toJson(AppController.context())
-    val out = ArrayList<GameItem>(array.length())
-    for (index in 0 until array.length()) {
-        val item = array.optJSONObject(index) ?: continue
-        val packages = ArrayList<String>()
-        item.optJSONArray("packages")?.let { list ->
-            for (position in 0 until list.length()) {
-                val value = list.optString(position)
-                if (value.isNotEmpty()) packages.add(value)
-            }
-        }
-        val regions = ArrayList<GameRegion>()
-        item.optJSONArray("regions")?.let { list ->
-            for (position in 0 until list.length()) {
-                val region = list.optJSONObject(position) ?: continue
-                regions.add(
-                    GameRegion(
-                        id = region.optString("id"),
-                        name = region.optString("name"),
-                        target = region.optString("target"),
-                    ),
-                )
-            }
-        }
-        out.add(
-            GameItem(
-                id = item.optString("id"),
-                name = subscriptionName(item.optString("name"), item.optString("url"), item.optInt("id")),
-                category = item.optString("category"),
-                short = item.optString("short"),
-                installed = item.optBoolean("installed"),
-                packages = packages,
-                icon = item.optString("icon").ifEmpty { null },
-                regions = regions,
-            ),
-        )
-    }
-    return out
 }
 
 fun readSubscriptions(): List<SubItem> {
@@ -243,10 +179,6 @@ class XfUiState(
     private val scope: CoroutineScope,
 ) {
     var snapshot by mutableStateOf<StatusSnapshot?>(null)
-        private set
-    var games by mutableStateOf<List<GameItem>>(emptyList())
-        private set
-    var gamesLoading by mutableStateOf(true)
         private set
     var subscriptions by mutableStateOf<List<SubItem>>(emptyList())
         private set
@@ -307,16 +239,6 @@ class XfUiState(
         lastUpload = status.upload
     }
 
-    fun refreshGames(force: Boolean = false) {
-        if (force) gamesLoading = true
-        scope.launch {
-            runCatching { withContext(Dispatchers.IO) { readGames() } }
-                .onSuccess { games = it }
-                .onFailure { message = "读取游戏列表失败：${it.message}" }
-            gamesLoading = false
-        }
-    }
-
     fun refreshSubscriptions() {
         scope.launch {
             runCatching { withContext(Dispatchers.IO) { readSubscriptions() } }
@@ -332,15 +254,11 @@ class XfUiState(
 
     // ------------------------------------------------------------ 连接
 
-    fun connect(scopeName: String, gameId: String? = null, regionId: String? = null) {
+    fun connect(scopeName: String) {
         pendingScope = scopeName
         val busy = snapshot?.busy
         if (busy != null) {
             message = "正在处理：$busy，请稍后"
-            return
-        }
-        if (scopeName == "game" && gameId == null) {
-            message = "先在游戏页选一款游戏"
             return
         }
         val current = snapshot
@@ -349,22 +267,10 @@ class XfUiState(
             return
         }
         // 换模式由服务端处理：它收到不同范围会先停旧连接再重建，界面不用自己停机等待。
-        proceedConnect(scopeName, gameId, regionId)
+        proceedConnect(scopeName)
     }
-    private fun proceedConnect(scopeName: String, gameId: String?, regionId: String?) {
+    private fun proceedConnect(scopeName: String) {
         scope.launch {
-            if (scopeName == "game") {
-                busyLabel = "正在准备游戏分流…"
-                val patch = JSONObject()
-                    .put("gamePackages", JSONArray().put(gameId))
-                    .put("gameRegion", regionId ?: "")
-                runCatching { withContext(Dispatchers.IO) { AppController.updateSettings(patch) } }
-                    .onFailure {
-                        message = "准备分流失败：${it.message}"
-                        busyLabel = null
-                        return@launch
-                    }
-            }
             val prepare = VpnService.prepare(activity)
             busyLabel = null
             if (prepare != null) {
@@ -539,26 +445,6 @@ class XfUiState(
             refreshSnapshot()
         }
     }
-
-    // ------------------------------------------------------------ 启动游戏
-
-    fun launchGame(id: String) {
-        val pkg = runCatching { GameLibrary.packageFor(activity, id) }.getOrNull()
-        if (pkg.isNullOrEmpty()) {
-            message = "找不到这款游戏的启动入口"
-            return
-        }
-        val intent = activity.packageManager.getLaunchIntentForPackage(pkg)
-        if (intent == null) {
-            message = "找不到这款游戏的启动入口"
-            return
-        }
-        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        runCatching { activity.startActivity(intent) }
-            .onFailure { message = "启动失败：${it.message}" }
-    }
-
-    fun regionName(code: String): String = XfCore.regionLabel(code)
 
     fun openUrl(url: String) {
         runCatching {

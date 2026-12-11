@@ -30,27 +30,6 @@ val WarnSoft = Color(0xFFFFF4E5)
 val Danger = Color(0xFFF04438)
 val DangerSoft = Color(0xFFFEECEA)
 
-/// 首字母色块底色：和电脑端同一组，两端看到同一款游戏是同一个颜色。
-private val tileColors = listOf(
-    Color(0xFF3B82F6),
-    Color(0xFF8B5CF6),
-    Color(0xFFEC4899),
-    Color(0xFFF97316),
-    Color(0xFF10B981),
-    Color(0xFF0EA5E9),
-    Color(0xFF6366F1),
-    Color(0xFF84CC16),
-)
-
-fun tileColor(seed: String): Color {
-    var hash = -2128831035
-    for (byte in seed.toByteArray()) {
-        hash = hash xor byte.toInt()
-        hash *= 16777619
-    }
-    return tileColors[(hash and 0x7FFFFFFF) % tileColors.size]
-}
-
 fun latencyColor(value: Int?): Color = when {
     value == null -> TextFaint
     // 与电脑端、Rust 内核同一组阈值：100ms 以内算好，200ms 以内算中。

@@ -39,21 +39,6 @@ object AppController {
     private const val TEST_BATCH_SIZE = 40
 
     /**
-     * 游戏正在跑时一轮只测这么多条：够自动选路刷新"当前线路 + 几条最优候选"，
-     * 又不占游戏带宽（探测本身是几十字节的 204，走的是别的节点，不碰游戏那条连接）。
-     */
-    private const val GAME_BATCH_SIZE = 8
-
-    /** 游戏流量采样窗口：两次 /connections 相减算速率。 */
-    private const val GAME_TRAFFIC_WINDOW_MS = 700L
-
-    /** 流量画像缓存：一次决策里"判定 + 写日志 + 待换线复查"会连着读几次。 */
-    private const val GAME_TRAFFIC_CACHE_MS = 3_000L
-
-    /** 对局中被暂缓的换线：隔这么久复查一次流量窗口。 */
-    private const val PENDING_CHECK_MS = 15_000L
-
-    /**
      * 当前线路连续探测失败多少轮才整体重建。
      *
      * 心跳每 10 秒一轮，3 轮（以前的值）意味着只要节点抖 30 秒就重建一次内核，
@@ -108,17 +93,9 @@ object AppController {
         throw lastError ?: IllegalStateException("探测失败")
     }
 
-    /** 本次连接的范围：global 表示整机加速，game 表示只加速 gamePackages 里的应用。 */
+    /** 本次连接的范围：global = 全局代理，rule = 规则代理（国内域名直连）。整机都走 VPN，不按应用限定。 */
     @Volatile var activeScope: String = "global"
         private set
-
-    /** 本次连接的游戏（仅 game 范围）与区服：区服决定候选节点，区外节点不自动选。 */
-    @Volatile var activeGameId: String? = null
-        private set
-    @Volatile var activeRegion: ServerRegions.Region? = null
-        private set
-    @Volatile private var activeRegionMode: String = ""
-    @Volatile private var activeRegionNodes: List<String> = emptyList()
 
     @Volatile var connected: Boolean = false
         private set
@@ -162,12 +139,6 @@ object AppController {
     /** 上一次「暂缓换线」的日志内容：同一原因只记一次，别每轮刷一行。 */
     @Volatile private var lastSwitchHold: String? = null
 
-    /** 对局中被暂缓的换线：等流量落到大厅/空闲窗口再落地（见 [tryPendingSwitch]）。 */
-    @Volatile private var pendingSwitch: String? = null
-
-    /** 游戏流量画像缓存（采样时刻 → 画像）：一次决策里要读好几遍。 */
-    @Volatile private var gameTrafficCache: Pair<Long, GameTraffic>? = null
-
     /** 心跳自愈：连接后每 10 秒校验一次内核与当前线路。 */
     private var healthLoop: Thread? = null
     @Volatile private var healthFailures = 0
@@ -199,8 +170,6 @@ object AppController {
         appContext = context.applicationContext
         prefs = AppPrefs(appContext)
         MihomoManager.init(appContext)
-        // 区服表（assets/www/regions.json）在这里读一次：之后判定节点区域、解析区服都用它。
-        ServerRegions.ensure(appContext)
         subscriptions = NodeStore.loadSubscriptions(appContext).toMutableList()
         rebuildNodes()
         subscription = SubscriptionMeta(
@@ -229,8 +198,6 @@ object AppController {
 
     /** 把多条订阅的节点合并成一个列表，重名节点加后缀，避免互相覆盖。 */
     fun rebuildNodes() {
-        // 节点列表换了，节点区域缓存也就过期了（同名节点可能换了机房）。
-        ServerRegions.clearCache()
         val seen = HashMap<String, Int>()
         val merged = ArrayList<ProxyNode>()
         for (entry in subscriptions) {
@@ -311,8 +278,6 @@ object AppController {
             }
             // 区分"还没测"和"测了但不可用"：界面把后者显示成「不可用」而不是一列 "--"。
             item.put("tested", testedNodes.contains(node.name))
-            // 节点出口区域：节点抽屉按区服标注「非本区」，也不会把区外线路当成同区线路。
-            item.put("region", ServerRegions.nodeRegion(node.name))
             nodeArray.put(item)
         }
         val progress = testProgress
@@ -330,10 +295,6 @@ object AppController {
         for (entry in logTail(80)) {
             logArray.put(JSONObject().put("time", entry.time).put("level", entry.level).put("line", entry.line))
         }
-        // 界面上的区服胶囊要靠「这款游戏上次选的区服」来预选，未连接时也能读。
-        val pickedGames = GameScanner.selected(appContext, prefs)
-        val regionGameId = activeGameId ?: pickedGames.firstOrNull().orEmpty()
-        val savedRegion = if (regionGameId.isBlank()) "" else prefs.regionFor(regionGameId)
 
         return JSONObject()
             .put("version", BuildConfig.VERSION_NAME)
@@ -347,12 +308,9 @@ object AppController {
             .put("connectedSince", if (connected) connectedAt else 0L)
             .put("network", NetworkState.detect(appContext))
             .put("connecting", connecting)
-            // scope 是本次连接的运行时状态（global/game），放在顶层给界面判断用。
+            // scope 是本次连接的运行时状态（global/rule），放在顶层给界面判断用。
             .put("scope", if (connected) activeScope else "global")
             .put("selected", selected ?: JSONObject.NULL)
-            // 区服与正在加速的游戏：加速页显示「亚服 · 3 条区内线路」，节点抽屉标「非本区」。
-            .put("region", regionJson())
-            .put("activeGame", activeGameJson())
             .put("busy", busy ?: JSONObject.NULL)
             .put("lastError", lastError ?: JSONObject.NULL)
             .put("nodes", nodeArray)
@@ -382,8 +340,6 @@ object AppController {
                     // 设置页的测速地址输入框靠这一项回填；以前漏了它，输入框永远是空的，
                     // 用户一点保存就把自己填过的地址清成了空串。
                     .put("testUrl", prefs.testUrl)
-                    .put("gamePackages", org.json.JSONArray(pickedGames))
-                    .put("gameRegion", savedRegion)
                     .put("pinned", prefs.pinnedNode)
                     .put("lastTestAt", lastTestAt)
                     .put("mixedPort", MihomoManager.mixedPort())
@@ -439,39 +395,6 @@ object AppController {
             }
             .minByOrNull { it.second }
             ?.first
-    }
-
-    /** 本次连接的区服（没连接、或全局连接时为 JSON 空值）。 */
-    private fun regionJson(): Any {
-        val region = activeRegion ?: return JSONObject.NULL
-        return JSONObject()
-            .put("id", region.id)
-            .put("name", region.name)
-            .put("target", region.target)
-            .put("mode", activeRegionMode)
-            .put("nodes", activeRegionNodes.size)
-    }
-
-    private fun activeGameJson(): Any {
-        val id = activeGameId ?: return JSONObject.NULL
-        val name = GameLibrary.entries(appContext).firstOrNull { it.id == id }?.name ?: id
-        return JSONObject()
-            .put("id", id)
-            .put("name", name)
-            .put("regionId", activeRegion?.id ?: JSONObject.NULL)
-            .put("regionName", activeRegion?.name ?: JSONObject.NULL)
-    }
-
-    /** 当前区服的候选节点名；没有区服约束（或区内没节点）时返回 null，表示全表可选。 */
-    private fun regionPool(): Set<String>? {
-        if (activeRegionMode != "node" || activeRegionNodes.isEmpty()) return null
-        return HashSet(activeRegionNodes)
-    }
-
-    /** 可参与自动选路的节点：按区服加速时只有区内节点，区外再快也不切。 */
-    private fun poolNodes(): List<ProxyNode> {
-        val pool = regionPool() ?: return nodes
-        return nodes.filter { pool.contains(it.name) }
     }
 
     fun importSubscription(url: String): JSONObject {
@@ -664,14 +587,11 @@ object AppController {
         }
     }
 
-    /** 自动选路：未手动锁定节点时，切到当前可用的最低延迟节点（按区服加速时只在区内切）。 */
+    /** 自动选路：未手动锁定节点时，切到当前可用的最低延迟节点。 */
     private fun applyAutoSelection() {
         if (!prefs.autoSelect || prefs.pinnedNode) return
-        val best = bestNode(poolNodes()) ?: return
-        if (best == selected) {
-            pendingSwitch = null
-            return
-        }
+        val best = bestNode() ?: return
+        if (best == selected) return
         val bestLatency = latencies[best] ?: return
         // 稳定策略按综合分比（抖动与丢包也算进去）；日志里仍然显示真实延迟。
         val bestScore = bestLatency.score.roundToInt()
@@ -683,111 +603,20 @@ object AppController {
         }
         // 未连接时也走同一套稳定策略：影子采样每轮都会刷新候选，只比幅度的话
         // 几条相差不多的线路会一分钟换一个偏好（日志里就是来回跳）。
-        val window = gameWindow()
-        val hold = switchGuard.decide(selected, currentScore, best, bestScore, window, System.currentTimeMillis())
+        val hold = switchGuard.decide(selected, currentScore, best, bestScore, System.currentTimeMillis())
         if (hold != null) {
-            // 对局流量正热：把候选记下来，等流量落到大厅/空闲窗口立刻落地，
-            // 不必等下一个测速间隔（对局可能刚好在这时候结束）。
-            if (hold == SwitchGuard.Hold.GAME_ACTIVE) pendingSwitch = best
-            logSwitchHold(hold, best, bestLatency.avg, window)
+            logSwitchHold(hold, best, bestLatency.avg)
             return
         }
-        pendingSwitch = null
-        switchTo(best, bestLatency.avg, window)
-    }
-
-    /**
-     * 此刻能不能安全换线。
-     *
-     * 只有"游戏"范围下 GAME 分组上跑的就是这款游戏的流量，才能按它判断；
-     * 全局/规则范围里那组连接混着浏览器与下载，拿它当"对局流量"会永远不敢换线。
-     */
-    private fun gameWindow(): GameWindow {
-        if (!connected || activeScope != "game") return GameWindow.IDLE
-        return GameWindow.fromTraffic(gameTraffic())
-    }
-
-    /**
-     * GAME 分组上的游戏流量画像（连接数 + 收发速率）。
-     *
-     * 换线影响的就是这一批连接：内核换组不拆已建立的连接，只有新连接走新线路，
-     * 所以"此刻有没有对局流量"等价于"这组连接有没有在收发"。
-     *
-     * 速率按**连接 id 逐条求增量**：游戏/下载会不断新建和关闭连接，拿两次采样的
-     * 总量相减会把"旧连接关掉、新连接刚开"算成 0 增量，正在跑的对局会被判成没流量
-     * （实测：4 条并行下载在 700ms 里换了连接，总量反而变小，窗口被误判成"低流量"）。
-     *
-     * 两个采样窗口取较大值：高延迟线路上单条 TCP 是一阵一阵到的（2 秒 RTT 时每两秒
-     * 才来一批），一个 700ms 窗口可能正好落在空档里，那会把正在跑的对局判成空闲。
-     */
-    private fun gameTraffic(): GameTraffic? {
-        val now = System.currentTimeMillis()
-        val cached = gameTrafficCache
-        if (cached != null && now - cached.first < GAME_TRAFFIC_CACHE_MS) return cached.second
-        var previous = sampleGameTraffic() ?: return null
-        // 一条都没有：换线碰不到任何在跑的会话，不用再等一个采样窗口。
-        if (previous.isEmpty()) {
-            val idle = GameTraffic(0, 0)
-            gameTrafficCache = now to idle
-            return idle
-        }
-        var connections = previous.size
-        var best = 0L
-        for (round in 0 until 2) {
-            try {
-                Thread.sleep(GAME_TRAFFIC_WINDOW_MS)
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-                return null
-            }
-            val current = sampleGameTraffic() ?: return null
-            connections = maxOf(connections, current.size)
-            var delta = 0L
-            for ((id, bytes) in current) {
-                // 第一次采样里没有的 id 是这 700ms 里新建的连接：它带来的字节全算增量。
-                delta += (bytes - (previous[id] ?: 0L)).coerceAtLeast(0)
-            }
-            best = maxOf(best, delta * 1000 / GAME_TRAFFIC_WINDOW_MS)
-            previous = current
-            // 已经判得出"在对局里交换数据"就不用再等第二个窗口了。
-            if (best >= GameWindow.ACTIVE_BYTES_PER_SEC) break
-        }
-        val value = GameTraffic(connections = connections, bytesPerSec = best)
-        gameTrafficCache = System.currentTimeMillis() to value
-        return value
-    }
-
-    /** 一次采样：GAME 分组上每条连接自建立以来的累计收发字节（连接 id → 字节）。 */
-    private fun sampleGameTraffic(): Map<String, Long>? = try {
-        val payload = JSONObject(MihomoManager.connectionsJson())
-        val list = payload.optJSONArray("connections") ?: JSONArray()
-        val out = HashMap<String, Long>()
-        for (index in 0 until list.length()) {
-            val item = list.optJSONObject(index) ?: continue
-            val chains = item.optJSONArray("chains") ?: continue
-            var inGroup = false
-            for (chain in 0 until chains.length()) {
-                if (chains.optString(chain) == "GAME") {
-                    inGroup = true
-                    break
-                }
-            }
-            if (!inGroup) continue
-            out[item.optString("id")] = item.optLong("download", 0) + item.optLong("upload", 0)
-        }
-        out
-    } catch (_: Exception) {
-        // 读不到就交给调用方按"对局中"处理：宁可这轮不换，也不赌一次掉线。
-        null
+        switchTo(best, bestLatency.avg)
     }
 
     /** 「暂缓换线」只记一次同类日志：每轮测速刷一行会把真正有用的日志挤掉。 */
-    private fun logSwitchHold(hold: SwitchGuard.Hold, best: String, bestAvg: Int, window: GameWindow) {
+    private fun logSwitchHold(hold: SwitchGuard.Hold, best: String, bestAvg: Int) {
         val key = hold.reason + ":" + best
         if (lastSwitchHold == key) return
         lastSwitchHold = key
-        val detail = if (hold == SwitchGuard.Hold.GAME_ACTIVE) "（" + window.label + "）" else ""
-        log("暂不自动换线（" + hold.reason + detail + "）：候选 " + best + " 为 " + bestAvg + "ms")
+        log("暂不自动换线（" + hold.reason + "）：候选 " + best + " 为 " + bestAvg + "ms")
     }
 
     /**
@@ -800,7 +629,6 @@ object AppController {
     private fun switchTo(
         name: String,
         avg: Int,
-        window: GameWindow = GameWindow.IDLE,
         note: String = "自动选路",
         from: String? = selected,
     ) {
@@ -820,35 +648,11 @@ object AppController {
         // 换过线就进入冷却：刚换完立刻又换，等于把连接连着重置两次。
         // 用切换前那条线路记冷却（手动点自动选择时状态已被清空，不能拿它当"来源"）。
         switchGuard.recordSwitch(center ?: from, System.currentTimeMillis())
-        // 线路已经换成这条了：排队等窗口的候选与流量画像一起作废。
-        pendingSwitch = null
-        gameTrafficCache = null
         lastSwitchHold = null
-        val suffix = if (activeScope == "game") "（" + window.label + "窗口）" else ""
         val previous = from ?: "初始"
         val detail = if (previous == name) "继续用 $name" else "$previous → $name"
-        log("$note: $detail ($avg ms)$suffix", "switch")
+        log("$note: $detail ($avg ms)", "switch")
         syncNotificationNode()
-    }
-
-    /**
-     * 对局中被暂缓的换线：回到自动循环时只重判一次，不再探测。
-     *
-     * 探测留给正常间隔——对局里每 15 秒发一轮真实探测既占带宽，
-     * 又会让"两次抖动"凑成换线理由。
-     */
-    private fun tryPendingSwitch() {
-        val pending = pendingSwitch ?: return
-        if (!connected) {
-            pendingSwitch = null
-            return
-        }
-        if (latencies[pending] == null) {
-            // 候选已经没测出延迟（订阅刷新/节点失效）：不用再等了。
-            pendingSwitch = null
-            return
-        }
-        applyAutoSelection()
     }
 
     /**
@@ -879,7 +683,7 @@ object AppController {
      * 结果落在同一个时间点上。当前线路连续探测失败的重建交给心跳。
      */
     private fun probeCurrentNode() {
-        val candidates = poolNodes()
+        val candidates = nodes
         val name = selected?.takeIf { current -> candidates.any { it.name == current } }
             ?: bestNode(candidates)
             ?: candidates.firstOrNull()?.name
@@ -907,16 +711,16 @@ object AppController {
     }
 
     /**
-     * 区内（没有区服约束时是全表）分数最低的几条候选，给轻量轮做同一时刻的对照。
+     * 分数最低的几条候选，给轻量轮做同一时刻的对照。
      *
      * 分数作废的线路排在最后但不当场丢掉：轻量轮顺手再探一次，正是它们重新回到候选的
      * 路径（否则要等下一轮批次测速的游标轮转才轮得到）。
      */
     private fun candidateNames(limit: Int = 2): List<String> {
         if (limit <= 0) return emptyList()
-        val poolNames = poolNodes().map { it.name }.toHashSet()
+        val nodeNames = nodes.map { it.name }.toHashSet()
         return latencies.entries
-            .filter { it.key != selected && it.key in poolNames }
+            .filter { it.key != selected && it.key in nodeNames }
             .sortedBy { it.value.score }
             .take(limit)
             .map { it.key }
@@ -949,9 +753,6 @@ object AppController {
     /**
      * 测一批候选：当前线路 + 没测过的 + 历史最优 + 游标轮转的那部分。
      * 不再每个间隔都全量测 178 个节点：绝大多数探测只是在重新确认"这条已知很慢"。
-     *
-     * 游戏范围下再缩到 [GAME_BATCH_SIZE]：游戏里不做全量，但也不能一直不测——
-     * 否则自动选路手里全是几十分钟前的数据，"游戏期间也能自动选择"等于没做。
      */
     private fun testBatch(quiet: Boolean) {
         val plan = Latency.planBatch(
@@ -959,7 +760,7 @@ object AppController {
             latencies = latencies,
             tested = testedNodes,
             current = selected,
-            limit = if (connected && activeScope == "game") GAME_BATCH_SIZE else TEST_BATCH_SIZE,
+            limit = TEST_BATCH_SIZE,
             cursor = testBatchCursor,
         )
         testBatchCursor = plan.cursor
@@ -983,18 +784,12 @@ object AppController {
         autoLoop = Thread {
             try {
                 while (!Thread.currentThread().isInterrupted) {
-                    // 对局中被暂缓的换线：只隔一小会儿复查流量窗口，不再整轮探测。
-                    val pending = pendingSwitch
-                    Thread.sleep(if (pending != null) PENDING_CHECK_MS else seconds * 1000L)
+                    Thread.sleep(seconds * 1000L)
                     if (testing || busy != null || nodes.isEmpty()) continue
                     // 已连接时后台也要刷新延迟；未连接时只在界面前台才测，避免空转耗电。
                     if (!connected && !appVisible) continue
                     try {
-                        if (pendingSwitch != null && connected) {
-                            tryPendingSwitch()
-                        } else {
-                            runScheduledRound()
-                        }
+                        runScheduledRound()
                     } catch (_: Exception) {
                     }
                 }
@@ -1026,7 +821,7 @@ object AppController {
 
     fun onAppBackground() {
         appVisible = false
-        // 已连接时不能停：用户切到游戏后仍在加速，后台也要按间隔测速并自动切节点（G2）。
+        // 已连接时不能停：用户切到后台后仍在加速，后台也要按间隔测速并自动切节点（G2）。
         // 未连接时后台本来就不测速（见 startAutoLoop 里的判断），停掉循环省电。
         if (!connected) stopAutoLoop()
     }
@@ -1061,37 +856,18 @@ object AppController {
         // 过期的这次不能再改状态，否则会出现"界面显示已加速、内核和 TUN 其实已经没了"。
         val generation = connectGeneration
         connecting = true
-        activeScope = when (scope) {
-            "game" -> "game"
-            "rule" -> "rule"
-            else -> "global"
-        }
+        activeScope = if (scope == "rule") "rule" else "global"
         lastError = null
         try {
             if (nodes.isEmpty()) throw IllegalStateException("还没有导入节点订阅")
-            // 范围是"游戏"时，区服由这款游戏决定：既决定候选节点，也决定要不要直连。
-            val gameId = if (activeScope == "game") GameScanner.selected(appContext, prefs).firstOrNull() else null
-            val regions = if (gameId != null) ServerRegions.regionsFor(appContext, gameId) else emptyList()
-            val region = ServerRegions.pickRegion(regions, if (gameId != null) prefs.regionFor(gameId) else "")
-            val plan = ServerRegions.plan(region, nodes)
-            // 国内区服 + 订阅里没有国内节点 = 直连最快：把国服流量绕去境外节点才是梯子行为。
-            if (plan.mode == "direct") {
-                throw IllegalStateException("国服游戏直连最快：订阅里没有国内节点，无需加速")
-            }
-            activeGameId = gameId
-            activeRegion = region
-            activeRegionMode = plan.mode
-            activeRegionNodes = plan.candidates
-            // 区内有节点就只在区内选：记住的旧节点若在区外，不能沿用。
-            val pool = poolNodes()
-            val remembered = selected?.takeIf { current -> pool.any { it.name == current } }
-            // 没测速时 bestNode() 是空的，直接退回候选里的第一条，连接不该依赖测速结果。
+            // 没测速时 bestNode() 是空的，直接退回第一条，连接不该依赖测速结果。
             // 没被手动锁定时先按已知延迟挑最快：记住的那条可能早就不是最快的一条，
-            // 用户看到的是"开了加速还落在一条慢线路上"。
+            // 用户看到的是"开了代理还落在一条慢线路上"。
+            val remembered = selected?.takeIf { current -> nodes.any { it.name == current } }
             selected = if (prefs.pinnedNode) {
-                remembered ?: bestNode(pool) ?: pool.firstOrNull()?.name
+                remembered ?: bestNode() ?: nodes.firstOrNull()?.name
             } else {
-                bestNode(pool) ?: remembered ?: pool.firstOrNull()?.name
+                bestNode() ?: remembered ?: nodes.firstOrNull()?.name
             }
             if (selected.isNullOrBlank()) throw IllegalStateException("没有可用节点，请先导入订阅")
             // 规则代理的分流口径写进日志：域名清单总是生效，IP 级兜底要看有没有数据库。
@@ -1123,32 +899,14 @@ object AppController {
             connecting = false
             // 新连接从头算起：上一条连接的换线冷却、候选确认都不该带过来。
             switchGuard.reset()
-            // 线路偏好/连接变了：排队等窗口的候选与流量画像一起作废。
-            pendingSwitch = null
-            gameTrafficCache = null
             lastSwitchHold = null
             prefs.selectedNode = selected ?: ""
             if (selected != null) {
                 runCatching { MihomoManager.select("GAME", selected!!) }
                     .onFailure { log("初始选线失败: " + (it.message ?: it.toString()), "error") }
             }
-            if (gameId != null && region != null) {
-                prefs.setRegionFor(gameId, region.id)
-                log(
-                    if (activeRegionMode == "fallback") {
-                        "区服「" + region.name + "」订阅里没有匹配节点，暂用 " + (selected ?: "") + "（不是本区线路）"
-                    } else {
-                        "区服「" + region.name + "」，区内节点 " + activeRegionNodes.size + " 条，当前 " + (selected ?: "")
-                    },
-                    "switch"
-                )
-            }
             log(
-                (when (activeScope) {
-                    "game" -> "游戏加速已连接: "
-                    "rule" -> "规则代理已连接: "
-                    else -> "全局代理已连接: "
-                }) + (selected ?: "自动选择")
+                (if (activeScope == "rule") "规则代理已连接: " else "全局代理已连接: ") + (selected ?: "自动选择")
             )
             healthFailures = 0
             nodeFailures = 0
@@ -1175,11 +933,6 @@ object AppController {
             connected = false
             connectedAt = 0L
             connecting = false
-            // 没连上就不能留下"正在按某区服加速"的状态，界面会照着它显示。
-            activeGameId = null
-            activeRegion = null
-            activeRegionMode = ""
-            activeRegionNodes = emptyList()
             lastError = error.message ?: error.toString()
             log("连接失败: " + lastError, "error")
             throw error
@@ -1317,17 +1070,10 @@ object AppController {
             connectedAt = 0L
             connecting = false
             activeScope = "global"
-            activeGameId = null
-            activeRegion = null
-            activeRegionMode = ""
-            activeRegionNodes = emptyList()
             recovering = false
             healthFailures = 0
             nodeFailures = 0
             switchGuard.reset()
-            // 线路偏好/连接变了：排队等窗口的候选与流量画像一起作废。
-            pendingSwitch = null
-            gameTrafficCache = null
             lastSwitchHold = null
             stopHealthLoop()
             unwatchNetwork()
@@ -1416,12 +1162,10 @@ object AppController {
         }
     }
 
-    /** 切到实测延迟最低的另一条可用线路（按区服加速时只在区内换线）。 */
+    /** 切到实测延迟最低的另一条可用线路。 */
     private fun switchToHealthyNode(): Boolean {
-        val pool = regionPool()
         val next = latencies.entries
             .filter { it.key != selected && it.value.avg > 0 }
-            .filter { pool == null || pool.contains(it.key) }
             .minByOrNull { it.value.score } ?: return false
         return try {
             MihomoManager.select("GAME", next.key)
@@ -1430,9 +1174,6 @@ object AppController {
             prefs.selectedNode = next.key
             // 救援换线同样是"换线"：冷却与回头门槛从这里重新算，别马上又跳回去。
             switchGuard.recordSwitch(from, System.currentTimeMillis())
-            // 线路偏好/连接变了：排队等窗口的候选与流量画像一起作废。
-            pendingSwitch = null
-            gameTrafficCache = null
             lastSwitchHold = null
             log("当前线路不可用，已切换到 " + next.key + "（" + next.value.avg + "ms）", "switch")
             syncNotificationNode()
@@ -1579,13 +1320,10 @@ object AppController {
             prefs.pinnedNode = false
             // 解锁后立刻按已有延迟选一条并把内核切过去。以前这里把内核指向 AUTO 分组：
             // 界面显示"自动选择"，实际还走着上一条锁定线路，要等下一轮测速才动。
-            val best = bestNode(poolNodes())
+            val best = bestNode()
             val bestAvg = best?.let { latencies[it]?.avg }
             // 用户手动动作：自动选路的候选从这里重新算。
             switchGuard.noteSelected(null, System.currentTimeMillis())
-            // 线路偏好/连接变了：排队等窗口的候选与流量画像一起作废。
-            pendingSwitch = null
-            gameTrafficCache = null
             lastSwitchHold = null
             if (best != null && bestAvg != null) {
                 switchTo(best, bestAvg, note = "已切换为自动选择", from = previous)
@@ -1606,17 +1344,8 @@ object AppController {
             if (connected) MihomoManager.select("GAME", node.name)
             // 用户自己挑的线路：自动选路的冷却与候选都从这里重新算。
             switchGuard.noteSelected(node.name, System.currentTimeMillis())
-            // 线路偏好/连接变了：排队等窗口的候选与流量画像一起作废。
-            pendingSwitch = null
-            gameTrafficCache = null
             lastSwitchHold = null
             log("已选择线路: " + node.name)
-            // 手动选到区外节点不拦着用户，但要说清代价：这条线路不经过本区服机房。
-            val pool = regionPool()
-            val region = activeRegion
-            if (connected && pool != null && region != null && !pool.contains(node.name)) {
-                log("注意：" + node.name + " 不属于当前区服「" + region.name + "」，可能绕路", "switch")
-            }
         }
         syncNotificationNode()
         return statusJson()
@@ -1627,52 +1356,7 @@ object AppController {
         try { MihomoVpnService.updateNode(selected) } catch (_: Exception) {}
     }
 
-    /** 内置游戏库（含是否已安装），供游戏页直接展示。 */
-    fun gameLibrary(): JSONObject {
-        val array = GameLibrary.toJson(appContext)
-        val installed = (0 until array.length()).count { array.getJSONObject(it).optBoolean("installed") }
-        log("游戏库: 共 " + array.length() + " 款，本机已安装 " + installed + " 款")
-        return JSONObject()
-            .put("games", array)
-            .put("selected", org.json.JSONArray(GameScanner.selected(appContext, prefs)))
-            .put("installed", installed)
-    }
-
     fun updateSettings(body: JSONObject): JSONObject {
-        // 加速范围不再是设置项：范围由连接入口决定，这里只保存“要加速哪些游戏”。
-        var incomingGames: List<String>? = null
-        if (body.has("gamePackages")) {
-            // 兼容传数组或单个字符串两种情况，避免误判成"没勾选"。
-            val raw = body.opt("gamePackages")
-            val array = when (raw) {
-                is org.json.JSONArray -> raw
-                null -> org.json.JSONArray()
-                else -> org.json.JSONArray().put(raw.toString())
-            }
-            val list = ArrayList<String>()
-            for (i in 0 until array.length()) {
-                val value = array.optString(i).trim()
-                if (value.isBlank()) continue
-                // 统一存游戏库 id：界面按 id 比对勾选状态，勾选后重启也不会丢。
-                // 清单外的本机游戏用 pkg:<包名> 当 id。
-                list.add(GameLibrary.canonicalId(appContext, value))
-            }
-            incomingGames = list
-        }
-        if (incomingGames != null) {
-            GameScanner.saveSelection(prefs, incomingGames)
-            log("已选 " + incomingGames.size + " 个游戏:" + incomingGames.joinToString(","))
-        }
-        if (body.has("gameRegion")) {
-            // 界面把「这款游戏用哪个区服」和 gamePackages 一起提交；按第一个游戏存，
-            // 下次再点这个游戏的加速就不用重新选。
-            val regionId = body.optString("gameRegion").trim()
-            val gameId = incomingGames?.firstOrNull() ?: GameScanner.selected(appContext, prefs).firstOrNull()
-            if (!gameId.isNullOrBlank()) {
-                prefs.setRegionFor(gameId, regionId)
-                log("区服已选择: " + gameId + " → " + regionId.ifBlank { "默认" })
-            }
-        }
         if (body.has("autoSelect")) prefs.autoSelect = body.optBoolean("autoSelect", prefs.autoSelect)
         if (body.has("subscriptionUrl")) prefs.subscriptionUrl = body.optString("subscriptionUrl", prefs.subscriptionUrl)
         if (body.has("githubToken")) prefs.githubToken = body.optString("githubToken", prefs.githubToken)

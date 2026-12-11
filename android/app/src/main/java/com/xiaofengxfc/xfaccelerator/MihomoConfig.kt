@@ -74,8 +74,6 @@ object MihomoConfig {
                 org.json.JSONObject(node.proxy as Map<*, *>).toString()
             },
             tun = tunFd > 0,
-            // 两种模式都让内核把流量交给节点组；区别只在分流规则。
-            global = true,
             // 规则代理打开国内分流；全局代理只直连大流量（见上面的 extraDirectRules）。
             splitChina = ruleMode,
             secret = secret,
@@ -84,7 +82,6 @@ object MihomoConfig {
             controlPort = 9090.toUShort(),
             dnsPort = 1053.toUShort(),
             tunFd = if (tunFd > 0) tunFd else null,
-            perProcessRules = false,
             extraDirectRules = extraDirectRules,
             // VpnService 的隧道 MTU 就是 1500。
             tunMtu = 1500u,

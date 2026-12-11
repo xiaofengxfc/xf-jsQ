@@ -1,7 +1,5 @@
 package com.xiaofengxfc.xfaccelerator.ui
 
-import android.graphics.BitmapFactory
-import android.util.Base64
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -19,20 +17,13 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import androidx.compose.foundation.Image
 
 @Composable
 fun SectionCard(
@@ -115,58 +106,6 @@ fun StatusPill(connected: Boolean, connecting: Boolean = false, modifier: Modifi
                 .background(fg),
         )
         Text(text, style = MaterialTheme.typography.labelSmall, color = fg)
-    }
-}
-
-/// 首字母色块：没有图标时用它，保证列表整齐。
-@Composable
-fun LetterTile(name: String, short: String, size: Dp = 40.dp, modifier: Modifier = Modifier) {
-    val letter = short.ifBlank { name.take(1) }.uppercase().take(2)
-    Box(
-        modifier
-            .size(size)
-            .clip(RoundedCornerShape(size * 0.3f))
-            .background(tileColor(name)),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            text = letter,
-            color = Color.White,
-            fontSize = (size.value * 0.36f).sp,
-            fontWeight = FontWeight.SemiBold,
-        )
-    }
-}
-
-private val iconCache = HashMap<String, ImageBitmap?>()
-
-private fun decodeIcon(data: String?): ImageBitmap? {
-    if (data.isNullOrEmpty()) return null
-    iconCache[data]?.let { return it }
-    val payload = data.substringAfter("base64,", "")
-    if (payload.isEmpty()) return null
-    val image = runCatching {
-        val bytes = Base64.decode(payload, Base64.DEFAULT)
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
-    }.getOrNull()
-    iconCache[data] = image
-    return image
-}
-
-@Composable
-fun GameIcon(game: GameItem, size: Dp = 40.dp, modifier: Modifier = Modifier) {
-    val image = remember(game.id, game.icon) { decodeIcon(game.icon) }
-    if (image != null) {
-        Image(
-            bitmap = image,
-            contentDescription = null,
-            contentScale = ContentScale.Crop,
-            modifier = modifier
-                .size(size)
-                .clip(RoundedCornerShape(size * 0.3f)),
-        )
-    } else {
-        LetterTile(game.name, game.short, size, modifier)
     }
 }
 
@@ -271,19 +210,6 @@ private fun NavIcon(key: String, tint: Color) {
                     close()
                 }
                 drawPath(bolt, tint)
-            }
-            // 游戏：手柄轮廓 + 两个摇杆位。
-            "games" -> {
-                drawRoundRect(
-                    color = tint,
-                    topLeft = androidx.compose.ui.geometry.Offset(w * 0.08f, h * 0.28f),
-                    size = androidx.compose.ui.geometry.Size(w * 0.84f, h * 0.44f),
-                    cornerRadius = androidx.compose.ui.geometry.CornerRadius(w * 0.18f),
-                    style = stroke,
-                )
-                drawCircle(tint, radius = w * 0.06f, center = androidx.compose.ui.geometry.Offset(w * 0.33f, h * 0.5f))
-                drawCircle(tint, radius = w * 0.06f, center = androidx.compose.ui.geometry.Offset(w * 0.67f, h * 0.5f))
-                drawLine(tint, androidx.compose.ui.geometry.Offset(w * 0.22f, h * 0.82f), androidx.compose.ui.geometry.Offset(w * 0.78f, h * 0.82f), strokeWidth = w * 0.08f, cap = androidx.compose.ui.graphics.StrokeCap.Round)
             }
             // 节点：三层服务器格。
             "nodes" -> {
