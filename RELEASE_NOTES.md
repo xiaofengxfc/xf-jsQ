@@ -14,7 +14,7 @@
   清单与封面、Steam 与注册表扫描、按安装目录补进程名、区服表全部下线；节点与代理的能力
   一条没少，测速、自动选路、锁定节点、订阅、累计时长都还在。
 - **安装包小了 6 MB。** 不再带游戏清单（176 KB）与 513 张游戏封面（5.7 MB），
-  安装包 24.65 MB → 18.65 MB。
+  安装包 24.65 MB → 18.64 MB。
 - **旧的游戏设置不再写回配置文件。** `settings.json` 里原有的 `game_processes`、
   `steam_path`、`game_paths`、`game_regions` 原样保留、不再被程序改写，回滚到 0.8.7 也不丢。
 - **全局代理默认只直连大流量。** 新建配置时「全局直连国内」默认关闭：视频、下载 CDN 这类
@@ -36,10 +36,13 @@
 
 - Rust workspace 200 项、Android JVM 32 项、共用 JS 244 项全过；`cargo clippy`（-D
   warnings）与 `cargo fmt --check` 通过，代码规范检查通过。
-- 电脑端安装包 `XF-Accelerator-Setup-0.8.8.exe` 18.65 MB：解包核对 `xf-desktop.exe`
+- 电脑端安装包 `XF-Accelerator-Setup-0.8.8.exe` 18.64 MB：解包核对 `xf-desktop.exe`
   FileVersion/ProductVersion 均为 0.8.8、`core/mihomo.exe` 与 `core/wintun.dll` 齐全、
-  解包后共 8 个文件（不再有 shared/public）。
-- 手机端 release 包 versionName 0.8.8 / versionCode 8008，R8 混淆与资源压缩通过。
+  解包后共 8 个文件（不再有 shared/public）；在本机已装 0.8.7 上静默覆盖安装通过——
+  安装目录只剩程序、卸载器与 `core/`（旧的游戏清单与封面已清掉），注册表为 0.8.8，
+  `%APPDATA%\xf-accelerator\data` 下 11 个文件哈希逐一未变。
+- 手机端 release 包 28.69 MB、versionName 0.8.8 / versionCode 8008 / arm64-v8a，
+  R8 混淆与资源压缩通过；签名证书 SHA-256 `d001c298…` 与 0.7.3 起各版本一致，可覆盖安装。
 
 ## 安装说明
 
