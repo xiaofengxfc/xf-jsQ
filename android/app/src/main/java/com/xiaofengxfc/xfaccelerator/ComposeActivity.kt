@@ -144,6 +144,13 @@ private fun AppShell(activity: ComponentActivity, connectOnOpen: Boolean) {
         }
     }
     state.onNeedPermission = { intent -> permissionLauncher.launch(intent) }
+    // Android 13 起前台服务的通知也要通知权限：没有它，连上了通知栏什么也没有。
+    val notificationLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { state.onNotificationPermissionResult() }
+    state.onNeedNotificationPermission = {
+        notificationLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+    }
 
     LaunchedEffect(Unit) {
         state.poll()

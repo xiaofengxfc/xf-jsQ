@@ -211,13 +211,13 @@ fun SettingsScreen(state: XfUiState) {
             SectionCard {
                 SectionTitle("最近日志")
                 Spacer(Modifier.height(8.dp))
-                val logs = snapshot?.logs.orEmpty().takeLast(20).reversed()
+                val logs = snapshot?.logs.orEmpty().takeLast(30).reversed()
                 if (logs.isEmpty()) {
                     Hint("暂时没有日志；连接、测速、切换节点都会留下记录")
                 } else {
                     logs.forEach { row ->
                         Text(
-                            text = "${row.time} ${row.line}",
+                            text = "${logClock(row.time)} ${row.line}",
                             style = MaterialTheme.typography.labelSmall,
                             color = when (row.level) {
                                 "error" -> Danger

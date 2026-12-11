@@ -197,6 +197,9 @@ class MihomoTileService : TileService() {
 
     private fun startVpnService(): Boolean {
         return try {
+            // 先占位一条「正在连接…」的通知：点击到 startForeground 之间还隔着服务启动，
+            // 磁贴又是从后台拉起前台服务，空窗更明显。
+            MihomoVpnService.postConnecting(applicationContext)
             ContextCompat.startForegroundService(
                 this,
                 Intent(this, MihomoVpnService::class.java)
@@ -209,6 +212,7 @@ class MihomoTileService : TileService() {
             // Android 12+ 限制从后台拉起前台服务。磁贴点击正常算用户操作，
             // 万一被拦下来就退回打开 App，保证用户仍然能连上。
             Log.w(TAG, "startForegroundService 被拒绝，改为打开 App", error)
+            MihomoVpnService.cancelPreNotification(applicationContext)
             false
         }
     }

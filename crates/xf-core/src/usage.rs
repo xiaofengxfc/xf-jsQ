@@ -3,7 +3,7 @@
 //! 只记真实连通的时段：连接时写下 `since`，断开时把这一段累加进总量再清掉它。
 //! `since` 落盘是故意的——进程被强杀时靠它在下一次启动补账，否则那一段会凭空消失。
 
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Local, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io;
@@ -116,6 +116,22 @@ pub fn mark_session_start_at(path: &Path, started_at_ms: i64) -> io::Result<Usag
     let next = mark_session_start(&read(path), started_at_ms);
     write(path, &next)?;
     Ok(next)
+}
+
+/// 本地时区的 `YYYY-MM-DD HH:MM:SS`，日志与界面上的时间都用它。
+///
+/// 落盘与接口里一直用的是 UTC ISO（机器读），但人看日志时对的是自己墙上的钟：
+/// 以前界面直接显示 UTC，比本地慢 8 小时，用户拿日志对时间永远对不上，
+/// 排查问题时连"刚点的那一下在哪"都找不到。
+pub fn local_datetime(ms: i64) -> String {
+    DateTime::<Utc>::from_timestamp_millis(ms)
+        .map(|moment| {
+            moment
+                .with_timezone(&Local)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        })
+        .unwrap_or_default()
 }
 
 /// 与旧版 `new Date(ms).toISOString()` 对齐：毫秒精度、UTC、带 Z。

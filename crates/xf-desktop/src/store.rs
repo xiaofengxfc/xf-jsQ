@@ -16,6 +16,21 @@ pub struct DataStore {
     data_dir: PathBuf,
 }
 
+/// 相对路径在这里转成绝对路径。
+///
+/// 内核是用 `-d <数据目录> -f <配置>` 拉起的，而且会把工作目录切到数据目录：
+/// `-f` 传相对路径时内核按**新工作目录**解析，结果找不到配置、拿默认配置起内核，
+/// 控制接口永远不响应，界面只看到"内核启动失败: 等待 API 超时"。
+/// `--data-dir` 传相对路径（自检脚本常这么写）就会命中，所以这里统一转绝对。
+fn absolute(path: PathBuf) -> PathBuf {
+    if path.is_absolute() {
+        return path;
+    }
+    std::env::current_dir()
+        .map(|dir| dir.join(&path))
+        .unwrap_or(path)
+}
+
 impl DataStore {
     /// 优先 `XF_DATA_DIR`，否则 `%APPDATA%\xf-accelerator\data`。
     pub fn resolve() -> Self {
@@ -23,7 +38,7 @@ impl DataStore {
             .ok()
             .filter(|item| !item.trim().is_empty())
         {
-            let data_dir = PathBuf::from(value.trim());
+            let data_dir = absolute(PathBuf::from(value.trim()));
             let user_dir = data_dir
                 .parent()
                 .map(Path::to_path_buf)
@@ -35,6 +50,7 @@ impl DataStore {
     }
 
     pub fn at(user_dir: PathBuf) -> Self {
+        let user_dir = absolute(user_dir);
         let data_dir = user_dir.join("data");
         Self { user_dir, data_dir }
     }
@@ -411,6 +427,22 @@ fn text_of(value: Option<&serde_json::Value>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `--data-dir` 传相对路径时也要落到绝对路径：内核用 cwd 解析 `-f`，
+    /// 相对路径会让它找不到配置、拿默认配置起内核，控制接口永远不响应。
+    #[test]
+    fn relative_data_dir_becomes_absolute() {
+        let store = DataStore::at(PathBuf::from("relative-probe"));
+        assert!(
+            store.data_dir().is_absolute(),
+            "数据目录必须是绝对路径: {}",
+            store.data_dir().display()
+        );
+        assert!(store.config_path().is_absolute());
+        // 绝对路径原样保留，不会被再拼一次。
+        let absolute = DataStore::at(PathBuf::from(r"D:\Games\xf"));
+        assert_eq!(absolute.user_dir(), std::path::Path::new(r"D:\Games\xf"));
+    }
 
     fn temp_store() -> DataStore {
         // 纳秒时间戳在并行测试里会撞车（同一时刻建两个库，一个删目录另一个就读不到），

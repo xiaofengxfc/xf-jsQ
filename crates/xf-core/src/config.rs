@@ -34,15 +34,6 @@ const OFFLINE_RULES: [&str; 2] = [
     "DOMAIN-SUFFIX,msftncsi.com,DIRECT",
 ];
 
-/// 开着全局代理下载游戏更新/商店资源时，这些 CDN 没必要绕到国外节点：
-/// 国内本来就有 Steam 的下载节点，直连反而更快。
-const STEAM_DOWNLOAD_RULES: [&str; 4] = [
-    "DOMAIN-SUFFIX,steamcontent.com,DIRECT",
-    "DOMAIN-SUFFIX,steamstatic.com,DIRECT",
-    "DOMAIN-SUFFIX,steamcdn-a.akamaihd.net,DIRECT",
-    "DOMAIN-SUFFIX,steampipe.akamaized.net,DIRECT",
-];
-
 /// 正在加速的游戏：进程名、安装目录、自有域名。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GameProfile {
@@ -99,7 +90,7 @@ pub struct ConfigSettings {
     pub find_process_mode: String,
     pub tun_stack: String,
     pub tun_mtu: u32,
-    /// 默认开：全局代理只代理真正需要的境外流量。
+    /// 全局代理要不要也按国内清单分流（规则代理恒分流，不看这一项）。
     pub split_china: bool,
     /// 由入口决定，不是用户设置项。
     pub global_proxy: bool,
@@ -122,7 +113,7 @@ impl Default for ConfigSettings {
             find_process_mode: "strict".to_string(),
             tun_stack: "mixed".to_string(),
             tun_mtu: DEFAULT_TUN_MTU,
-            split_china: true,
+            split_china: false,
             global_proxy: false,
             game_processes: Vec::new(),
             profile: None,
@@ -285,42 +276,138 @@ pub fn offline_rules() -> Vec<String> {
         .collect()
 }
 
-/// 规则代理的国内直连清单：按域名分流，不需要 GeoIP 数据库。
+/// 国内「大流量」直连：视频、下载与应用商店的资源 CDN。
 ///
-/// 手机端 `MihomoConfig.CN_DIRECT_RULES` 是同一份清单——两端行为要一致，
-/// 改这里时请同步改 Kotlin 那边的常量。
-pub const CN_DIRECT_RULES: [&str; 31] = [
+/// 全局代理也直连这些。它们动辄几百 KB/s 到几 MB/s，绕一趟境外节点纯亏带宽——
+/// 这正是"开着全局代理下载/更新特别慢"的原因；普通国内网站访问量小，
+/// 在全局模式下仍走节点，不影响"整机都经节点"的语义。
+///
+/// 规则代理用下面的完整清单，它是本清单的超集。
+pub const CN_BULK_DIRECT_RULES: &[&str] = &[
+    // Steam 下载节点（国内也有，直连比绕节点快得多）
+    "DOMAIN-SUFFIX,steamcontent.com,DIRECT",
+    "DOMAIN-SUFFIX,steamstatic.com,DIRECT",
+    "DOMAIN-SUFFIX,steamcdn-a.akamaihd.net,DIRECT",
+    "DOMAIN-SUFFIX,steampipe.akamaized.net,DIRECT",
+    // 视频
+    "DOMAIN-SUFFIX,bilibili.com,DIRECT",
+    "DOMAIN-SUFFIX,hdslb.com,DIRECT",
+    "DOMAIN-SUFFIX,bilivideo.com,DIRECT",
+    "DOMAIN-SUFFIX,iqiyi.com,DIRECT",
+    "DOMAIN-SUFFIX,youku.com,DIRECT",
+    "DOMAIN-SUFFIX,mgtv.com,DIRECT",
+    "DOMAIN-SUFFIX,douyin.com,DIRECT",
+    "DOMAIN-SUFFIX,douyinvod.com,DIRECT",
+    "DOMAIN-SUFFIX,snssdk.com,DIRECT",
+    "DOMAIN-SUFFIX,kuaishou.com,DIRECT",
+    "DOMAIN-SUFFIX,xunlei.com,DIRECT",
+    // 网盘与音乐
+    "DOMAIN-SUFFIX,pan.baidu.com,DIRECT",
+    "DOMAIN-SUFFIX,baidupcs.com,DIRECT",
+    "DOMAIN-SUFFIX,music.163.com,DIRECT",
+    "DOMAIN-SUFFIX,ximalaya.com,DIRECT",
+];
+
+/// 国内直连清单：规则代理（以及打开了「全局代理也直连国内」）按域名分流用。
+///
+/// 刻意不用 `GEOIP,CN,DIRECT` 打头：那条规则要求内核先拿到 GeoIP 数据库，
+/// 缺库时内核会现场去下载并卡住启动。需要 IP 级兜底时，由平台侧在有数据库的
+/// 前提下把 `GEOIP,CN,DIRECT` 追加到 `platform.extra_direct_rules`（排在域名之后）。
+pub const CN_DIRECT_RULES: &[&str] = &[
+    // 顶级域：*.cn 覆盖绝大部分国内站点与其 CDN。
     "DOMAIN-SUFFIX,cn,DIRECT",
+    // 腾讯 / 微信 / 腾讯云 / 腾讯视频
     "DOMAIN-SUFFIX,qq.com,DIRECT",
     "DOMAIN-SUFFIX,tencent.com,DIRECT",
+    "DOMAIN-SUFFIX,tencent-cloud.net,DIRECT",
     "DOMAIN-SUFFIX,myqcloud.com,DIRECT",
     "DOMAIN-SUFFIX,weixin.com,DIRECT",
-    "DOMAIN-SUFFIX,baidu.com,DIRECT",
-    "DOMAIN-SUFFIX,bdstatic.com,DIRECT",
+    "DOMAIN-SUFFIX,gtimg.com,DIRECT",
+    "DOMAIN-SUFFIX,weiyun.com,DIRECT",
+    "DOMAIN-SUFFIX,tenpay.com,DIRECT",
+    // 阿里系：淘宝、天猫、阿里云、支付宝、1688
     "DOMAIN-SUFFIX,taobao.com,DIRECT",
     "DOMAIN-SUFFIX,tmall.com,DIRECT",
     "DOMAIN-SUFFIX,alicdn.com,DIRECT",
     "DOMAIN-SUFFIX,aliyun.com,DIRECT",
+    "DOMAIN-SUFFIX,aliyuncs.com,DIRECT",
     "DOMAIN-SUFFIX,alipay.com,DIRECT",
+    "DOMAIN-SUFFIX,alipayobjects.com,DIRECT",
+    "DOMAIN-SUFFIX,1688.com,DIRECT",
+    // 百度系：搜索、静态资源、网盘、云存储
+    "DOMAIN-SUFFIX,baidu.com,DIRECT",
+    "DOMAIN-SUFFIX,bdstatic.com,DIRECT",
+    "DOMAIN-SUFFIX,baidustatic.com,DIRECT",
+    "DOMAIN-SUFFIX,baidupcs.com,DIRECT",
+    "DOMAIN-SUFFIX,bcebos.com,DIRECT",
+    // 电商 / 生活 / 出行
     "DOMAIN-SUFFIX,jd.com,DIRECT",
-    "DOMAIN-SUFFIX,163.com,DIRECT",
-    "DOMAIN-SUFFIX,126.net,DIRECT",
+    "DOMAIN-SUFFIX,pinduoduo.com,DIRECT",
+    "DOMAIN-SUFFIX,yangkeduo.com,DIRECT",
+    "DOMAIN-SUFFIX,meituan.com,DIRECT",
+    "DOMAIN-SUFFIX,meituan.net,DIRECT",
+    "DOMAIN-SUFFIX,dianping.com,DIRECT",
+    "DOMAIN-SUFFIX,ele.me,DIRECT",
+    "DOMAIN-SUFFIX,ctrip.com,DIRECT",
+    "DOMAIN-SUFFIX,qunar.com,DIRECT",
+    // 内容 / 视频 / 音乐
     "DOMAIN-SUFFIX,bilibili.com,DIRECT",
     "DOMAIN-SUFFIX,hdslb.com,DIRECT",
+    "DOMAIN-SUFFIX,bilivideo.com,DIRECT",
+    "DOMAIN-SUFFIX,iqiyi.com,DIRECT",
+    "DOMAIN-SUFFIX,youku.com,DIRECT",
+    "DOMAIN-SUFFIX,mgtv.com,DIRECT",
     "DOMAIN-SUFFIX,douyin.com,DIRECT",
+    "DOMAIN-SUFFIX,douyinvod.com,DIRECT",
+    "DOMAIN-SUFFIX,snssdk.com,DIRECT",
+    "DOMAIN-SUFFIX,toutiao.com,DIRECT",
+    "DOMAIN-SUFFIX,ixigua.com,DIRECT",
     "DOMAIN-SUFFIX,bytedance.com,DIRECT",
+    "DOMAIN-SUFFIX,kuaishou.com,DIRECT",
+    "DOMAIN-SUFFIX,163.com,DIRECT",
+    "DOMAIN-SUFFIX,126.net,DIRECT",
+    "DOMAIN-SUFFIX,127.net,DIRECT",
+    "DOMAIN-SUFFIX,kugou.com,DIRECT",
+    "DOMAIN-SUFFIX,kuwo.cn,DIRECT",
+    "DOMAIN-SUFFIX,music.163.com,DIRECT",
+    "DOMAIN-SUFFIX,ximalaya.com,DIRECT",
+    "DOMAIN-SUFFIX,xunlei.com,DIRECT",
+    "DOMAIN-SUFFIX,pan.baidu.com,DIRECT",
+    "DOMAIN-SUFFIX,baidupcs.com,DIRECT",
+    // 下载与商店 CDN（与「大流量」清单同一批，规则代理用这份完整清单）
+    "DOMAIN-SUFFIX,steamcontent.com,DIRECT",
+    "DOMAIN-SUFFIX,steamstatic.com,DIRECT",
+    "DOMAIN-SUFFIX,steamcdn-a.akamaihd.net,DIRECT",
+    "DOMAIN-SUFFIX,steampipe.akamaized.net,DIRECT",
+    // 社交 / 社区 / 资讯
     "DOMAIN-SUFFIX,zhihu.com,DIRECT",
     "DOMAIN-SUFFIX,weibo.com,DIRECT",
+    "DOMAIN-SUFFIX,sina.com.cn,DIRECT",
+    "DOMAIN-SUFFIX,sinaimg.cn,DIRECT",
     "DOMAIN-SUFFIX,xiaohongshu.com,DIRECT",
+    "DOMAIN-SUFFIX,xhscdn.com,DIRECT",
+    "DOMAIN-SUFFIX,sohu.com,DIRECT",
+    "DOMAIN-SUFFIX,ifeng.com,DIRECT",
+    // 工具 / 云 / 开发
+    "DOMAIN-SUFFIX,csdn.net,DIRECT",
+    "DOMAIN-SUFFIX,gitee.com,DIRECT",
+    "DOMAIN-SUFFIX,juejin.cn,DIRECT",
+    "DOMAIN-SUFFIX,cnblogs.com,DIRECT",
+    "DOMAIN-SUFFIX,wps.cn,DIRECT",
+    "DOMAIN-SUFFIX,360.com,DIRECT",
+    // 手机厂商与系统更新
     "DOMAIN-SUFFIX,mi.com,DIRECT",
     "DOMAIN-SUFFIX,xiaomi.com,DIRECT",
     "DOMAIN-SUFFIX,huawei.com,DIRECT",
-    "DOMAIN-SUFFIX,csdn.net,DIRECT",
-    "DOMAIN-SUFFIX,gitee.com,DIRECT",
-    "DOMAIN-SUFFIX,iqiyi.com,DIRECT",
-    "DOMAIN-SUFFIX,youku.com,DIRECT",
-    "DOMAIN-SUFFIX,steamcontent.com,DIRECT",
-    "DOMAIN-SUFFIX,steamstatic.com,DIRECT",
+    "DOMAIN-SUFFIX,vivo.com,DIRECT",
+    "DOMAIN-SUFFIX,oppo.com,DIRECT",
+    // 游戏平台 / 国内发行商（更新走这些域名，游戏内流量另有节点）
+    "DOMAIN-SUFFIX,netease.com,DIRECT",
+    "DOMAIN-SUFFIX,mihoyo.com,DIRECT",
+    "DOMAIN-SUFFIX,wanmei.com,DIRECT",
+    "DOMAIN-SUFFIX,sdo.com,DIRECT",
+    "DOMAIN-SUFFIX,4399.com,DIRECT",
+    "DOMAIN-SUFFIX,hypergryph.com,DIRECT",
 ];
 
 pub fn cn_direct_rules() -> Vec<String> {
@@ -330,8 +417,8 @@ pub fn cn_direct_rules() -> Vec<String> {
         .collect()
 }
 
-pub fn steam_download_rules() -> Vec<String> {
-    STEAM_DOWNLOAD_RULES
+pub fn cn_bulk_direct_rules() -> Vec<String> {
+    CN_BULK_DIRECT_RULES
         .iter()
         .map(|rule| (*rule).to_string())
         .collect()
@@ -435,10 +522,13 @@ pub fn build_rules(settings: &ConfigSettings) -> Vec<String> {
     if settings.global_proxy {
         rules.extend(private_rules());
         rules.extend(offline_rules());
-        // 国内直连（默认开）：全局代理只代理真正需要的境外流量。
+        // 国内大流量（视频/下载/商店 CDN）一律直连，全局代理也一样：
+        // 这些资源国内就有节点，绕境外纯属把节点带宽和用户时间一起浪费掉。
+        // 打开 split_china 时用完整清单（本清单是它的子集），否则只直连这些大流量。
         if settings.split_china {
-            rules.extend(steam_download_rules());
-            rules.push("GEOIP,CN,DIRECT".to_string());
+            rules.extend(cn_direct_rules());
+        } else {
+            rules.extend(cn_bulk_direct_rules());
         }
         rules.extend(settings.platform.extra_direct_rules.iter().cloned());
         rules.push("MATCH,GAME".to_string());
@@ -450,6 +540,7 @@ pub fn build_rules(settings: &ConfigSettings) -> Vec<String> {
     rules.extend(offline_rules());
     // 平台不支持按进程分流（Android）：整机走 GAME，和旧版手机端行为一致。
     if !settings.platform.per_process_rules {
+        rules.extend(cn_bulk_direct_rules());
         rules.extend(settings.platform.extra_direct_rules.iter().cloned());
         rules.push("MATCH,GAME".to_string());
         return rules;

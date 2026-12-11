@@ -43,6 +43,13 @@ fun formatBytes(value: Long): String {
     }
 }
 
+/// 日志时间只显示钟点：原生侧给的是「yyyy-MM-dd HH:mm:ss」（本地时区），
+/// 窄屏上一行放不下整条日期，日期本身对"刚才发生了什么"也没用。
+fun logClock(time: String): String {
+    val space = time.lastIndexOf(' ')
+    return if (space >= 0 && space < time.length - 1) time.substring(space + 1) else time
+}
+
 /// 网络类型的中文名：statusJson 给的是英文枚举，界面不该直接显示 cellular。
 fun networkLabel(type: String): String = when (type.lowercase()) {
     "wifi", "wi-fi" -> "Wi-Fi"

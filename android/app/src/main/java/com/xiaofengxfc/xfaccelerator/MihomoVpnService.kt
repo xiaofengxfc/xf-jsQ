@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.VpnService
@@ -37,6 +38,80 @@ class MihomoVpnService : VpnService() {
         /** 通知栏显示实际在用的线路，不能停在连接那一刻的节点名。 */
         fun updateNode(node: String?) {
             instance?.refreshNode(node)
+        }
+
+        /**
+         * 点下「开始代理」就立刻把"正在连接…"发出来，别等内核起来。
+         *
+         * 从点击到 startForeground 之间还隔着一次服务启动与 onStartCommand 派发，
+         * 冷启动或主线程忙的时候这段空窗肉眼可见。这里先用同一个通知 ID 占位，
+         * 服务起来后 startForeground 会直接接管它，用户不会看到第二条通知。
+         */
+        fun postConnecting(context: Context, text: String = "正在连接…") {
+            runCatching {
+                val manager = context.getSystemService(NotificationManager::class.java) ?: return
+                ensureChannel(context, manager)
+                manager.notify(NOTIFICATION_ID, buildNotification(context, text))
+            }
+        }
+
+        /**
+         * 连接没能启动（服务被拦下 / 用户没授权）时撤掉占位通知。
+         *
+         * 服务已经在跑时不能撤：那条是前台服务通知，撤掉会让 VPN 变成"没有通知的
+         * 前台服务"，系统会直接把服务杀掉。
+         */
+        fun cancelPreNotification(context: Context) {
+            if (instance != null) return
+            runCatching {
+                context.getSystemService(NotificationManager::class.java)
+                    ?.cancel(NOTIFICATION_ID)
+            }
+        }
+
+        private fun ensureChannel(context: Context, manager: NotificationManager) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+            if (manager.getNotificationChannel(CHANNEL_ID) != null) return
+            manager.createNotificationChannel(
+                NotificationChannel(
+                    CHANNEL_ID,
+                    context.getString(R.string.vpn_notification_channel),
+                    NotificationManager.IMPORTANCE_LOW,
+                ).apply {
+                    description = "显示代理连接状态"
+                    setShowBadge(false)
+                }
+            )
+        }
+
+        private fun buildNotification(context: Context, text: String): Notification {
+            val intent = Intent(context, ComposeActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            val pending = PendingIntent.getActivity(
+                context,
+                0,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                Notification.Builder(context, CHANNEL_ID)
+            } else {
+                @Suppress("DEPRECATION")
+                Notification.Builder(context)
+            }
+            builder
+                .setContentTitle("XF Accelerator")
+                .setContentText(text)
+                .setSmallIcon(R.drawable.ic_stat_xf)
+                .setContentIntent(pending)
+                .setOngoing(true)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                // Android 12 起，从后台拉起的前台服务通知默认最多延迟 10 秒才显示
+                //（点磁贴开代理、或 App 在后台时点开始，都命中这条）。
+                // IMMEDIATE 让它立刻出现——这就是"通知栏要过一会儿才冒出来"的根因。
+                builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
+            }
+            return builder.build()
         }
 
         /**
@@ -74,6 +149,21 @@ class MihomoVpnService : VpnService() {
      */
     @Volatile
     private var stopGeneration = -1
+    /**
+     * 每次停止/换模式都 +1。
+     *
+     * 换模式是"先停会话、等 1.8 秒再建下滑"，这段等待里用户完全可能按了停止：
+     * 线程醒来必须靠这个计数判断自己是不是已经过期，否则会在一个正在退出的服务上
+     * 重新拉起内核，留下一条没人管的隧道。
+     */
+    @Volatile
+    private var scopeEpoch = 0
+    /** 正在「停旧会话 → 起新会话」的换模式窗口里。这期间新的启动请求只记下来，不并行起内核。 */
+    @Volatile
+    private var switching = false
+    /** 换模式窗口里又收到的一次启动请求（用户连点不同模式）：以最后一次为准。 */
+    @Volatile
+    private var pendingScopeRequest: String? = null
     /** 当前这一轮连接的范围（global / rule / game），用于判断是否要按新模式重建。 */
     private var activeScope = ""
     /** 本次连接的范围文案（全局加速 / 仅加速 N 个游戏），和节点名一起拼成通知文本。 */
@@ -83,46 +173,33 @@ class MihomoVpnService : VpnService() {
     override fun onCreate() {
         super.onCreate()
         instance = this
-        createChannel()
+        ensureChannel(this, getSystemService(NotificationManager::class.java))
     }
 
-    private fun createChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val manager = getSystemService(NotificationManager::class.java)
-            if (manager.getNotificationChannel(CHANNEL_ID) == null) {
-                manager.createNotificationChannel(
-                    NotificationChannel(CHANNEL_ID, getString(R.string.vpn_notification_channel), NotificationManager.IMPORTANCE_LOW).apply {
-                        description = "显示代理连接状态"
-                        setShowBadge(false)
-                    }
-                )
-            }
-        }
+    private fun buildNotification(text: String): Notification = buildNotification(this, text)
+
+    private fun refreshForeground(text: String) {
+        if (text == lastNotificationText) return
+        lastNotificationText = text
+        getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, buildNotification(text))
     }
 
-    private fun buildNotification(text: String): Notification {
-        val intent = Intent(this, ComposeActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
-        val pending = PendingIntent.getActivity(this, 0, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            Notification.Builder(this, CHANNEL_ID)
+    /** 进入前台：通知必须在任何"等内核起来"的动作之前就发出去。 */
+    private fun enterForeground(text: String) {
+        val notification = buildNotification(text)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         } else {
-            @Suppress("DEPRECATION")
-            Notification.Builder(this)
+            startForeground(NOTIFICATION_ID, notification)
         }
-        return builder
-            .setContentTitle("XF Accelerator")
-            .setContentText(text)
-            .setSmallIcon(R.drawable.ic_stat_xf)
-            .setContentIntent(pending)
-            .setOngoing(true)
-            .build()
+        lastNotificationText = text
     }
 
     private fun notifyState(state: String, message: String) {
         sendBroadcast(Intent(ACTION_STATE).setPackage(packageName).putExtra(EXTRA_STATE, state).putExtra(EXTRA_MESSAGE, message))
         lastNotificationText = message
-        val manager = getSystemService(NotificationManager::class.java)
-        manager.notify(NOTIFICATION_ID, buildNotification(message))
+        getSystemService(NotificationManager::class.java)
+            .notify(NOTIFICATION_ID, buildNotification(message))
     }
 
     private fun notificationText(node: String?): String {
@@ -143,8 +220,7 @@ class MihomoVpnService : VpnService() {
         if (!started || !AppController.connected) return
         val text = notificationText(node)
         if (text == lastNotificationText) return
-        lastNotificationText = text
-        getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, buildNotification(text))
+        refreshForeground(text)
         sendBroadcast(Intent(ACTION_NODE).setPackage(packageName))
     }
 
@@ -162,42 +238,74 @@ class MihomoVpnService : VpnService() {
             return START_NOT_STICKY
         }
         if (started) {
-            // 同范围重复启动直接忽略；换范围（全局 ↔ 规则 ↔ 单游戏）就先停掉再按新范围重建。
+            // 同范围重复启动直接忽略；换范围（全局 ↔ 规则 ↔ 单游戏）就先停掉会话再按新范围重建。
             if (scope == activeScope) return START_NOT_STICKY
-            AppController.log("切换代理模式: " + scopeLabel(activeScope) + " → " + scopeLabel(scope))
-            // 隧道会短暂消失：告诉健康检查别把这当成掉线。
-            AppController.restarting = true
-            stopVpn(silent = true)
-            Thread {
-                // 等旧内核退出、端口与 TUN 释放，否则新内核会撞端口或启动超时。
-                try {
-                    Thread.sleep(1800)
-                } catch (_: InterruptedException) {
-                    return@Thread
-                }
-                runCatching {
-                    ContextCompat.startForegroundService(
-                        this,
-                        Intent(this, MihomoVpnService::class.java)
-                            .setAction(ACTION_START)
-                            .putExtra(EXTRA_SCOPE, scope),
-                    )
-                }
-            }.apply { isDaemon = true; name = "xf-restart-vpn" }.start()
+            switchScope(scope)
             return START_NOT_STICKY
         }
+        if (switching) {
+            // 上一轮换模式还在收尾：这次请求记下来，由那个线程接着起，
+            // 两边同时拉起内核会撞端口，旧会话也可能被新的连接代际当成过期。
+            pendingScopeRequest = scope
+            return START_NOT_STICKY
+        }
+        startRound(scope)
+        return START_NOT_STICKY
+    }
+
+    /**
+     * 换范围：停掉当前会话，但**不摘掉前台通知**。
+     *
+     * 以前这里是 stopVpn(silent) 之后再隔 1.8 秒用 startForegroundService 起一轮：
+     * 那段时间通知栏是空的，用户看到的就是"切个模式，通知还得过几秒才回来"。
+     * 现在服务一直留在前台，先把文案改成「正在切换代理模式…」，
+     * 新会话起来后直接换成「正在连接…」，中间没有空档。
+     */
+    private fun switchScope(scope: String) {
+        AppController.log("切换代理模式: " + scopeLabel(activeScope) + " → " + scopeLabel(scope))
+        // 隧道会短暂消失：告诉健康检查别把这当成掉线。
+        AppController.restarting = true
+        refreshForeground("正在切换代理模式…")
+        scopeEpoch += 1
+        val epoch = scopeEpoch
+        switching = true
+        pendingScopeRequest = null
+        val generation = AppController.generation()
+        stopGeneration = generation
+        stopping = true
+        val closing = vpnInterface
+        vpnInterface = null
+        started = false
+        activeScope = ""
+        scopeText = ""
+        Thread {
+            // 等旧内核退出、端口与 TUN 释放，否则新内核会撞端口或启动超时。
+            try { AppController.disconnectIfCurrent(generation) } catch (_: Exception) {}
+            try { closing?.close() } catch (_: Exception) {}
+            try {
+                Thread.sleep(1200)
+            } catch (_: InterruptedException) {
+                return@Thread
+            }
+            // 这段等待里用户可能按了停止，或又点了另一个模式：前者作废，后者以最后一次为准。
+            if (epoch != scopeEpoch || !switching || instance !== this) return@Thread
+            val next = pendingScopeRequest ?: scope
+            pendingScopeRequest = null
+            startRound(next)
+        }.apply { isDaemon = true; name = "xf-restart-vpn" }.start()
+    }
+
+    private fun startRound(scope: String) {
         started = true
         activeScope = scope
         // 新一轮启动：把上一轮可能残留的"正在停止"标记清掉，否则下面 establish 之后
         // 会把刚建好的 TUN 当成过期连接关掉。代际也一起清：这一轮如果没走 stopVpn
         // 就被系统销毁，onDestroy 要按当前代际收尾，不能被上一轮的数字挡住。
         stopping = false
+        switching = false
+        pendingScopeRequest = null
         stopGeneration = -1
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(NOTIFICATION_ID, buildNotification("正在连接…"), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-        } else {
-            startForeground(NOTIFICATION_ID, buildNotification("正在连接…"))
-        }
+        enterForeground("正在连接…")
         Thread {
             try {
                 val builder = Builder()
@@ -233,7 +341,6 @@ class MihomoVpnService : VpnService() {
                 stopVpn(silent = true)
             }
         }.start()
-        return START_NOT_STICKY
     }
 
     /**
@@ -293,16 +400,20 @@ class MihomoVpnService : VpnService() {
 
     fun stopVpn(silent: Boolean = false) {
         // AppController.disconnect() 要等 tun2socks 与内核退出，最坏会同步阻塞约 3.7 秒。
-        // onStartCommand / onDestroy 都跑在主线程（也就是 WebView 的 UI 线程），
+        // onStartCommand / onDestroy 都跑在主线程（也就是 Compose 的 UI 线程），
         // 直接在这里等会让整个界面卡住、还可能 ANR：先把收尾丢到后台线程。
         // 记下发起停止时的连接代际：收尾线程跑完时用它判断这期间用户有没有已经重新连上。
         val generation = AppController.generation()
+        scopeEpoch += 1
+        switching = false
+        pendingScopeRequest = null
         stopGeneration = generation
         stopping = true
         val closing = vpnInterface
         vpnInterface = null
         started = false
         activeScope = ""
+        scopeText = ""
         lastNotificationText = ""
         if (instance === this) instance = null
         if (!silent) notifyState("disconnected", "已停止代理")
@@ -327,10 +438,14 @@ class MihomoVpnService : VpnService() {
         // tun2socks 拿着的是 fork 前 dup 出来的那一份，隧道不会因此断。
         val recorded = stopGeneration
         val generation = if (recorded >= 0) recorded else AppController.generation()
+        scopeEpoch += 1
+        switching = false
+        pendingScopeRequest = null
         stopping = true
         val closing = vpnInterface
         vpnInterface = null
         started = false
+        scopeText = ""
         lastNotificationText = ""
         if (instance === this) instance = null
         try { closing?.close() } catch (_: Exception) {}

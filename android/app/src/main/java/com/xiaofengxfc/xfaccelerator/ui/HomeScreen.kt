@@ -38,7 +38,9 @@ fun HomeScreen(state: XfUiState, onGoGames: () -> Unit) {
     val snapshot = state.snapshot
     val connected = snapshot?.connected ?: false
     val connecting = snapshot?.connecting ?: false
-    val busy = snapshot?.busy != null || state.busyLabel != null
+    // 切模式那两秒 connected 已经是 false：状态胶囊也别翻成「未代理」。
+    val restarting = snapshot?.restarting == true
+    val busy = snapshot?.busy != null || state.busyLabel != null || restarting
 
     // 秒表在本地跑：statusJson 每 1.5 秒才轮询一次，跟着它跳会看到「两秒跳一格」。
     var now by remember { mutableStateOf(System.currentTimeMillis()) }
@@ -67,6 +69,7 @@ fun HomeScreen(state: XfUiState, onGoGames: () -> Unit) {
                 Hint(
                     when {
                         snapshot?.recovering == true -> "检测到线路异常，正在自动恢复…"
+                        snapshot?.restarting == true -> "正在按新模式重建连接，隧道会短暂中断…"
                         connected -> "连接正常，状态每 1.5 秒刷新"
                         snapshot?.nodes.isNullOrEmpty() -> "先在设置页导入订阅，再选代理模式"
                         else -> "选一种代理模式即可开始，规则代理按域名分流"
@@ -79,7 +82,7 @@ fun HomeScreen(state: XfUiState, onGoGames: () -> Unit) {
         item {
             SectionCard {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    StatusPill(connected, connecting || (state.busyLabel != null))
+                    StatusPill(connected, connecting || restarting || (state.busyLabel != null))
                     if (connected) {
                         Spacer(Modifier.width(8.dp))
                         Pill(
@@ -94,6 +97,7 @@ fun HomeScreen(state: XfUiState, onGoGames: () -> Unit) {
                     text = when {
                         connected -> snapshot?.selected ?: "自动选择中"
                         state.busyLabel != null -> state.busyLabel ?: "正在连接…"
+                        snapshot?.restarting == true -> "正在切换代理模式…"
                         else -> "点下方模式开始代理"
                     },
                     style = MaterialTheme.typography.titleLarge,
@@ -132,7 +136,7 @@ fun HomeScreen(state: XfUiState, onGoGames: () -> Unit) {
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     ModeOption(
                         title = "全局代理",
-                        detail = "所有流量都走节点",
+                        detail = "境外全走节点，国内视频与下载直连",
                         active = connected && scope == "global",
                         enabled = !busy,
                         modifier = Modifier.weight(1f),
@@ -140,7 +144,7 @@ fun HomeScreen(state: XfUiState, onGoGames: () -> Unit) {
                     )
                     ModeOption(
                         title = "规则代理",
-                        detail = "国内直连，其余走节点",
+                        detail = "国内站点直连，其余走节点",
                         active = connected && scope == "rule",
                         enabled = !busy,
                         modifier = Modifier.weight(1f),

@@ -159,15 +159,42 @@ fn private_networks_stay_direct_and_come_first() {
 }
 
 #[test]
-fn global_proxy_splits_china_traffic_by_default() {
+fn global_proxy_directs_bulk_downloads_even_without_the_china_split() {
     let mut settings = settings();
     settings.global_proxy = true;
+    settings.split_china = false;
+    let config = build(TunnelMode::Tun, &settings);
+    assert_eq!(config.rules.last().map(String::as_str), Some("MATCH,GAME"));
+    assert!(!config.rules.iter().any(|rule| rule == "MATCH,DIRECT"));
+    // 国内大流量（视频/下载/商店 CDN）直连：它们占满的是节点带宽。
+    assert!(config
+        .rules
+        .iter()
+        .any(|rule| rule == "DOMAIN-SUFFIX,steamcontent.com,DIRECT"));
+    assert!(config
+        .rules
+        .iter()
+        .any(|rule| rule == "DOMAIN-SUFFIX,hdslb.com,DIRECT"));
+    // 没开国内分流时，普通国内站点仍走节点。
+    assert!(!config
+        .rules
+        .iter()
+        .any(|rule| rule == "DOMAIN-SUFFIX,taobao.com,DIRECT"));
+}
+
+#[test]
+fn global_proxy_splits_china_when_enabled() {
+    let mut settings = settings();
+    settings.global_proxy = true;
+    settings.split_china = true;
     let config = build(TunnelMode::Tun, &settings);
     assert_eq!(config.rules.last().map(String::as_str), Some("MATCH,GAME"));
     assert!(!config.rules.iter().any(|rule| rule == "MATCH,DIRECT"));
     // 国内站点直连，下载不再被节点带宽拖慢。
-    assert!(config.rules.iter().any(|rule| rule == "GEOIP,CN,DIRECT"));
-    // Steam 下载 CDN 也直连。
+    assert!(config
+        .rules
+        .iter()
+        .any(|rule| rule == "DOMAIN-SUFFIX,cn,DIRECT"));
     assert!(config
         .rules
         .iter()
@@ -175,26 +202,12 @@ fn global_proxy_splits_china_traffic_by_default() {
     let split = config
         .rules
         .iter()
-        .position(|rule| rule == "GEOIP,CN,DIRECT")
+        .position(|rule| rule == "DOMAIN-SUFFIX,cn,DIRECT")
         .expect("缺国内直连规则");
     assert!(
         split < config.rules.len() - 1,
         "分流规则必须在 MATCH,GAME 之前"
     );
-}
-
-#[test]
-fn switching_split_china_off_sends_everything_through_the_node() {
-    let mut settings = settings();
-    settings.global_proxy = true;
-    settings.split_china = false;
-    let config = build(TunnelMode::Tun, &settings);
-    assert_eq!(config.rules.last().map(String::as_str), Some("MATCH,GAME"));
-    assert!(!config.rules.iter().any(|rule| rule.starts_with("GEOIP,CN")));
-    assert!(!config
-        .rules
-        .iter()
-        .any(|rule| rule.starts_with("DOMAIN-SUFFIX,steamcontent.com")));
 }
 
 #[test]

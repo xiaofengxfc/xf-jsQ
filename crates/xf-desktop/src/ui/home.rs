@@ -115,20 +115,20 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                 ui,
                 width,
                 "全局代理",
-                "所有流量都走节点，适合浏览器、商店与整机代理",
+                "境外流量全走节点，国内视频与下载直连",
                 global_active,
                 !busy && node_count > 0,
-                "无论域名是什么，全部交给节点",
+                "所有流量交给节点，只把国内视频/下载/商店这类大流量留在本地",
             );
             ui.add_space(12.0);
             let rule_card = mode_card(
                 ui,
                 width,
                 "规则代理",
-                "国内地址与 Steam 下载直连，其余走节点",
+                "国内站点直连，其余走节点",
                 connected && rule_active,
                 !busy && node_count > 0,
-                "按规则分流：GEOIP,CN 直连，其余走节点",
+                "按域名清单分流：国内站点直连，其余走节点（有 GeoIP 库时按 IP 再兜一层）",
             );
             // 点模式卡就直接建连：这里才是界面唯一的「开始加速」入口。
             if global_card.clicked() && !busy && node_count > 0 && !global_active {

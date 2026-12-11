@@ -53,6 +53,13 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                 });
                 ui.end_row();
 
+                ui.label(RichText::new("全局直连国内").size(12.5).color(MUTED));
+                ui.horizontal(|ui| {
+                    toggle_chip(ui, "国内站点直连", &mut app.split_china);
+                    hint(ui, "关闭时全局代理只有视频/下载这类大流量直连");
+                });
+                ui.end_row();
+
                 ui.label(RichText::new("测速地址").size(12.5).color(MUTED));
                 ui.allocate_ui_with_layout(
                     egui::Vec2::new(320.0, 32.0),

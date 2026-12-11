@@ -41,6 +41,9 @@ object MihomoManager {
 
     fun binaryPath(): File = File(appContext.applicationInfo.nativeLibraryDir, "libmihomo.so")
 
+    /** 内核的数据目录：配置、core.log 与 geoip.metadb 都放在这里。 */
+    fun dataDirPath(): File = dataDir ?: File(appContext.filesDir, "mihomo").apply { mkdirs() }
+
     fun start(config: String, tunFd: Int): Boolean {
         if (!::appContext.isInitialized) throw IllegalStateException("MihomoManager 未初始化")
         stop()

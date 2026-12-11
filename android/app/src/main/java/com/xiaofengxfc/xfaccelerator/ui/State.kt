@@ -1,7 +1,10 @@
 package com.xiaofengxfc.xfaccelerator.ui
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.VpnService
+import android.os.Build
 import androidx.activity.ComponentActivity
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -36,6 +39,8 @@ data class StatusSnapshot(
     val connected: Boolean,
     val connecting: Boolean,
     val recovering: Boolean,
+    /// 正在按新模式重建连接（全局 ↔ 规则 ↔ 单游戏）：这期间 connected 已经变 false。
+    val restarting: Boolean,
     val scope: String,
     val selected: String?,
     val network: String,
@@ -146,6 +151,7 @@ fun readStatus(): StatusSnapshot {
         connected = status.optBoolean("connected"),
         connecting = status.optBoolean("connecting"),
         recovering = status.optBoolean("recovering"),
+        restarting = status.optBoolean("restarting"),
         scope = status.optString("scope", "global"),
         selected = status.textOrNull("selected"),
         network = status.optJSONObject("network")?.optString("type").orEmpty(),
@@ -368,13 +374,43 @@ class XfUiState(
             startVpn(scopeName)
         }
     }
+
     var onNeedPermission: ((Intent) -> Unit)? = null
 
     fun onPermissionGranted() {
         startVpn(pendingScope)
     }
 
+    /**
+     * 开始连接。Android 13 起没有通知权限时前台服务的通知不会显示，
+     * 用户看到的是"连上了但通知栏什么都没有"——先要一次权限，给不给都继续连。
+     */
     private fun startVpn(scopeName: String) {
+        if (needsNotificationPermission()) {
+            pendingNotifyScope = scopeName
+            onNeedNotificationPermission?.invoke()
+            return
+        }
+        launchService(scopeName)
+    }
+
+    /** 系统弹完通知权限后接着连：拒绝也要连，只是通知栏看不到状态。 */
+    fun onNotificationPermissionResult() {
+        launchService(pendingNotifyScope)
+    }
+
+    var onNeedNotificationPermission: (() -> Unit)? = null
+    private var pendingNotifyScope: String = "global"
+
+    private fun needsNotificationPermission(): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(activity, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+
+    private fun launchService(scopeName: String) {
+        // 先把通知占位发出去：点下按钮到 onStartCommand 之间还隔着一次服务启动，
+        // 冷启动或主线程忙时那点空窗肉眼可见。
+        runCatching { MihomoVpnService.postConnecting(activity) }
         runCatching {
             ContextCompat.startForegroundService(
                 activity,
@@ -383,7 +419,10 @@ class XfUiState(
                     .putExtra(MihomoVpnService.EXTRA_SCOPE, scopeName),
             )
             message = "正在连接…"
-        }.onFailure { message = "无法启动代理服务：${it.message}" }
+        }.onFailure {
+            MihomoVpnService.cancelPreNotification(activity)
+            message = "无法启动代理服务：${it.message}"
+        }
     }
 
     fun disconnect() {
@@ -397,6 +436,8 @@ class XfUiState(
                     )
                 }
             }.onFailure { message = "断开失败：${it.message}" }
+            // 服务没起来时可能只留了一条占位通知：断开顺手清掉。
+            MihomoVpnService.cancelPreNotification(activity)
             busyLabel = null
             message = "已停止代理"
         }

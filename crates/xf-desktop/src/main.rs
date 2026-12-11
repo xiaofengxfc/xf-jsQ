@@ -525,7 +525,7 @@ async fn run_headless(options: Options) {
             Ok(alive) => println!("测速: {alive}/{} 可用", engine.nodes.len()),
             Err(error) => eprintln!("测速失败: {error}"),
         }
-        match engine.select_fastest(false).await {
+        match engine.select_fastest(false, "", None).await {
             Ok(Some(name)) => {
                 let avg = engine.fastest().and_then(|item| item.avg).unwrap_or(0.0);
                 println!("已选线路: {name}（{avg:.0} ms）");

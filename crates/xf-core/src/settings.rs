@@ -57,7 +57,9 @@ impl Default for Settings {
             switch_margin: 20,
             mixed_port: 7890,
             control_port: 9090,
-            split_china: true,
+            // 全局代理默认走「境外全走节点、国内只有大流量 CDN 直连」：
+            // 想连国内普通站点也直连的用户用规则代理，或在设置里打开「全局也直连国内」。
+            split_china: false,
             game_processes: Vec::new(),
             steam_path: String::new(),
             game_paths: BTreeMap::new(),

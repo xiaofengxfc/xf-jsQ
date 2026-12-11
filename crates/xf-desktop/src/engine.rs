@@ -398,21 +398,21 @@ fn settings_for_target(settings: &Settings, target: &AccelTarget, secret: &str) 
     config.secret = secret.to_string();
     match target {
         AccelTarget::Global => {
-            // 全局代理就是「一条不漏」：把设置里的国内直连也压掉。
+            // 全局代理：境外流量一条不漏走节点；国内大流量（视频/下载/商店 CDN）由
+            // 规则层固定直连。设置里打开「全局代理也直连国内站点」时按完整清单分流——
+            // 那个开关以前是死的（这里被写死成 false，设置页又没有入口）。
             config.global_proxy = true;
-            config.split_china = false;
+            config.split_china = settings.split_china;
             config.profile = None;
             config.region_nodes = Vec::new();
         }
         AccelTarget::Rule => {
-            // 规则代理：国内域名与 Steam 下载直连，其余走节点。
+            // 规则代理：国内域名直连，其余走节点。
             //
-            // 这里不用 `split_china`（它带 `GEOIP,CN,DIRECT`）：那条规则要求内核
-            // 先拿到 GeoIP 数据库，机器上没有 mmdb 时内核会现场下载并卡到启动超时
-            // （`.probe/verify-desktop-modes.ps1` 实测复现过）。域名清单不依赖数据库。
+            // 域名清单不依赖 GeoIP 数据库，启动即生效；有数据库时
+            // `connect_scoped` 会把 `GEOIP,CN,DIRECT` 追加到平台规则里做 IP 级兜底。
             config.global_proxy = true;
-            config.split_china = false;
-            config.platform.extra_direct_rules = xf_core::config::cn_direct_rules();
+            config.split_china = true;
             config.profile = None;
             config.region_nodes = Vec::new();
         }
@@ -426,6 +426,20 @@ fn settings_for_target(settings: &Settings, target: &AccelTarget, secret: &str) 
         }
     }
     config
+}
+
+/// 这次建连要不要按国内直连分流：规则代理恒分流，全局代理看设置，游戏分流不需要。
+fn target_splits_china(target: &AccelTarget, config: &ConfigSettings) -> bool {
+    match target {
+        AccelTarget::Rule => true,
+        AccelTarget::Global => config.split_china,
+        AccelTarget::Game { .. } => false,
+    }
+}
+
+/// 数据目录里是否有一份可用的 GeoIP 数据库（内核会从这个目录读 `geoip.metadb`）。
+fn geoip_available(store: &DataStore) -> bool {
+    xf_net::geoip::file_looks_valid(&store.data_dir().join(xf_net::geoip::GEOIP_FILE))
 }
 
 /// 一发一个节点的探测：主目标不通就地换备选目标。
@@ -664,7 +678,8 @@ impl Engine {
     }
 
     pub fn push_log(&mut self, level: &str, line: &str) {
-        let at = xf_core::usage::iso_from_ms(now_ms());
+        // 时间用本地钟点：界面上的日志要和用户自己的手表对得上，UTC 会差 8 小时。
+        let at = xf_core::usage::local_datetime(now_ms());
         self.store
             .append_app_log(&format!("[{at}] [{level}] {line}"));
         self.logs.push(LogLine {
@@ -791,6 +806,15 @@ impl Engine {
         self.shared.end_test();
         self.stop_temp_core().await;
         let mut config_settings = settings_for_target(&self.settings, &target, &self.secret);
+        // 有 GeoIP 数据库时再补一条 IP 级国内直连：域名清单总有漏网的（IP 直连、
+        // 换了域名的 CDN），按 IP 兜底能把它们也留在国内。没有数据库就只用域名清单——
+        // 缺库时那条规则会让内核当场去下载 mmdb，启动直接卡到超时。
+        if target_splits_china(&target, &config_settings) && geoip_available(&self.store) {
+            config_settings
+                .platform
+                .extra_direct_rules
+                .push("GEOIP,CN,DIRECT".to_string());
+        }
         // 端口被占（常见于上次异常退出留下的内核）时自动换端口，
         // 拦住用户只会让"系统代理/加速"看起来彻底不可用。
         config_settings.mixed_port =
@@ -1242,7 +1266,9 @@ impl Engine {
     /// 的稳定策略，免得每轮测速都把正在跑的对局拆一遍。
     async fn pick_after_test(&mut self, intent: TestIntent) -> Result<Option<String>, String> {
         if intent == TestIntent::AutoPick {
-            return self.select_fastest(intent.respect_pin()).await;
+            return self
+                .select_fastest(intent.respect_pin(), "已切换为自动选择", None)
+                .await;
         }
         self.auto_pick_if_worth(intent.respect_pin()).await
     }
@@ -1406,7 +1432,7 @@ impl Engine {
         // 用户自己挑的线路：自动选路的冷却与候选都从这里重新算。
         self.switch_guard.note_selected(Some(name), now_ms());
         self.last_switch_hold = None;
-        self.push_log("switch", &format!("已选择线路 {name}"));
+        self.push_log("switch", &format!("已选择线路: {name}"));
         Ok(())
     }
 
@@ -1414,7 +1440,19 @@ impl Engine {
     ///
     /// 区服加速时只在区内挑。`respect_pin` 为真时（后台自动测速）不碰用户锁定的线路；
     /// 用户自己点「自动选择」要传 false，否则这个按钮等于没反应。
-    pub async fn select_fastest(&mut self, respect_pin: bool) -> Result<Option<String>, String> {
+    ///
+    /// `note` 是这次切换写进日志的前缀：手动点「自动选择」与后台自动换线是两回事，
+    /// 日志必须能区分，否则用户点完看着日志会以为程序自己动了手。传空串则不写日志
+    /// （调用方自己会打印结果）。
+    ///
+    /// `from` 是切换前的线路。用户点「自动选择」时状态已经被清空，
+    /// 调用方得把原来那条线传进来，日志里才写得出「从哪条切到哪条」。
+    pub async fn select_fastest(
+        &mut self,
+        respect_pin: bool,
+        note: &str,
+        from: Option<&str>,
+    ) -> Result<Option<String>, String> {
         if respect_pin && self.settings.pinned_node && self.selected.is_some() {
             return Ok(self.selected.clone());
         }
@@ -1426,12 +1464,27 @@ impl Engine {
         // 已经是这条线路就不用再发一次切换指令：每五分钟一轮的后台测速都切一次
         // 会让内核反复断开正在跑的连接。
         if Some(name.as_str()) == self.selected.as_deref() {
+            if !note.is_empty() {
+                let ms = self.latency_of(&name).unwrap_or(0.0);
+                self.push_log("switch", &format!("{note}: 继续用 {name}（{ms:.0}ms）"));
+            }
             return Ok(best);
         }
+        // 切换前的线路要在写状态之前记下，日志里的「从哪条切到哪条」才对得上。
+        // 优先用调用方给的那条（用户点「自动选择」时状态已经清空，这里读不到）。
+        let previous = from.map(str::to_string).or_else(|| self.selected.clone());
         self.apply_selection(&name).await?;
         self.switch_guard.note_selected(Some(&name), now_ms());
         self.last_switch_hold = None;
-        self.push_log("switch", &format!("已选择线路 {name}"));
+        if !note.is_empty() {
+            let ms = self.latency_of(&name).unwrap_or(0.0);
+            let detail = match previous {
+                Some(previous) if previous == name => format!("继续用 {name}"),
+                Some(previous) => format!("{previous} → {name}"),
+                None => format!("切到 {name}"),
+            };
+            self.push_log("switch", &format!("{note}: {detail}（{ms:.0}ms）"));
+        }
         Ok(best)
     }
 
@@ -1468,7 +1521,7 @@ impl Engine {
             if !worth_switching(current_score, best_score) {
                 return Ok(current);
             }
-            return self.select_fastest(respect_pin).await;
+            return self.select_fastest(respect_pin, "自动选路", None).await;
         }
         let now = now_ms();
         let (game_running, window) = self.game_window().await;
@@ -1615,17 +1668,26 @@ impl Engine {
     /// 一条实测数据都没有时（刚导入订阅、程序刚启动）不能就什么都不做：
     /// 立刻起一轮测速，首批测完就会选线，不必等全部节点测完。
     pub async fn auto_select(&mut self) -> Result<Option<String>, String> {
+        // 点「自动选择」时状态会被清空，先把当前线路记下来，日志才能写清从哪条切到哪条。
+        let from = self.selected.clone();
         self.prefer_node(None);
-        let picked = self.select_fastest(false).await?;
+        let picked = self
+            .select_fastest(false, "已切换为自动选择", from.as_deref())
+            .await?;
         if picked.is_some() {
             return Ok(picked);
         }
+        // 一条延迟都没有（刚导入订阅/程序刚启动）：日志要说明为什么还没动线路。
+        self.push_log("info", "已切换为自动选择: 还没有测速数据，正在测一轮");
         self.start_test(TestIntent::AutoPick).await?;
         Ok(None)
     }
 
     /// 未连接时先记住想用的线路：下次建连直接用它，不必等测速。
     /// `None` 表示回到自动选择。
+    ///
+    /// 这里不写日志：调用方知道用户到底点了什么（手动选线 / 点自动选择 / 后台换线），
+    /// 结果由它们记——否则同一句"线路偏好"会顶掉真正说明动作的那一行。
     pub fn prefer_node(&mut self, name: Option<&str>) {
         match name {
             Some(name) => {
@@ -1645,10 +1707,6 @@ impl Engine {
         self.switch_guard.note_selected(name, now_ms());
         self.pending_switch = None;
         self.last_switch_hold = None;
-        self.push_log(
-            "switch",
-            &format!("线路偏好: {}", name.unwrap_or("自动选择")),
-        );
     }
 
     /// 一次健康检查：内核接口 + 当前线路。
@@ -2322,16 +2380,66 @@ mod tests {
         Settings::parse("{}")
     }
 
-    /// 全局代理：除私网与直连例外外全部走节点，不做国内分流。
+    /// 全局代理：境外流量全走节点，国内只放行大流量（视频/下载）直连。
     #[test]
-    fn global_target_routes_everything_through_the_node() {
+    fn global_target_directs_domestic_bulk_traffic() {
         let config = settings_for_target(&base_settings(), &AccelTarget::Global, "s3cret");
         let rules = build_rules(&config);
         assert_eq!(rules.last().map(String::as_str), Some("MATCH,GAME"));
         assert!(
-            !rules.iter().any(|rule| rule.starts_with("GEOIP,CN")),
-            "全局代理不该带国内直连规则: {rules:?}"
+            rules
+                .iter()
+                .any(|rule| rule == "DOMAIN-SUFFIX,steamcontent.com,DIRECT"),
+            "全局代理应直连下载 CDN: {rules:?}"
         );
+        // 普通国内站点在全局模式下仍走节点——那是规则代理的活。
+        assert!(
+            !rules
+                .iter()
+                .any(|rule| rule == "DOMAIN-SUFFIX,taobao.com,DIRECT"),
+            "全局代理不该把普通国内站点直连: {rules:?}"
+        );
+        assert!(
+            !rules.iter().any(|rule| rule.starts_with("GEOIP,CN")),
+            "没打开国内分流时不该带 IP 级直连: {rules:?}"
+        );
+    }
+
+    /// 设置里打开「全局代理也直连国内站点」后，全局模式才按完整清单分流。
+    #[test]
+    fn global_target_splits_china_when_the_setting_is_on() {
+        let mut settings = base_settings();
+        settings.split_china = true;
+        let config = settings_for_target(&settings, &AccelTarget::Global, "s3cret");
+        let rules = build_rules(&config);
+        assert!(
+            rules.iter().any(|rule| rule == "DOMAIN-SUFFIX,cn,DIRECT"),
+            "打开开关后应直连国内站点: {rules:?}"
+        );
+        assert_eq!(rules.last().map(String::as_str), Some("MATCH,GAME"));
+    }
+
+    /// 有 GeoIP 数据库时，IP 级国内直连排在域名规则之后、兜底规则之前。
+    #[test]
+    fn geoip_rule_lands_before_the_catch_all_rule() {
+        let mut config = settings_for_target(&base_settings(), &AccelTarget::Rule, "s3cret");
+        config
+            .platform
+            .extra_direct_rules
+            .push("GEOIP,CN,DIRECT".to_string());
+        let rules = build_rules(&config);
+        let geo = rules
+            .iter()
+            .position(|rule| rule == "GEOIP,CN,DIRECT")
+            .expect("缺 IP 级国内直连");
+        assert_eq!(rules.last().map(String::as_str), Some("MATCH,GAME"));
+        assert!(geo < rules.len() - 1, "GEOIP 必须排在 MATCH,GAME 之前");
+        // 域名规则先判定：能按域名直连的流量不该掉到 IP 级兜底。
+        let domain = rules
+            .iter()
+            .position(|rule| rule == "DOMAIN-SUFFIX,cn,DIRECT")
+            .expect("缺国内域名直连");
+        assert!(domain < geo, "域名规则应早于 GEOIP");
     }
 
     /// 规则代理：国内地址直连，其余走节点。
@@ -2373,6 +2481,48 @@ mod tests {
             .iter()
             .any(|rule| rule == "DOMAIN-SUFFIX,steampowered.com,GAME"));
         assert_eq!(rules.last().map(String::as_str), Some("MATCH,DIRECT"));
+    }
+
+    /// 日志时间必须是本地钟点：以前写的是 UTC ISO，比本地慢 8 小时，
+    /// 用户拿日志对时间永远对不上现场。
+    #[test]
+    fn log_time_is_local_wall_clock() {
+        let mut engine = engine_with_nodes(&["香港 01"]);
+        engine.push_log("info", "测试");
+        let at = engine
+            .logs
+            .last()
+            .map(|item| item.at.clone())
+            .unwrap_or_default();
+        assert_eq!(at.len(), "2026-12-11 11:27:40".len(), "{at}");
+        assert!(
+            at.contains(' ') && !at.contains('T') && !at.contains('Z'),
+            "{at}"
+        );
+    }
+
+    /// 点「自动选择」写的是手动动作，不能和后台自动换线混成同一句。
+    #[tokio::test]
+    async fn auto_select_logs_what_the_user_asked_for() {
+        let mut engine = engine_with_nodes(&["香港 01", "日本 02"]);
+        engine.latencies = vec![latency("香港 01", 60.0), latency("日本 02", 40.0)];
+        engine.selected = Some("香港 01".to_string());
+
+        let picked = engine.auto_select().await.expect("自动选择应成功");
+        assert_eq!(picked.as_deref(), Some("日本 02"));
+        let line = engine
+            .logs
+            .iter()
+            .rev()
+            .find(|item| item.level == "switch")
+            .map(|item| item.line.clone())
+            .unwrap_or_default();
+        assert!(line.starts_with("已切换为自动选择:"), "{line}");
+        assert!(line.contains("香港 01 → 日本 02"), "{line}");
+        assert!(
+            !line.contains("自动选路"),
+            "手动动作不该写成后台自动换线: {line}"
+        );
     }
 
     /// 建临时数据目录，塞进几个节点，得到一个可以直接断言选路结果的引擎。
@@ -2535,7 +2685,7 @@ mod tests {
         engine.settings.pinned_node = true;
 
         // 后台自动测速要尊重锁定：不能把用户特意挑的线路换掉。
-        let kept = engine.select_fastest(true).await;
+        let kept = engine.select_fastest(true, "", None).await;
         assert!(
             matches!(kept, Ok(Some(ref name)) if name == "香港 01"),
             "锁定时不该改线路"

@@ -279,9 +279,9 @@ object AppController {
         synchronized(logs) {
             logs.add(
                 LogEntry(
-                    SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
-                        timeZone = java.util.TimeZone.getTimeZone("UTC")
-                    }.format(Date()),
+                    // 本地钟点：界面上的日志要和用户自己的手表对得上（以前写的是 UTC，
+                    // 比本地慢 8 小时，出了问题按时间对不上现场）。
+                    SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date()),
                     level,
                     line
                 )
@@ -340,6 +340,9 @@ object AppController {
             .put("connected", connected)
             // 自愈中：界面据此显示「正在自动恢复」，不用把瞬时故障报成错误。
             .put("recovering", recovering)
+            // 正在按新模式重建：界面据此显示「正在切换代理模式…」，
+            // 那两秒里 connected 已经是 false，不写这一项就会闪一下「未代理」。
+            .put("restarting", restarting)
             // 绝对时间戳，页面每秒自己重算；不是「已加速多少毫秒」，免得轮询间隔把计时卡住。
             .put("connectedSince", if (connected) connectedAt else 0L)
             .put("network", NetworkState.detect(appContext))
@@ -560,7 +563,7 @@ object AppController {
         if (MihomoManager.running && !connected) return
         if (nodes.isEmpty()) throw IllegalStateException("请先导入订阅")
         val secret = MihomoManager.newSecret()
-        MihomoManager.start(MihomoConfig.build(nodes, prefs, 0, secret, prefs.testUrl), 0)
+        MihomoManager.start(MihomoConfig.build(nodes, 0, secret), 0)
         coreVersion = MihomoManager.version()
         log("测速内核已启动")
     }
@@ -787,9 +790,21 @@ object AppController {
         log("暂不自动换线（" + hold.reason + detail + "）：候选 " + best + " 为 " + bestAvg + "ms")
     }
 
-    /** 立刻切到这条线路（该不该切由调用方判断）。 */
-    private fun switchTo(name: String, avg: Int, window: GameWindow = GameWindow.IDLE) {
-        val from = selected
+    /**
+     * 立刻切到这条线路（该不该切由调用方判断）。
+     *
+     * `note` 是这次切换的来由：手动点「自动选择」与后台自己换线要能区分开，
+     * 否则用户点完看着日志会以为程序自己动了手。`from` 是切换前的线路，
+     * 由调用方在清空状态之前记下，日志里的「从哪条切到哪条」才对得上。
+     */
+    private fun switchTo(
+        name: String,
+        avg: Int,
+        window: GameWindow = GameWindow.IDLE,
+        note: String = "自动选路",
+        from: String? = selected,
+    ) {
+        val center = selected
         if (connected) {
             // 切换失败就不能改状态：否则界面显示走新线路、内核其实还在旧线路上，
             // 而且下一轮 applyAutoSelection 会因为 best == selected 直接放弃。
@@ -803,13 +818,16 @@ object AppController {
         selected = name
         prefs.selectedNode = name
         // 换过线就进入冷却：刚换完立刻又换，等于把连接连着重置两次。
-        switchGuard.recordSwitch(from, System.currentTimeMillis())
+        // 用切换前那条线路记冷却（手动点自动选择时状态已被清空，不能拿它当"来源"）。
+        switchGuard.recordSwitch(center ?: from, System.currentTimeMillis())
         // 线路已经换成这条了：排队等窗口的候选与流量画像一起作废。
         pendingSwitch = null
         gameTrafficCache = null
         lastSwitchHold = null
         val suffix = if (activeScope == "game") "（" + window.label + "窗口）" else ""
-        log("自动选路: " + (from ?: "初始") + " → " + name + " (" + avg + "ms)" + suffix, "switch")
+        val previous = from ?: "初始"
+        val detail = if (previous == name) "继续用 $name" else "$previous → $name"
+        log("$note: $detail ($avg ms)$suffix", "switch")
         syncNotificationNode()
     }
 
@@ -1076,13 +1094,22 @@ object AppController {
                 bestNode(pool) ?: remembered ?: pool.firstOrNull()?.name
             }
             if (selected.isNullOrBlank()) throw IllegalStateException("没有可用节点，请先导入订阅")
+            // 规则代理的分流口径写进日志：域名清单总是生效，IP 级兜底要看有没有数据库。
+            // 用户拿日志对「为什么这条流量走了节点」时，这句话能省一轮排查。
+            if (activeScope == "rule") {
+                log(
+                    if (MihomoConfig.geoipAvailable()) {
+                        "规则代理: 国内域名清单 + GeoIP 库直连"
+                    } else {
+                        "规则代理: 国内域名清单直连（没有可用的 GeoIP 数据库）"
+                    }
+                )
+            }
             // mihomo 只负责本地 SOCKS/HTTP 代理；TUN 转发交给 tun2socks。
             val config = MihomoConfig.build(
                 nodes,
-                prefs,
                 0,
                 MihomoManager.newSecret(),
-                prefs.testUrl,
                 ruleMode = activeScope == "rule",
             )
             MihomoManager.start(config, 0)
@@ -1491,10 +1518,8 @@ object AppController {
         runCatching { MihomoManager.stop() }
         val config = MihomoConfig.build(
             nodes,
-            prefs,
             0,
             MihomoManager.newSecret(),
-            prefs.testUrl,
             ruleMode = activeScope == "rule",
         )
         MihomoManager.start(config, 0)
@@ -1547,6 +1572,8 @@ object AppController {
 
     fun selectNode(name: String): JSONObject {
         if (name.isBlank()) {
+            // 切换前的线路要在清空状态之前记下：日志里的「从哪条切到哪条」才对得上。
+            val previous = selected
             selected = null
             prefs.selectedNode = ""
             prefs.pinnedNode = false
@@ -1561,15 +1588,15 @@ object AppController {
             gameTrafficCache = null
             lastSwitchHold = null
             if (best != null && bestAvg != null) {
-                switchTo(best, bestAvg)
+                switchTo(best, bestAvg, note = "已切换为自动选择", from = previous)
             } else {
                 // 一条实测数据都没有：马上起一轮测速，首批测完就会选线，
                 // 不必等用户去设置页点「全部测速」。
+                log("已切换为自动选择（还没有测速数据，正在测一轮）", "switch")
                 Thread { runCatching { if (!testing) testNodes(quiet = true) } }
                     .apply { isDaemon = true }
                     .start()
             }
-            log("已切换为自动选择")
         } else {
             val node = nodes.firstOrNull { it.name == name } ?: throw IllegalArgumentException("节点不存在")
             selected = node.name
@@ -1583,7 +1610,7 @@ object AppController {
             pendingSwitch = null
             gameTrafficCache = null
             lastSwitchHold = null
-            log("已选择节点: " + node.name)
+            log("已选择线路: " + node.name)
             // 手动选到区外节点不拦着用户，但要说清代价：这条线路不经过本区服机房。
             val pool = regionPool()
             val region = activeRegion
