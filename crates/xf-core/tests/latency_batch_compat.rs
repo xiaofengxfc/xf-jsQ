@@ -106,14 +106,14 @@ fn the_batch_cursor_eventually_covers_every_node() {
 
 #[test]
 fn a_jittery_line_does_not_beat_a_steadier_but_slower_one() {
-    // 100ms 但抖动 40ms（综合分 160）对上 120ms 但很稳（120）：游戏里后者更好用。
+    // 100ms 但抖动 40ms（综合分 160）对上 120ms 但很稳（120）：实际体验后者更好用。
     let mut jittery = NodeLatency::sample("A", 100.0);
     jittery.jitter = 40.0;
     jittery.score = score_of(100.0, 40.0, 0.0);
     let steady = NodeLatency::sample("B", 120.0);
     let dead = DeadNodes::default();
     assert_eq!(
-        pick_switch_target(None, &[jittery, steady], None, &dead, 0).as_deref(),
+        pick_switch_target(None, &[jittery, steady], &dead, 0).as_deref(),
         Some("B")
     );
 }

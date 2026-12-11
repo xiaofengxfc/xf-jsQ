@@ -63,7 +63,6 @@ impl Capture {
 fn file_stem(page: Page) -> &'static str {
     match page {
         Page::Home => "home",
-        Page::Library => "library",
         Page::Nodes => "nodes",
         Page::Subscriptions => "subscriptions",
         Page::Settings => "settings",

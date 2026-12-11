@@ -208,56 +208,6 @@ impl CoreClient {
         Ok((download, upload))
     }
 
-    /// 某个分组上的连接，以及每条连接自建立以来的累计收发字节。
-    ///
-    /// 换线影响的就是这一批连接：内核换组不拆已建立的连接，只有新连接走新线路，
-    /// 所以"此刻有没有对局流量"就等价于"这组连接有没有在收发"。
-    /// `chains` 是 `[节点名, 分组名]`（实测 1.19.34），按分组名精确匹配，不做子串判断。
-    ///
-    /// 返回**逐条**的累计字节而不是总量：连接会随请求不断新建/关闭，拿"两次采样的总量
-    /// 相减"会把"旧连接关了、新连接刚开始"算成 0 增量——游戏里明明在跑，却被判成没流量。
-    /// 调用方按 id 求增量才不会被连接的更替骗到（见 engine 的 `game_traffic`）。
-    pub async fn game_connections(&self, group: &str) -> Result<Vec<(String, u64)>, CoreError> {
-        let payload = self
-            .request(
-                reqwest::Method::GET,
-                "/connections",
-                None,
-                Duration::from_secs(3),
-            )
-            .await?;
-        let list = payload
-            .get("connections")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let mut out = Vec::with_capacity(list.len());
-        for item in list {
-            let in_group = item
-                .get("chains")
-                .and_then(Value::as_array)
-                .map(|chains| {
-                    chains
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .any(|name| name == group)
-                })
-                .unwrap_or(false);
-            if !in_group {
-                continue;
-            }
-            let id = item
-                .get("id")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            let bytes = item.get("download").and_then(Value::as_u64).unwrap_or(0)
-                + item.get("upload").and_then(Value::as_u64).unwrap_or(0);
-            out.push((id, bytes));
-        }
-        Ok(out)
-    }
-
     /// 等到内核接口可用为止。带上进程存活检查：内核已经退出时立刻失败，
     /// 不要傻等到超时（旧版在这里白等了 20 秒才报"等待 API 超时"）。
     pub async fn wait_ready(

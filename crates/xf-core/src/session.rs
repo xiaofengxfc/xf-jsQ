@@ -39,18 +39,13 @@ pub const NETWORK_BUSY_BYTES_PER_SEC: u64 = 300 * 1024;
 
 /// 要不要做一次全量测速。
 ///
-/// 游戏正在跑时只探当前线路；刚连上的静默期内也不扫；
-/// 间隔有 60 秒下限，防止设置过小把 178 个节点测爆。
+/// 刚连上的静默期内不扫；间隔有 60 秒下限，防止设置过小把 178 个节点测爆。
 pub fn should_run_full_test(
     now: i64,
     last_full_at: i64,
     full_interval_ms: i64,
-    game_running: bool,
     not_before: i64,
 ) -> bool {
-    if game_running {
-        return false;
-    }
     if now < not_before {
         return false;
     }
@@ -63,8 +58,6 @@ pub enum AutoRound {
     /// 代理上正跑着流量：这一轮整个跳过，不测速也不探测。
     Skip,
     FullTest,
-    /// 游戏正在跑：只测一小批，够自动选路判断"有没有更好的线路"，又不去抢游戏带宽。
-    GameBatch,
     ProbeCurrent,
 }
 
@@ -72,35 +65,13 @@ pub fn auto_round_plan(
     now: i64,
     last_full_at: i64,
     full_interval_ms: i64,
-    game_running: bool,
     not_before: i64,
     network_busy: bool,
 ) -> AutoRound {
     if network_busy {
         return AutoRound::Skip;
     }
-    if game_running {
-        // 游戏里不做全量测速（178 个节点的探测会把带宽和连接数占满），但也不能一直不测：
-        // 那样自动选路手里全是几十分钟前的数据，"游戏期间也能自动选择"等于没做。
-        // 折中是每到一个间隔只测一小批候选——探测本身是几十字节的 204，走的是别的节点，
-        // 不碰游戏正在用的那条连接。
-        if now < not_before {
-            return AutoRound::ProbeCurrent;
-        }
-        let interval = full_interval_ms.max(FULL_TEST_FLOOR_MS);
-        return if now - last_full_at >= interval {
-            AutoRound::GameBatch
-        } else {
-            AutoRound::ProbeCurrent
-        };
-    }
-    if should_run_full_test(
-        now,
-        last_full_at,
-        full_interval_ms,
-        game_running,
-        not_before,
-    ) {
+    if should_run_full_test(now, last_full_at, full_interval_ms, not_before) {
         AutoRound::FullTest
     } else {
         AutoRound::ProbeCurrent
@@ -110,14 +81,6 @@ pub fn auto_round_plan(
 /// 刚连上那一刻算出的全量测速静默期截止时间。
 pub fn full_test_not_before(connected_at: i64) -> i64 {
     connected_at + FULL_TEST_GRACE_MS
-}
-
-/// 后台测速（不是用户点的）跑到一半游戏启动了：剩下的批次该让路。
-///
-/// 全量测速一轮要开十几个并发连接、扫上百个节点，和游戏抢的正是带宽与连接数；
-/// 已测到的结果保留即可，没测到的节点沿用上一轮的值，没必要非测完不可。
-pub fn should_abort_test_round(background: bool, game_running: bool) -> bool {
-    background && game_running
 }
 
 /// 两次采样之间的速率是否算"用户在下载/看视频"。
@@ -286,16 +249,11 @@ impl DeadNodes {
 pub fn pick_recovery_node(
     nodes: &[String],
     exclude: Option<&str>,
-    allowed: Option<&[String]>,
     dead: &DeadNodes,
     now: i64,
 ) -> Option<String> {
     let scoped: Vec<&String> = nodes
         .iter()
-        .filter(|name| match allowed {
-            Some(pool) => pool.contains(*name),
-            None => true,
-        })
         .filter(|name| Some(name.as_str()) != exclude)
         .collect();
     if let Some(fresh) = scoped.iter().find(|name| !dead.is_dead(name, now)) {
@@ -309,7 +267,7 @@ pub fn pick_recovery_node(
 /// 一条线路的测速记录。
 ///
 /// 除了平均延迟还要留着抖动与丢包：只按平均值排序会偏爱"偶尔很快、经常抽"的线路，
-/// 游戏里就是延迟忽高忽低。`score` 是三者合成的结果，选路一律按它排。
+/// 用户感受到的就是延迟忽高忽低。`score` 是三者合成的结果，选路一律按它排。
 #[derive(Debug, Clone, PartialEq)]
 pub struct NodeLatency {
     pub name: String,
@@ -520,12 +478,9 @@ pub fn plan_test_batch(
 }
 
 /// 换到一条实测可用、延迟最低的线路。
-///
-/// 区服加速时只在区内换线：跨区"备用线路"等于把游戏换到另一个服务器区域。
 pub fn pick_switch_target(
     current: Option<&str>,
     nodes: &[NodeLatency],
-    allowed: Option<&[String]>,
     dead: &DeadNodes,
     now: i64,
 ) -> Option<String> {
@@ -534,10 +489,6 @@ pub fn pick_switch_target(
         .filter(|node| Some(node.name.as_str()) != current)
         .filter(|node| node.avg.is_some())
         .filter(|node| !dead.is_dead(&node.name, now))
-        .filter(|node| match allowed {
-            Some(pool) => pool.contains(&node.name),
-            None => true,
-        })
         .collect();
     candidates.sort_by(|left, right| {
         left.score
@@ -558,84 +509,10 @@ pub const SWITCH_COOLDOWN_MS: i64 = 90_000;
 pub const SWITCH_CONFIRM_GAP_MS: i64 = 45_000;
 /// "当前线路被明显更快的线路压过"要确认的轮数：单轮测速的偶发抢先不算数。
 pub const SWITCH_CONFIRM_ROUNDS: u32 = 2;
-/// 刚被换走的线路在这段时间内回头要更难：A→B→A 来回跳，游戏里就是连着掉两次。
+/// 刚被换走的线路在这段时间内回头要更难：A→B→A 来回跳，每次都是一次重连。
 pub const SWITCH_BACKOFF_MS: i64 = 600_000;
 /// 回头门槛的放大倍数（领先幅度与领先比例一起放大）。
 pub const SWITCH_BACKOFF_FACTOR: f64 = 1.5;
-/// 游戏进行中，只有当前线路慢到这个绝对值以上……
-pub const GAME_HOLD_SLOW_MS: f64 = 300.0;
-/// ……并且比候选慢这么多倍，才算"确实不能玩了"，允许为速度换线。
-pub const GAME_HOLD_SLOW_FACTOR: f64 = 3.0;
-/// 游戏里一轮小批测速的规模：够刷新"当前线路 + 几条最优候选"，又不占游戏带宽。
-pub const GAME_BATCH_SIZE: usize = 8;
-/// 走 GAME 分组的流量达到这个速率，就按"对局中"处理。
-///
-/// 门槛刻意压得极低，只用来区分"在对局里交换数据"和"完全没有交换"：
-/// - 在线对局是"小包高频"，位置同步加语音也就几 KB/s，按 8KB/s 判会把真正的对局
-///   全判成"低流量"，于是对局中照样换线——而换线正是掉线的来源。
-/// - 高延迟线路上单条 TCP 在 700ms 采样窗口里也就能挪几百字节（实测 3.6 秒 RTT 的
-///   线路满速下载只到 1～3KB/s），按 KB/s 定门槛会把"正在下载的游戏"也判成低流量。
-/// - 所以只要求窗口里"动过几个包"：大厅/加载页要么完全没包（Idle），
-///   要么是 CDN 大包的突发（会判成 Active，宁可保守）。
-pub const GAME_ACTIVE_BYTES_PER_SEC: u64 = 512;
-
-/// 游戏进行中，当前线路是不是已经烂到"不换也是掉线"。
-///
-/// 只有这时候才值得在对局流量正在跑的时候换：反正玩家已经不能玩了，
-/// 换一条新线路的代价（一次重连）比继续卡着小。
-pub fn game_line_unusable(current_avg: f64, best_avg: f64) -> bool {
-    current_avg > GAME_HOLD_SLOW_MS && current_avg >= best_avg * GAME_HOLD_SLOW_FACTOR
-}
-
-/// 游戏流量画像：来自内核 `/connections` 里 `chains` 含 GAME 分组的那批连接。
-///
-/// 只统计真正走加速节点组的连接：游戏范围下那是游戏的流量，其它应用走 DIRECT，
-/// 不会被算进来。换线影响面就等于这批连接。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct GameTraffic {
-    pub connections: usize,
-    pub bytes_per_sec: u64,
-}
-
-/// 现在能不能安全换线。
-///
-/// 实测（mihomo 1.19.34，一条长连接 + 中途 `PUT /proxies/GAME`）：换组不会拆掉
-/// 已经建立的连接，旧连接继续走老线路，只有**新**连接走新线路。所以"换线掉线"
-/// 真正伤到玩家的是：游戏新开/重连的会话换了出口 IP，服务端认不出这是同一个人。
-/// 于是判定标准不是"有没有连接"，而是"此刻有没有对局流量"。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GameWindow {
-    /// 没有游戏流量：换线不影响任何在跑的会话。
-    Idle,
-    /// 有游戏连接，但只有心跳级流量（大厅/排队/加载）：换线风险低。
-    Light,
-    /// 对局流量正在跑：换线会让新会话换出口 IP，游戏可能判掉线。
-    Active,
-}
-
-impl GameWindow {
-    /// 读不到流量数据时按最保守的算：宁可这一轮不换，也不赌一次掉线。
-    pub fn from_traffic(traffic: Option<&GameTraffic>) -> Self {
-        match traffic {
-            None => GameWindow::Active,
-            Some(item) if item.connections == 0 => GameWindow::Idle,
-            Some(item) if item.bytes_per_sec >= GAME_ACTIVE_BYTES_PER_SEC => GameWindow::Active,
-            Some(_) => GameWindow::Light,
-        }
-    }
-
-    pub fn is_active(self) -> bool {
-        self == GameWindow::Active
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            GameWindow::Idle => "游戏空闲",
-            GameWindow::Light => "游戏低流量",
-            GameWindow::Active => "对局进行中",
-        }
-    }
-}
 
 /// 自动换线被暂缓的原因。写进日志让用户知道"不是没测，是故意没换"。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -646,8 +523,6 @@ pub enum SwitchHold {
     CoolingDown,
     /// 同一个候选还没被连续确认。
     Unconfirmed,
-    /// 游戏对局正在进行，当前线路还能用：等一个没有对局流量的窗口再换。
-    GameRunning,
 }
 
 impl SwitchHold {
@@ -656,7 +531,6 @@ impl SwitchHold {
             SwitchHold::NotWorth => "新线路领先幅度不够",
             SwitchHold::CoolingDown => "刚换过线路，冷却中",
             SwitchHold::Unconfirmed => "候选线路还需要再确认一轮",
-            SwitchHold::GameRunning => "对局进行中，保持当前线路",
         }
     }
 }
@@ -668,10 +542,10 @@ struct SwitchCandidate {
     last_at: i64,
 }
 
-/// 自动换线的稳定策略：领先门槛、连续确认、换线冷却、回头门槛、游戏中保持线路。
+/// 自动换线的稳定策略：领先门槛、连续确认、换线冷却、回头门槛。
 ///
 /// 这些都是"该不该切"的判定，和具体内核/IO 无关，放在这里两端（桌面、Android）
-/// 能照着同一套规则实现。自动换线拆掉的是一条正在跑的对局，宁可晚一轮也不能抖。
+/// 能照着同一套规则实现。换线会把正在跑的连接重来一遍，宁可晚一轮也不能抖。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SwitchGuard {
     last_switch_at: i64,
@@ -711,15 +585,10 @@ impl SwitchGuard {
     ///
     /// `current` 是当前线路与它实测到的平均延迟。当前线路没有可用数据时，
     /// 换线属于"救"而不是"优化"，不受冷却与确认限制（不然死线路上会一直等着）。
-    ///
-    /// `window` 是此刻的游戏流量窗口：对局流量正在跑时不为速度换线——换线本身不拆
-    /// 已建立的连接，但游戏新开的会话会换出口 IP，玩家那边就是一次掉线。等流量落到
-    /// 大厅/加载那种心跳级，或者对局结束（`Idle`）再换。
     pub fn decide(
         &mut self,
         current: Option<(&str, Option<f64>)>,
         best: (&str, f64),
-        window: GameWindow,
         now: i64,
     ) -> Result<(), SwitchHold> {
         let Some((current_name, current_avg)) = current else {
@@ -751,10 +620,6 @@ impl SwitchGuard {
         }
         if self.candidate_rounds(best.0, now) < SWITCH_CONFIRM_ROUNDS {
             return Err(SwitchHold::Unconfirmed);
-        }
-        // 对局流量正在跑：当前线路还能玩就先不换，把换线留到下一个没有对局流量的窗口。
-        if window.is_active() && !game_line_unusable(current_avg, best.1) {
-            return Err(SwitchHold::GameRunning);
         }
         if self.last_switch_at > 0 && now - self.last_switch_at < SWITCH_COOLDOWN_MS {
             return Err(SwitchHold::CoolingDown);
@@ -847,14 +712,10 @@ pub fn test_order(
 ///
 /// 分数被作废（无穷大）的线路不算可用：那是这一轮没测通、只是先留着上一轮延迟给界面看的，
 /// 挑它等于把连接切到一条刚才根本走不通的线路上。
-pub fn fastest_node(nodes: &[NodeLatency], allowed: Option<&[String]>) -> Option<String> {
+pub fn fastest_node(nodes: &[NodeLatency]) -> Option<String> {
     nodes
         .iter()
         .filter(|node| node.avg.is_some() && node.score.is_finite())
-        .filter(|node| match allowed {
-            Some(pool) => pool.contains(&node.name),
-            None => true,
-        })
         .min_by(|left, right| {
             left.score
                 .partial_cmp(&right.score)

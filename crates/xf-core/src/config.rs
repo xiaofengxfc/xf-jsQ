@@ -1,11 +1,7 @@
 //! mihomo 内核配置生成。
 //!
-//! 规则由"从哪个页面点的加速"决定，不再由设置项决定：
-//! - 代理页 / 控制中心磁贴：`global_proxy`，除私网外全部走 GAME；
-//! - 游戏页：只把该游戏的进程、目录与域名送进 GAME，其余一律 DIRECT。
-//!
-//! 以前游戏页也用 `MATCH,GAME` 收尾，等于非游戏流量一起被代理，
-//! 用户看到的是"只选了一个游戏，整机都在加速"。
+//! 连接目标只有一种：全局代理。除私网与离线探测域名外，全部流量走 GAME 分组；
+//! 国内大流量（视频/下载/商店 CDN）恒直连，打开 `split_china` 时按完整国内清单分流。
 
 use crate::protocols::{sanitize_proxy, ProxyNode};
 use serde::{Deserialize, Serialize};
@@ -34,16 +30,6 @@ const OFFLINE_RULES: [&str; 2] = [
     "DOMAIN-SUFFIX,msftncsi.com,DIRECT",
 ];
 
-/// 正在加速的游戏：进程名、安装目录、自有域名。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct GameProfile {
-    pub id: String,
-    pub name: String,
-    pub processes: Vec<String>,
-    pub dirs: Vec<String>,
-    pub domains: Vec<String>,
-}
-
 /// 平台差异：桌面端自己建 TUN，Android 由 VpnService 交 fd 给内核。
 ///
 /// 这些字段是两份配置**唯一**合法的不一致之处。规则表、DNS 模板、proxy-groups
@@ -63,8 +49,6 @@ pub struct PlatformOptions {
     /// Android 用它给 Google Play 的国内缓存段（203.208.32.0/19）开直连：
     /// 那段流量走境外节点会 302 超时，下载卡在很低的速率。
     pub extra_direct_rules: Vec<String>,
-    /// 是否支持按进程/目录分流。Android 不支持，只能整机走 GAME。
-    pub per_process_rules: bool,
 }
 
 impl Default for PlatformOptions {
@@ -75,7 +59,6 @@ impl Default for PlatformOptions {
             dns_mode: None,
             find_process_mode: None,
             extra_direct_rules: Vec::new(),
-            per_process_rules: true,
         }
     }
 }
@@ -90,14 +73,8 @@ pub struct ConfigSettings {
     pub find_process_mode: String,
     pub tun_stack: String,
     pub tun_mtu: u32,
-    /// 全局代理要不要也按国内清单分流（规则代理恒分流，不看这一项）。
+    /// 要不要按国内清单分流（关掉时只直连视频/下载这类大流量）。
     pub split_china: bool,
-    /// 由入口决定，不是用户设置项。
-    pub global_proxy: bool,
-    pub game_processes: Vec<String>,
-    pub profile: Option<GameProfile>,
-    /// 区内节点名，用于把 GAME 组里的本区线路排到前面。
-    pub region_nodes: Vec<String>,
     /// 平台差异（TUN fd / auto-route / dns-mode）。桌面端用默认值。
     pub platform: PlatformOptions,
 }
@@ -114,10 +91,6 @@ impl Default for ConfigSettings {
             tun_stack: "mixed".to_string(),
             tun_mtu: DEFAULT_TUN_MTU,
             split_china: false,
-            global_proxy: false,
-            game_processes: Vec::new(),
-            profile: None,
-            region_nodes: Vec::new(),
             platform: PlatformOptions::default(),
         }
     }
@@ -137,7 +110,6 @@ impl ConfigSettings {
                 DEFAULT_TUN_MTU
             },
             split_china: settings.split_china,
-            game_processes: settings.game_processes.clone(),
             ..Self::default()
         }
     }
@@ -284,11 +256,6 @@ pub fn offline_rules() -> Vec<String> {
 ///
 /// 规则代理用下面的完整清单，它是本清单的超集。
 pub const CN_BULK_DIRECT_RULES: &[&str] = &[
-    // Steam 下载节点（国内也有，直连比绕节点快得多）
-    "DOMAIN-SUFFIX,steamcontent.com,DIRECT",
-    "DOMAIN-SUFFIX,steamstatic.com,DIRECT",
-    "DOMAIN-SUFFIX,steamcdn-a.akamaihd.net,DIRECT",
-    "DOMAIN-SUFFIX,steampipe.akamaized.net,DIRECT",
     // 视频
     "DOMAIN-SUFFIX,bilibili.com,DIRECT",
     "DOMAIN-SUFFIX,hdslb.com,DIRECT",
@@ -374,11 +341,6 @@ pub const CN_DIRECT_RULES: &[&str] = &[
     "DOMAIN-SUFFIX,xunlei.com,DIRECT",
     "DOMAIN-SUFFIX,pan.baidu.com,DIRECT",
     "DOMAIN-SUFFIX,baidupcs.com,DIRECT",
-    // 下载与商店 CDN（与「大流量」清单同一批，规则代理用这份完整清单）
-    "DOMAIN-SUFFIX,steamcontent.com,DIRECT",
-    "DOMAIN-SUFFIX,steamstatic.com,DIRECT",
-    "DOMAIN-SUFFIX,steamcdn-a.akamaihd.net,DIRECT",
-    "DOMAIN-SUFFIX,steampipe.akamaized.net,DIRECT",
     // 社交 / 社区 / 资讯
     "DOMAIN-SUFFIX,zhihu.com,DIRECT",
     "DOMAIN-SUFFIX,weibo.com,DIRECT",
@@ -401,7 +363,7 @@ pub const CN_DIRECT_RULES: &[&str] = &[
     "DOMAIN-SUFFIX,huawei.com,DIRECT",
     "DOMAIN-SUFFIX,vivo.com,DIRECT",
     "DOMAIN-SUFFIX,oppo.com,DIRECT",
-    // 游戏平台 / 国内发行商（更新走这些域名，游戏内流量另有节点）
+    // 国内平台站点（域名本身在国内，直连更快）
     "DOMAIN-SUFFIX,netease.com,DIRECT",
     "DOMAIN-SUFFIX,mihoyo.com,DIRECT",
     "DOMAIN-SUFFIX,wanmei.com,DIRECT",
@@ -456,111 +418,21 @@ pub fn build_dns(tun_enabled: bool, dns_port: u16) -> DnsConfig {
     }
 }
 
-/// 组内顺序：本区服节点排在前面，其它节点留在后面。
-///
-/// 顺序不是装饰——按区服加速时，内核第一次选线路和用户手动翻列表都按这个顺序看，
-/// 区服外的节点排在后面就不会被误当成同区线路（仍然可选，只是不主动选）。
-pub fn region_first(names: &[String], region_names: &[String]) -> Vec<String> {
-    let mut preferred: Vec<String> = Vec::new();
-    for name in region_names {
-        if names.iter().any(|item| item == name) && !preferred.contains(name) {
-            preferred.push(name.clone());
-        }
-    }
-    let mut out = preferred.clone();
-    for name in names {
-        if !preferred.contains(name) {
-            out.push(name.clone());
-        }
-    }
-    out
-}
-
-/// 按安装目录分流：启动器（Steam / WeGame / 启动器壳）最终拉起哪个 exe，
-/// 进程名往往和清单里写的不一样，只靠 PROCESS-NAME 就漏掉，游戏流量掉回 DIRECT。
-/// 这里给每个游戏目录生成一条通配规则，目录下的任何可执行文件都算这个游戏。
-pub fn profile_path_rules(dirs: &[String]) -> Vec<String> {
-    let mut normalized: Vec<String> = Vec::new();
-    for item in dirs {
-        // 先统一斜杠再去重：D:/Games/X 与 D:\Games\X\ 是同一个目录。
-        let dir = item
-            .trim()
-            .replace('/', "\\")
-            .trim_end_matches('\\')
-            .to_string();
-        if dir.is_empty() || normalized.contains(&dir) {
-            continue;
-        }
-        normalized.push(dir);
-    }
-    normalized
-        .into_iter()
-        .map(|dir| format!("PROCESS-PATH-WILDCARD,{dir}\\*,GAME"))
-        .collect()
-}
-
-/// 游戏进程白名单：选中游戏的 profile 进程优先，其次用户在设置里自定义的进程。
-fn profile_processes(profile: Option<&GameProfile>, settings: &ConfigSettings) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    let from_profile = profile.map(|item| item.processes.as_slice()).unwrap_or(&[]);
-    for name in from_profile
-        .iter()
-        .chain(settings.game_processes.iter())
-        .map(|name| name.trim())
-        // 含逗号的进程名会把规则拼成 `PROCESS-NAME,a,b,GAME`，内核解析成不存在的代理。
-        .filter(|name| !name.is_empty() && !name.contains(','))
-    {
-        if !out.iter().any(|item| item == name) {
-            out.push(name.to_string());
-        }
-    }
-    out
-}
-
 pub fn build_rules(settings: &ConfigSettings) -> Vec<String> {
     let mut rules = Vec::new();
-    if settings.global_proxy {
-        rules.extend(private_rules());
-        rules.extend(offline_rules());
-        // 国内大流量（视频/下载/商店 CDN）一律直连，全局代理也一样：
-        // 这些资源国内就有节点，绕境外纯属把节点带宽和用户时间一起浪费掉。
-        // 打开 split_china 时用完整清单（本清单是它的子集），否则只直连这些大流量。
-        if settings.split_china {
-            rules.extend(cn_direct_rules());
-        } else {
-            rules.extend(cn_bulk_direct_rules());
-        }
-        rules.extend(settings.platform.extra_direct_rules.iter().cloned());
-        rules.push("MATCH,GAME".to_string());
-        return rules;
-    }
-
-    // 私网与探测域名先判定：游戏客户端做局域网联机时不该被卷进代理。
+    // 私网与探测域名先判定：局域网访问与系统联网探测不该被卷进代理。
     rules.extend(private_rules());
     rules.extend(offline_rules());
-    // 平台不支持按进程分流（Android）：整机走 GAME，和旧版手机端行为一致。
-    if !settings.platform.per_process_rules {
+    // 国内大流量（视频/下载/商店 CDN）一律直连：
+    // 这些资源国内就有节点，绕境外纯属把节点带宽和用户时间一起浪费掉。
+    // 打开 split_china 时用完整清单（本清单是它的子集），否则只直连这些大流量。
+    if settings.split_china {
+        rules.extend(cn_direct_rules());
+    } else {
         rules.extend(cn_bulk_direct_rules());
-        rules.extend(settings.platform.extra_direct_rules.iter().cloned());
-        rules.push("MATCH,GAME".to_string());
-        return rules;
-    }
-    for name in profile_processes(settings.profile.as_ref(), settings) {
-        rules.push(format!("PROCESS-NAME,{name},GAME"));
-    }
-    if let Some(profile) = settings.profile.as_ref() {
-        rules.extend(profile_path_rules(&profile.dirs));
-        for domain in &profile.domains {
-            // 清单/用户输入里混进空域名或带逗号的脏值会拼出非法规则，内核直接拒整份配置。
-            let domain = domain.trim().trim_start_matches('.');
-            if domain.is_empty() || domain.contains(',') || domain.contains(char::is_whitespace) {
-                continue;
-            }
-            rules.push(format!("DOMAIN-SUFFIX,{domain},GAME"));
-        }
     }
     rules.extend(settings.platform.extra_direct_rules.iter().cloned());
-    rules.push("MATCH,DIRECT".to_string());
+    rules.push("MATCH,GAME".to_string());
     rules
 }
 
@@ -625,12 +497,13 @@ pub fn build_config(
         kind: "select".to_string(),
         proxies: usable_names.clone(),
     };
-    let mut game_proxies = vec!["AUTO".to_string()];
-    game_proxies.extend(region_first(&usable_names, &settings.region_nodes));
-    let game_group = ProxyGroup {
+    let mut route_proxies = vec!["AUTO".to_string()];
+    route_proxies.extend(usable_names.clone());
+    // 组名沿用 GAME：它已是配置格式的一部分（内核切换与两端都按这个名字选组）。
+    let route_group = ProxyGroup {
         name: "GAME".to_string(),
         kind: "select".to_string(),
-        proxies: game_proxies,
+        proxies: route_proxies,
     };
 
     let config = MihomoConfig {
@@ -667,7 +540,7 @@ pub fn build_config(
             mtu: settings.tun_mtu,
         },
         proxies,
-        proxy_groups: vec![auto_group, game_group],
+        proxy_groups: vec![auto_group, route_group],
         rules: build_rules(settings),
     };
     Ok(BuiltConfig { config, rejected })

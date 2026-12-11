@@ -22,7 +22,8 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
         .filter(|row| {
             keyword.is_empty()
                 || row.name.to_lowercase().contains(&keyword)
-                || row.region.to_lowercase().contains(&keyword)
+                || row.kind.to_lowercase().contains(&keyword)
+                || row.server.to_lowercase().contains(&keyword)
         })
         .collect();
 
@@ -32,7 +33,7 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                 egui::Vec2::new(240.0, 34.0),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
-                    text_field(ui, &mut app.node_query, "搜索节点 / 区域");
+                    text_field(ui, &mut app.node_query, "搜索节点 / 类型 / 地址");
                 },
             );
             ui.add_space(8.0);
@@ -136,17 +137,17 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                                 // 会让人以为测速坏了。
                                 let (label, fg, bg) = match row.latency {
                                     Some(value) if value < 100.0 => (
-                                        xf_core::catalog::format_latency(row.latency),
+                                        xf_core::format::format_latency(row.latency),
                                         SUCCESS,
                                         SUCCESS_SOFT,
                                     ),
                                     Some(value) if value < 200.0 => (
-                                        xf_core::catalog::format_latency(row.latency),
+                                        xf_core::format::format_latency(row.latency),
                                         WARN,
                                         WARN_SOFT,
                                     ),
                                     Some(_) => (
-                                        xf_core::catalog::format_latency(row.latency),
+                                        xf_core::format::format_latency(row.latency),
                                         DANGER,
                                         DANGER_SOFT,
                                     ),
@@ -166,14 +167,8 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                                     );
                                     ui.label(
                                         RichText::new(format!(
-                                            "{} · {} · {}",
-                                            if row.region.is_empty() {
-                                                "未知区域"
-                                            } else {
-                                                row.region.as_str()
-                                            },
-                                            row.kind,
-                                            row.server
+                                            "{} · {}",
+                                            row.kind, row.server
                                         ))
                                         .size(11.5)
                                         .color(FAINT),

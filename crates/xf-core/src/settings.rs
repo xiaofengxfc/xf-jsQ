@@ -5,7 +5,6 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
 use url::Url;
 
 pub const DEFAULT_TEST_URL: &str = "https://www.gstatic.com/generate_204";
@@ -29,16 +28,12 @@ pub struct Settings {
     pub mixed_port: u32,
     pub control_port: u32,
     pub split_china: bool,
-    pub game_processes: Vec<String>,
-    pub steam_path: String,
-    pub game_paths: BTreeMap<String, String>,
     pub selected_node: String,
     pub pinned_node: bool,
     pub tun_stack: String,
     pub tun_mtu: u32,
     pub url_test_interval: u64,
     pub tolerance: u32,
-    pub game_regions: BTreeMap<String, String>,
     /// 本版本不认识的键原样保留，避免回写时把用户另一条分支的数据抹掉。
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -60,16 +55,12 @@ impl Default for Settings {
             // 全局代理默认走「境外全走节点、国内只有大流量 CDN 直连」：
             // 想连国内普通站点也直连的用户用规则代理，或在设置里打开「全局也直连国内」。
             split_china: false,
-            game_processes: Vec::new(),
-            steam_path: String::new(),
-            game_paths: BTreeMap::new(),
             selected_node: String::new(),
             pinned_node: false,
             tun_stack: "mixed".to_string(),
             tun_mtu: DEFAULT_TUN_MTU,
             url_test_interval: 300,
             tolerance: 30,
-            game_regions: BTreeMap::new(),
             extra: Map::new(),
         }
     }
@@ -117,7 +108,7 @@ impl Settings {
         }
         // 逐个字段单独验：结构体带 `#[serde(default)]`，单键能解析就说明这个字段本身没问题。
         // 只有解析失败的字段才丢掉——整份重试再逐键回退会连带删掉字母序排在后面的好字段
-        //（`gamePaths` 坏掉就能把 `subscriptionUrl` 一起扔了，正好是这里想避免的事）。
+        //（`tunStack` 坏掉就能把 `subscriptionUrl` 一起扔了，正好是这里想避免的事）。
         for key in usable.keys().cloned().collect::<Vec<_>>() {
             let Some(value) = usable.get(&key).cloned() else {
                 continue;

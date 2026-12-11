@@ -45,10 +45,10 @@ pub fn restart_elevated(exe_path: &str, args: &str) -> bool {
     shell_execute("runas", exe_path, args)
 }
 
-/// 用默认关联程序打开一个文件（安装包用这个）。
+/// 用默认关联程序打开文件或链接（安装包、发布页都走这条）。
 ///
 /// 不自己 spawn：NSIS 安装包需要 UAC 时由系统弹框，直接 CreateProcess 会被拒绝；
-/// 走 shell 还能继承系统的"以管理员身份运行"提示。
+/// 走 shell 还能继承系统的"以管理员身份运行"提示，链接也由默认浏览器接管。
 pub fn open_file(file_path: &str, args: &str) -> bool {
     shell_execute("open", file_path, args)
 }

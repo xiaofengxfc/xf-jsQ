@@ -4,6 +4,9 @@
 use xf_core::settings::{normalize_test_url, Settings, DEFAULT_TEST_URL, DEFAULT_TUN_MTU};
 
 /// 取自 0.7.5 实际写出的文件，只把订阅地址换成了示例域名。
+///
+/// 老文件里的 `gameProcesses` / `steamPath` / `gamePaths` / `gameRegions` 已不再由本程序维护，
+/// 但它们仍要作为未知键原样保留——回写时抹掉等于删用户数据。
 const LEGACY_SETTINGS: &str = r#"{
   "subscriptionUrl": "https://example.com/sub",
   "mode": "tun",
@@ -39,10 +42,6 @@ fn reads_legacy_file() {
     assert_eq!(settings.control_port(), 9090);
     assert_eq!(settings.tun_mtu, 9000);
     assert_eq!(settings.selected_node, "🇭🇰 VLESS-独角鲸云-香港落地机");
-    assert_eq!(
-        settings.game_regions.get("zzz").map(String::as_str),
-        Some("na")
-    );
 }
 
 #[test]
@@ -61,16 +60,12 @@ fn writes_the_same_key_names() {
         "mixedPort",
         "controlPort",
         "splitChina",
-        "gameProcesses",
-        "steamPath",
-        "gamePaths",
         "selectedNode",
         "pinnedNode",
         "tunStack",
         "tunMtu",
         "urlTestInterval",
         "tolerance",
-        "gameRegions",
     ] {
         assert!(object.contains_key(key), "缺少字段 {key}");
     }

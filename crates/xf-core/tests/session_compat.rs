@@ -3,12 +3,11 @@
 
 use xf_core::latency::BACKUP_TEST_URLS;
 use xf_core::session::{
-    auto_round_plan, core_exit_action, fastest_node, full_test_not_before, game_line_unusable,
-    health_gap_is_wake, merge_latency, merge_probe_failure, network_busy, pick_recovery_node,
-    pick_switch_target, probe_urls, should_abort_test_round, should_run_full_test, test_order,
-    worth_switching, AutoRound, CoreExitAction, DeadNodes, GameTraffic, GameWindow, HealthCounter,
-    NodeLatency, RecoverAction, RecoverReason, RecoveryState, SwitchGuard, SwitchHold,
-    FULL_TEST_FLOOR_MS, GAME_ACTIVE_BYTES_PER_SEC, NETWORK_BUSY_BYTES_PER_SEC, SWITCH_BACKOFF_MS,
+    auto_round_plan, core_exit_action, fastest_node, full_test_not_before, health_gap_is_wake,
+    merge_latency, merge_probe_failure, network_busy, pick_recovery_node, pick_switch_target,
+    probe_urls, should_run_full_test, test_order, worth_switching, AutoRound, CoreExitAction,
+    DeadNodes, HealthCounter, NodeLatency, RecoverAction, RecoverReason, RecoveryState, SwitchGuard,
+    SwitchHold, FULL_TEST_FLOOR_MS, NETWORK_BUSY_BYTES_PER_SEC, SWITCH_BACKOFF_MS,
     SWITCH_CONFIRM_GAP_MS, SWITCH_COOLDOWN_MS,
 };
 
@@ -23,61 +22,21 @@ fn latency(name: &str, avg: Option<f64>) -> NodeLatency {
 
 #[test]
 fn full_test_runs_on_its_interval_not_on_every_tick() {
-    let base = (10 * MINUTE, 0_i64, 5 * MINUTE, false);
     assert!(
-        should_run_full_test(base.0, base.1, base.2, base.3, 0),
+        should_run_full_test(10 * MINUTE, 0, 5 * MINUTE, 0),
         "超过间隔要做一次全量"
     );
     assert!(
-        !should_run_full_test(10 * MINUTE, 9 * MINUTE, 5 * MINUTE, false, 0),
+        !should_run_full_test(10 * MINUTE, 9 * MINUTE, 5 * MINUTE, 0),
         "刚测过就不该再全量"
     );
-    assert!(should_run_full_test(15 * MINUTE, 0, 5 * MINUTE, false, 0));
-}
-
-#[test]
-fn full_test_is_suspended_while_a_game_runs() {
-    assert!(!should_run_full_test(60 * MINUTE, 0, 5 * MINUTE, true, 0));
-}
-
-#[test]
-fn a_running_game_gets_a_small_batch_instead_of_nothing() {
-    // 游戏里不做全量，但也不能一直不测：否则自动选路拿着几十分钟前的数据，
-    // "游戏期间也能自动选择"等于没做。
-    assert_eq!(
-        auto_round_plan(60 * MINUTE, 0, 5 * MINUTE, true, 0, false),
-        AutoRound::GameBatch
-    );
-    // 刚测过（还没到一个间隔）：只探当前线路。
-    assert_eq!(
-        auto_round_plan(60 * MINUTE, 59 * MINUTE, 5 * MINUTE, true, 0, false),
-        AutoRound::ProbeCurrent
-    );
-    // 静默期内同样只探当前线路，别一开游戏就扫节点。
-    assert_eq!(
-        auto_round_plan(60 * MINUTE, 0, 5 * MINUTE, true, 61 * MINUTE, false),
-        AutoRound::ProbeCurrent
-    );
-    // 代理上有大流量（游戏更新/下载）时整轮跳过。
-    assert_eq!(
-        auto_round_plan(60 * MINUTE, 0, 5 * MINUTE, true, 0, true),
-        AutoRound::Skip
-    );
-}
-
-#[test]
-fn a_running_background_test_yields_when_the_game_starts() {
-    // 后台轮次跑到一半用户开了游戏：剩下的批次让路，别和游戏抢带宽。
-    assert!(should_abort_test_round(true, true));
-    assert!(!should_abort_test_round(true, false), "没游戏时照常测完");
-    // 用户自己点的测速是他明确要的，不打断。
-    assert!(!should_abort_test_round(false, true));
+    assert!(should_run_full_test(15 * MINUTE, 0, 5 * MINUTE, 0));
 }
 
 #[test]
 fn full_test_interval_has_a_floor() {
-    assert!(!should_run_full_test(30_000, 0, 1_000, false, 0));
-    assert!(should_run_full_test(61_000, 0, 1_000, false, 0));
+    assert!(!should_run_full_test(30_000, 0, 1_000, 0));
+    assert!(should_run_full_test(61_000, 0, 1_000, 0));
     assert_eq!(FULL_TEST_FLOOR_MS, 60_000);
 }
 
@@ -89,7 +48,6 @@ fn a_fresh_connection_gets_a_quiet_window() {
         connected_at + 20_000,
         0,
         5 * MINUTE,
-        false,
         not_before
     ));
     // 静默期过了该扫还是要扫，不能因为加了静默期就再也不测。
@@ -97,7 +55,6 @@ fn a_fresh_connection_gets_a_quiet_window() {
         connected_at + 2 * MINUTE,
         0,
         5 * MINUTE,
-        false,
         not_before
     ));
 }
@@ -106,17 +63,31 @@ fn a_fresh_connection_gets_a_quiet_window() {
 fn auto_round_yields_to_traffic_on_the_proxy() {
     // 有流量在跑时连当前线路都不探：跳过这一轮，等下一轮。
     assert_eq!(
-        auto_round_plan(60 * MINUTE, 0, 5 * MINUTE, false, 0, true),
+        auto_round_plan(60 * MINUTE, 0, 5 * MINUTE, 0, true),
         AutoRound::Skip
     );
     assert_eq!(
-        auto_round_plan(60 * MINUTE, 0, 5 * MINUTE, false, 0, false),
+        auto_round_plan(60 * MINUTE, 0, 5 * MINUTE, 0, false),
         AutoRound::FullTest
     );
     // 静默期内只探当前线路。
     let not_before = 60 * MINUTE + MINUTE;
     assert_eq!(
-        auto_round_plan(60 * MINUTE, 0, 5 * MINUTE, false, not_before, false),
+        auto_round_plan(60 * MINUTE, 0, 5 * MINUTE, not_before, false),
+        AutoRound::ProbeCurrent
+    );
+}
+
+#[test]
+fn a_quiet_proxy_gets_a_full_test_instead_of_a_light_probe() {
+    // 静默期过了、也没有大流量：该做全量测速，而不是一直停留在轻量探测。
+    assert_eq!(
+        auto_round_plan(60 * MINUTE, 0, 5 * MINUTE, 0, false),
+        AutoRound::FullTest
+    );
+    // 还没到一个完整间隔：只探当前线路。
+    assert_eq!(
+        auto_round_plan(60 * MINUTE, 59 * MINUTE, 5 * MINUTE, 0, false),
         AutoRound::ProbeCurrent
     );
 }
@@ -232,7 +203,7 @@ fn switching_picks_the_fastest_healthy_alternative() {
     let nodes = vec![latency("A", Some(120.0)), latency("B", Some(80.0))];
     let dead = DeadNodes::default();
     assert_eq!(
-        pick_switch_target(Some("A"), &nodes, None, &dead, 0),
+        pick_switch_target(Some("A"), &nodes, &dead, 0),
         Some("B".to_string())
     );
 }
@@ -241,13 +212,13 @@ fn switching_picks_the_fastest_healthy_alternative() {
 fn no_healthy_alternative_means_no_switch() {
     let nodes = vec![latency("A", Some(120.0))];
     let dead = DeadNodes::default();
-    assert_eq!(pick_switch_target(Some("A"), &nodes, None, &dead, 0), None);
+    assert_eq!(pick_switch_target(Some("A"), &nodes, &dead, 0), None);
 
     // 失效节点不参与换线。
     let nodes = vec![latency("A", Some(120.0)), latency("B", Some(80.0))];
     let mut dead = DeadNodes::default();
     dead.mark("B", 0);
-    assert_eq!(pick_switch_target(Some("A"), &nodes, None, &dead, 0), None);
+    assert_eq!(pick_switch_target(Some("A"), &nodes, &dead, 0), None);
 }
 
 /// 一轮没测通不能当线路死了：先把上一轮的数据留着（界面照它显示延迟），
@@ -278,35 +249,16 @@ fn a_line_that_just_failed_is_not_a_candidate() {
     let failed = merge_probe_failure(Some(&NodeLatency::sample("A", 40.0)), "A");
     let healthy = NodeLatency::sample("B", 120.0);
     let nodes = vec![failed, healthy.clone()];
-    assert_eq!(fastest_node(&nodes, None), Some("B".to_string()));
+    assert_eq!(fastest_node(&nodes), Some("B".to_string()));
 
     let recovered = merge_latency(Some(&nodes[0]), "A", 45.0);
     assert_eq!(recovered.fail_streak, 0, "测通一次就把连续失败清零");
     let nodes = vec![recovered, healthy];
     assert_eq!(
-        fastest_node(&nodes, None),
+        fastest_node(&nodes),
         Some("A".to_string()),
         "恢复之后 A 比 B 快，应该重新排到最前"
     );
-}
-
-#[test]
-fn switching_stays_inside_the_region_pool() {
-    let nodes = vec![
-        latency("香港 01", Some(90.0)),
-        latency("美国 01", Some(30.0)),
-    ];
-    let pool = vec!["香港 01".to_string()];
-    let dead = DeadNodes::default();
-    assert_eq!(
-        pick_switch_target(Some("东京 01"), &nodes, Some(&pool), &dead, 0),
-        Some("香港 01".to_string())
-    );
-    assert_eq!(
-        fastest_node(&nodes, Some(&pool)),
-        Some("香港 01".to_string())
-    );
-    assert_eq!(fastest_node(&nodes, None), Some("美国 01".to_string()));
 }
 
 #[test]
@@ -344,12 +296,12 @@ fn recovery_prefers_nodes_that_have_not_failed() {
     let mut dead = DeadNodes::default();
     dead.mark("A", 0);
     assert_eq!(
-        pick_recovery_node(&nodes, Some("A"), None, &dead, 0),
+        pick_recovery_node(&nodes, Some("A"), &dead, 0),
         Some("B".to_string())
     );
     // 全表都失效时不能返回空，否则恢复会退化成"随便连一个"。
     dead.mark("B", 0);
-    assert!(pick_recovery_node(&nodes, Some("A"), None, &dead, 0).is_some());
+    assert!(pick_recovery_node(&nodes, Some("A"), &dead, 0).is_some());
 }
 
 #[test]
@@ -421,12 +373,7 @@ fn a_clearly_faster_line_needs_a_second_round_before_it_steals_the_line() {
     let mut guard = SwitchGuard::default();
     // 第一轮测速发现快得多：先记下来，不换（一轮的输赢常常只是抖动）。
     assert_eq!(
-        guard.decide(
-            Some(("A", Some(200.0))),
-            ("B", 60.0),
-            GameWindow::Idle,
-            MINUTE
-        ),
+        guard.decide(Some(("A", Some(200.0))), ("B", 60.0), MINUTE),
         Err(SwitchHold::Unconfirmed)
     );
     // 还没隔开确认间隔（同一轮测速里的首批/补测/收尾）：仍然不算第二轮。
@@ -434,7 +381,6 @@ fn a_clearly_faster_line_needs_a_second_round_before_it_steals_the_line() {
         guard.decide(
             Some(("A", Some(200.0))),
             ("B", 60.0),
-            GameWindow::Idle,
             MINUTE + SWITCH_CONFIRM_GAP_MS - 1
         ),
         Err(SwitchHold::Unconfirmed)
@@ -444,7 +390,6 @@ fn a_clearly_faster_line_needs_a_second_round_before_it_steals_the_line() {
         guard.decide(
             Some(("A", Some(200.0))),
             ("B", 60.0),
-            GameWindow::Idle,
             MINUTE + SWITCH_CONFIRM_GAP_MS
         ),
         Ok(())
@@ -458,19 +403,13 @@ fn the_confirmation_survives_the_fastest_line_changing_its_name() {
     // 否则永远凑不满两轮，自动选路一次也不会换到更快的线路上。
     let mut guard = SwitchGuard::default();
     assert_eq!(
-        guard.decide(
-            Some(("A", Some(200.0))),
-            ("B", 62.0),
-            GameWindow::Idle,
-            MINUTE
-        ),
+        guard.decide(Some(("A", Some(200.0))), ("B", 62.0), MINUTE),
         Err(SwitchHold::Unconfirmed)
     );
     assert_eq!(
         guard.decide(
             Some(("A", Some(200.0))),
             ("C", 60.0),
-            GameWindow::Idle,
             MINUTE + SWITCH_CONFIRM_GAP_MS
         ),
         Ok(()),
@@ -484,44 +423,24 @@ fn a_switch_resets_the_confirmation_and_starts_a_cooldown() {
     let start = MINUTE;
     let confirm_at = start + SWITCH_CONFIRM_GAP_MS;
     assert_eq!(
-        guard.decide(
-            Some(("A", Some(200.0))),
-            ("B", 60.0),
-            GameWindow::Idle,
-            start
-        ),
+        guard.decide(Some(("A", Some(200.0))), ("B", 60.0), start),
         Err(SwitchHold::Unconfirmed)
     );
     assert_eq!(
-        guard.decide(
-            Some(("A", Some(200.0))),
-            ("B", 60.0),
-            GameWindow::Idle,
-            confirm_at
-        ),
+        guard.decide(Some(("A", Some(200.0))), ("B", 60.0), confirm_at),
         Ok(())
     );
     guard.record_switch(Some("A"), confirm_at);
     // 刚换到 B，又出现一条明显更快的 C：冷却期内不换，先把连接跑稳。
     let again = confirm_at + 10_000;
     assert_eq!(
-        guard.decide(
-            Some(("B", Some(200.0))),
-            ("C", 60.0),
-            GameWindow::Idle,
-            again
-        ),
+        guard.decide(Some(("B", Some(200.0))), ("C", 60.0), again),
         Err(SwitchHold::Unconfirmed),
         "换线后候选要重新确认"
     );
     let later = again + SWITCH_CONFIRM_GAP_MS;
     assert_eq!(
-        guard.decide(
-            Some(("B", Some(200.0))),
-            ("C", 60.0),
-            GameWindow::Idle,
-            later
-        ),
+        guard.decide(Some(("B", Some(200.0))), ("C", 60.0), later),
         Err(SwitchHold::CoolingDown),
         "冷却期内即便确认了也不换"
     );
@@ -529,7 +448,6 @@ fn a_switch_resets_the_confirmation_and_starts_a_cooldown() {
         guard.decide(
             Some(("B", Some(200.0))),
             ("C", 60.0),
-            GameWindow::Idle,
             confirm_at + SWITCH_COOLDOWN_MS
         ),
         Ok(()),
@@ -538,122 +456,12 @@ fn a_switch_resets_the_confirmation_and_starts_a_cooldown() {
 }
 
 #[test]
-fn a_game_in_progress_keeps_the_current_line_unless_it_is_unplayable() {
-    let mut guard = SwitchGuard::default();
-    // 当前线路 120ms，候选 60ms：平时值得换，但对局流量正在跑时不为一倍的差距打断对局。
-    assert_eq!(
-        guard.decide(
-            Some(("A", Some(120.0))),
-            ("B", 60.0),
-            GameWindow::Active,
-            MINUTE
-        ),
-        Err(SwitchHold::Unconfirmed)
-    );
-    assert_eq!(
-        guard.decide(
-            Some(("A", Some(120.0))),
-            ("B", 60.0),
-            GameWindow::Active,
-            MINUTE + SWITCH_CONFIRM_GAP_MS
-        ),
-        Err(SwitchHold::GameRunning)
-    );
-    // 当前线路已经烂到不能玩（>300ms 且比候选慢 3 倍以上）：允许换走。
-    let mut guard = SwitchGuard::default();
-    assert_eq!(
-        guard.decide(
-            Some(("A", Some(600.0))),
-            ("B", 60.0),
-            GameWindow::Active,
-            MINUTE
-        ),
-        Err(SwitchHold::Unconfirmed)
-    );
-    assert_eq!(
-        guard.decide(
-            Some(("A", Some(600.0))),
-            ("B", 60.0),
-            GameWindow::Active,
-            MINUTE + SWITCH_CONFIRM_GAP_MS
-        ),
-        Ok(())
-    );
-}
-
-#[test]
-fn a_game_without_match_traffic_still_switches_lines() {
-    // 大厅/排队（Light）和对局结束（Idle）都算"游戏期间"，这时换线不影响在跑的会话：
-    // 自动选路照常生效，不再像以前那样"只要游戏开着就一律不动"。
-    for window in [GameWindow::Light, GameWindow::Idle] {
-        let mut guard = SwitchGuard::default();
-        assert_eq!(
-            guard.decide(Some(("A", Some(200.0))), ("B", 60.0), window, MINUTE),
-            Err(SwitchHold::Unconfirmed)
-        );
-        assert_eq!(
-            guard.decide(
-                Some(("A", Some(200.0))),
-                ("B", 60.0),
-                window,
-                MINUTE + SWITCH_CONFIRM_GAP_MS
-            ),
-            Ok(()),
-            "{window:?} 窗口下确认够了就该换"
-        );
-    }
-}
-
-#[test]
-fn the_game_window_follows_the_traffic_on_the_game_group() {
-    // 读不到流量（内核接口失败）按最保守的算：宁可这轮不换，也不赌一次掉线。
-    assert_eq!(GameWindow::from_traffic(None), GameWindow::Active);
-    // 没有连接：换线碰不到任何在跑的会话。
-    assert_eq!(
-        GameWindow::from_traffic(Some(&GameTraffic {
-            connections: 0,
-            bytes_per_sec: 0,
-        })),
-        GameWindow::Idle
-    );
-    // 大厅/排队：只有心跳级的零星流量（700ms 窗口里不到 512B/s）。
-    assert_eq!(
-        GameWindow::from_traffic(Some(&GameTraffic {
-            connections: 2,
-            bytes_per_sec: 256,
-        })),
-        GameWindow::Light
-    );
-    // 对局中：位置包与语音持续在动，哪怕只有几百 B/s 也算。
-    assert_eq!(
-        GameWindow::from_traffic(Some(&GameTraffic {
-            connections: 3,
-            bytes_per_sec: GAME_ACTIVE_BYTES_PER_SEC,
-        })),
-        GameWindow::Active
-    );
-}
-
-#[test]
-fn an_unplayable_game_line_is_the_only_reason_to_switch_mid_match() {
-    // 300ms 且比候选慢 3 倍才算"不换也是掉线"。
-    assert!(game_line_unusable(600.0, 60.0));
-    assert!(!game_line_unusable(280.0, 60.0), "没到 300ms 不算");
-    assert!(!game_line_unusable(600.0, 250.0), "只慢 2.4 倍，换了也没救");
-}
-
-#[test]
 fn bouncing_back_to_a_line_we_just_left_needs_a_bigger_gain() {
     let mut guard = SwitchGuard::default();
     guard.record_switch(Some("B"), MINUTE);
     // 当前 100ms、候选 B 75ms：平时（快 25ms、快 25%）够门槛。
     assert_eq!(
-        guard.decide(
-            Some(("A", Some(100.0))),
-            ("B", 75.0),
-            GameWindow::Idle,
-            MINUTE + 1000
-        ),
+        guard.decide(Some(("A", Some(100.0))), ("B", 75.0), MINUTE + 1000),
         Err(SwitchHold::NotWorth),
         "刚被换走的线路十分钟内回头要 1.5 倍门槛"
     );
@@ -662,7 +470,6 @@ fn bouncing_back_to_a_line_we_just_left_needs_a_bigger_gain() {
         guard.decide(
             Some(("A", Some(100.0))),
             ("B", 75.0),
-            GameWindow::Idle,
             MINUTE + SWITCH_BACKOFF_MS + 1
         ),
         Err(SwitchHold::Unconfirmed)
@@ -675,19 +482,11 @@ fn a_dead_current_line_may_be_rescued_without_waiting_for_the_cooldown() {
     guard.record_switch(Some("A"), MINUTE);
     // 刚换到的线路没有测出延迟：这是"救"，不是"优化"，冷却不该把人困在死线路上。
     assert_eq!(
-        guard.decide(
-            Some(("B", None)),
-            ("C", 80.0),
-            GameWindow::Active,
-            MINUTE + 1000
-        ),
+        guard.decide(Some(("B", None)), ("C", 80.0), MINUTE + 1000),
         Ok(())
     );
     // 连当前线路是谁都不知道时同样直接采用实测最快的。
-    assert_eq!(
-        guard.decide(None, ("C", 80.0), GameWindow::Active, MINUTE + 1000),
-        Ok(())
-    );
+    assert_eq!(guard.decide(None, ("C", 80.0), MINUTE + 1000), Ok(()));
 }
 
 #[test]
@@ -699,12 +498,7 @@ fn a_new_connection_forgets_the_previous_cooldown() {
     // 这里故意用 30 秒/75 秒这种"从零起算还没满 90 秒"的时刻验证没有幽灵冷却。
     let first = 30_000;
     assert_eq!(
-        guard.decide(
-            Some(("A", Some(200.0))),
-            ("B", 60.0),
-            GameWindow::Idle,
-            first
-        ),
+        guard.decide(Some(("A", Some(200.0))), ("B", 60.0), first),
         Err(SwitchHold::Unconfirmed),
         "新连接拿到的是确认计数，没有冷却"
     );
@@ -712,7 +506,6 @@ fn a_new_connection_forgets_the_previous_cooldown() {
         guard.decide(
             Some(("A", Some(200.0))),
             ("B", 60.0),
-            GameWindow::Idle,
             first + SWITCH_CONFIRM_GAP_MS
         ),
         Ok(()),

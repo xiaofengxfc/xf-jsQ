@@ -41,14 +41,14 @@ fn installer_is_picked_by_suffix_not_position() {
 
 #[test]
 fn changelog_items_strip_markdown_decoration() {
-    let notes = "## 本次更新\n\n- 测速不再把可用节点误判成不可用\n* 区服加速只在区内选线\n+ 修复时长结算\n\n普通段落也保留";
+    let notes = "## 本次更新\n\n- 测速不再把可用节点误判成不可用\n* 节点列表按实测延迟排序\n+ 修复时长结算\n\n普通段落也保留";
     let items = xf_net::updates::changelog_items(notes);
     assert_eq!(
         items,
         vec![
             "本次更新".to_string(),
             "测速不再把可用节点误判成不可用".to_string(),
-            "区服加速只在区内选线".to_string(),
+            "节点列表按实测延迟排序".to_string(),
             "修复时长结算".to_string(),
             "普通段落也保留".to_string(),
         ]

@@ -43,18 +43,6 @@ pub const WARN_SOFT: Color32 = Color32::from_rgb(0xFF, 0xF4, 0xE5);
 pub const DANGER: Color32 = Color32::from_rgb(0xF0, 0x44, 0x38);
 pub const DANGER_SOFT: Color32 = Color32::from_rgb(0xFE, 0xEC, 0xEA);
 
-/// 首字母色块的备选底色：改动它会影响整个列表的观感，选的是低饱和的常用品牌色。
-pub const TILE_COLORS: [Color32; 8] = [
-    Color32::from_rgb(0x3B, 0x82, 0xF6),
-    Color32::from_rgb(0x8B, 0x5C, 0xF6),
-    Color32::from_rgb(0xEC, 0x48, 0x99),
-    Color32::from_rgb(0xF9, 0x73, 0x16),
-    Color32::from_rgb(0x10, 0xB9, 0x81),
-    Color32::from_rgb(0x0E, 0xA5, 0xE9),
-    Color32::from_rgb(0x63, 0x66, 0xF1),
-    Color32::from_rgb(0x84, 0xCC, 0x16),
-];
-
 /// 内容区最大宽度：窗口拉大后正文不要跟着拉成一整行长句。
 pub const CONTENT_MAX_WIDTH: f32 = 1120.0;
 
@@ -380,15 +368,6 @@ pub fn danger_button(ui: &mut Ui, text: &str) -> Response {
     ui.add(button)
 }
 
-/// 只有文字、没有边框的链接式按钮。
-pub fn link_button(ui: &mut Ui, text: &str, color: Color32) -> Response {
-    let button = egui::Button::new(RichText::new(text).size(12.5).color(color))
-        .fill(Color32::TRANSPARENT)
-        .stroke(Stroke::NONE)
-        .rounding(Rounding::same(7.0));
-    ui.add(button)
-}
-
 /// 开关式小胶囊：取代默认的复选框，跟界面里的按钮保持同一套形状。
 pub fn toggle_chip(ui: &mut Ui, text: &str, on: &mut bool) -> Response {
     let active = *on;
@@ -458,55 +437,6 @@ pub fn nav_item(ui: &mut Ui, label: &str, active: bool, badge: Option<&str>) -> 
         );
     }
     response
-}
-
-/// 首字母色块：清单里没有图标文件，用它保持列表整齐。
-pub fn letter_tile(ui: &mut Ui, name: &str, short: &str, size: f32) -> Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
-    let letter = if short.trim().is_empty() {
-        name.chars()
-            .next()
-            .map(|item| item.to_string())
-            .unwrap_or_default()
-    } else {
-        short.trim().to_string()
-    };
-    let color = tile_color(name);
-    ui.painter()
-        .rect_filled(rect, Rounding::same(size * 0.28), color);
-    // 顶部一层很淡的高光，避免大片纯色显得平板。
-    ui.painter().rect_filled(
-        egui::Rect::from_min_size(rect.min, Vec2::new(rect.width(), rect.height() * 0.5)),
-        Rounding {
-            nw: size * 0.28,
-            ne: size * 0.28,
-            sw: 0.0,
-            se: 0.0,
-        },
-        Color32::from_white_alpha(18),
-    );
-    let font = FontId::new(size * 0.42, bold_family());
-    let galley = ui.painter().layout_no_wrap(letter, font, Color32::WHITE);
-    ui.painter()
-        .galley(rect.center() - galley.size() / 2.0, galley, Color32::WHITE);
-    response
-}
-
-pub fn tile_color(seed: &str) -> Color32 {
-    let mut hash: u32 = 2166136261;
-    for byte in seed.as_bytes() {
-        hash ^= u32::from(*byte);
-        hash = hash.wrapping_mul(16777619);
-    }
-    TILE_COLORS[(hash % TILE_COLORS.len() as u32) as usize]
-}
-
-pub fn divider(ui: &mut Ui) {
-    ui.add_space(6.0);
-    let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 1.0), egui::Sense::hover());
-    ui.painter().rect_filled(rect, Rounding::ZERO, BORDER);
-    ui.add_space(6.0);
 }
 
 /// 输入框：统一高度与圆角。

@@ -5,13 +5,11 @@
 
 #![forbid(unsafe_code)]
 
-pub mod catalog;
 pub mod config;
+pub mod format;
 pub mod latency;
 pub mod logging;
 pub mod protocols;
-pub mod regions;
-mod regions_data;
 pub mod session;
 pub mod settings;
 pub mod subscription;

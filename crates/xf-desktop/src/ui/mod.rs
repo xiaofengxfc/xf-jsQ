@@ -1,21 +1,19 @@
 //! 界面外壳：左侧导航 + 右侧内容区。
 //!
 //! 页面本身在同目录的几个文件里，按「一页一件事」拆开：
-//! 首页（连接与实时状态）、游戏库、节点、订阅、设置、日志。
+//! 首页（连接与实时状态）、节点、订阅、设置、日志。
 //!
 //! 状态读取刻意用 `try_lock`：常驻循环会长时间持有引擎锁跑测速，
 //! 界面抢不到锁时继续显示上一帧的快照，而不是把窗口卡住或显示成空状态。
 
 mod capture;
 mod home;
-mod library;
 mod logs;
 mod nodes;
 mod settings;
 mod subscriptions;
 
 use crate::engine::{now_ms, AccelTarget, Engine, SharedStatus, TestIntent};
-use crate::games::{self, Detection};
 use crate::theme::{self, *};
 use crate::tray::{Tray, TrayCommand};
 use eframe::egui;
@@ -23,19 +21,16 @@ use egui::{Align2, Color32, RichText, Vec2};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 use tokio::sync::Mutex;
-use xf_core::catalog::Game;
 use xf_core::settings::Settings;
 
 /// 一页 = 侧栏一项。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
     Home,
-    Library,
     Nodes,
     Subscriptions,
     Settings,
@@ -43,9 +38,8 @@ pub enum Page {
 }
 
 impl Page {
-    pub const ALL: [Page; 6] = [
+    pub const ALL: [Page; 5] = [
         Page::Home,
-        Page::Library,
         Page::Nodes,
         Page::Subscriptions,
         Page::Settings,
@@ -55,7 +49,6 @@ impl Page {
     pub fn label(self) -> &'static str {
         match self {
             Page::Home => "代理",
-            Page::Library => "游戏库",
             Page::Nodes => "节点",
             Page::Subscriptions => "订阅",
             Page::Settings => "设置",
@@ -64,13 +57,12 @@ impl Page {
     }
 }
 
-/// 节点列表行：延迟、区域、地址都在这一格里备齐，页面只管排版。
+/// 节点列表行：延迟、类型、地址都在这一格里备齐，页面只管排版。
 #[derive(Clone)]
 pub struct NodeRow {
     pub name: String,
     pub kind: String,
     pub server: String,
-    pub region: String,
     pub latency: Option<f64>,
     /// 这一轮测过没有：测过但没通要显示「不可用」，没测过只显示「--」。
     pub tested: bool,
@@ -81,10 +73,6 @@ pub struct NodeRow {
 pub struct Snapshot {
     pub connected: bool,
     pub target_label: String,
-    /// 正在加速的游戏 id（只加速某款游戏时才有）。判定"是不是这款在加速"用它，
-    /// 不能拿 target_label 做字符串包含：名字互相包含的游戏会串味。
-    pub target_game_id: Option<String>,
-    pub scope_global: bool,
     pub rule: bool,
     pub selected: Option<String>,
     pub nodes: Vec<NodeRow>,
@@ -160,26 +148,12 @@ pub struct XfApp {
     pub engine: Arc<Mutex<Engine>>,
     pub runtime: Handle,
     pub shared: Arc<SharedStatus>,
-    /// 和引擎同一个数据目录：`--data-dir` 指定目录时，订阅导入/删除与游戏扫描
-    /// 必须跟着走，不能各自去读默认的 %APPDATA%。
+    /// 和引擎同一个数据目录：`--data-dir` 指定目录时，订阅导入/删除必须跟着走，
+    /// 不能各自去读默认的 %APPDATA%。
     pub store: crate::store::DataStore,
     pub settings: Settings,
     pub page: Page,
     pub snapshot: Option<Snapshot>,
-
-    /// 游戏库：清单 + 本机扫描结果。
-    pub games: Vec<Game>,
-    pub exes: HashMap<String, PathBuf>,
-    pub installed: usize,
-    pub steam_apps: usize,
-    pub selected_game: Option<String>,
-    pub game_query: String,
-    pub game_category: String,
-    /// 只显示已安装（默认开）——《我的游戏》的默认视图。
-    pub installed_only: bool,
-    pub detect_pending: bool,
-    detect_tx: Sender<Detection>,
-    detect_rx: Receiver<Detection>,
 
     pub node_query: String,
 
@@ -211,9 +185,6 @@ pub struct XfApp {
     /// 更新检查。
     pub update_busy: Arc<AtomicBool>,
 
-    /// 游戏库图标纹理（按路径与像素尺寸缓存）。
-    pub icons: crate::game_icon::GameIcons,
-
     /// 开发者自检：逐页截图（`--capture <目录>`）。
     capture: Option<capture::Capture>,
 
@@ -232,7 +203,6 @@ impl XfApp {
         tray: Option<Tray>,
         store: crate::store::DataStore,
     ) -> Self {
-        let (detect_tx, detect_rx) = channel();
         let mut app = Self {
             engine,
             runtime,
@@ -246,17 +216,6 @@ impl XfApp {
             settings,
             page: Page::Home,
             snapshot: None,
-            games: Vec::new(),
-            exes: HashMap::new(),
-            installed: 0,
-            steam_apps: 0,
-            selected_game: None,
-            game_query: String::new(),
-            game_category: xf_core::catalog::ALL_CATEGORIES.to_string(),
-            installed_only: true,
-            detect_pending: true,
-            detect_tx,
-            detect_rx,
             node_query: String::new(),
             sub_url: String::new(),
             sub_message: None,
@@ -270,14 +229,12 @@ impl XfApp {
             op_busy: Arc::new(AtomicBool::new(false)),
             sub_busy: Arc::new(AtomicBool::new(false)),
             update_busy: Arc::new(AtomicBool::new(false)),
-            icons: crate::game_icon::GameIcons::new(),
             capture: None,
             shutdown: None,
 
             tray,
         };
 
-        app.spawn_detect();
         app.spawn_tick_loop();
         app.spawn_startup_test();
         app.reload_subs();
@@ -288,80 +245,6 @@ impl XfApp {
     pub fn reload_subs(&mut self) {
         self.subs = self.store.load_subscriptions();
         self.subs_loaded = true;
-    }
-
-    /// 区服偏好：只落盘，下次加速时生效——已连接时换区服要整份配置重建，
-    /// 悄悄断开用户正在用的连接比「请重新点一次加速」更让人意外。
-    pub fn set_game_region(&mut self, game_id: String, region_id: String) {
-        self.settings
-            .game_regions
-            .insert(game_id.clone(), region_id.clone());
-        let engine = self.engine.clone();
-        self.runtime.spawn(async move {
-            let mut guard = engine.lock().await;
-            // 只存设置，不重建连接：这里断一次会打断用户正在玩的游戏。
-            guard.persist_settings(|settings| {
-                settings.game_regions.insert(game_id, region_id);
-            });
-        });
-        self.toast("区服已保存，重新点「只加速这款游戏」生效", false);
-    }
-
-    /// 启动游戏：没连上就先按这款游戏建连，再交给 Steam / explorer 拉起。
-    pub fn launch_game(&mut self, game: Game) {
-        if self.busy() {
-            return;
-        }
-        self.op_busy.store(true, Ordering::SeqCst);
-        let engine = self.engine.clone();
-        let busy = self.op_busy.clone();
-        let exe = self.exes.get(&game.id).cloned();
-        let saved = self.settings.game_paths.get(&game.id).cloned();
-        let tunnel = if self.tun_mode {
-            xf_core::config::TunnelMode::Tun
-        } else {
-            xf_core::config::TunnelMode::System
-        };
-        let regions = xf_core::regions::game_regions_for(&game.id, None);
-        let saved_region = self
-            .settings
-            .game_regions
-            .get(&game.id)
-            .cloned()
-            .unwrap_or_default();
-        let region = xf_core::regions::pick_region(&regions, &saved_region).cloned();
-        self.runtime.spawn(async move {
-            let mut guard = engine.lock().await;
-            if !guard.connected {
-                let node_names: Vec<String> =
-                    guard.nodes.iter().map(|node| node.name.clone()).collect();
-                let refs: Vec<&str> = node_names.iter().map(String::as_str).collect();
-                let plan = xf_core::regions::region_plan(region.as_ref(), &refs);
-                let target = AccelTarget::Game {
-                    profile: Some(games::profile_for(&game, exe.as_deref())),
-                    region_nodes: plan.candidates,
-                };
-                if let Err(error) = guard.connect_scoped(tunnel, target).await {
-                    notify_call(format!("建连失败: {error}"), true);
-                    busy.store(false, Ordering::SeqCst);
-                    return;
-                }
-                // 建连后立刻起一轮测速，首批测完就选线；不必等整轮跑完再启动游戏。
-                let intent = if guard.settings.auto_select {
-                    TestIntent::Refresh
-                } else {
-                    TestIntent::MeasureOnly
-                };
-                if let Err(error) = guard.start_test(intent).await {
-                    guard.push_log("warn", &format!("测速未能启动: {error}"));
-                }
-            }
-            match games::launch(&game, exe.as_deref(), saved.as_ref()) {
-                Ok(message) => notify_call(message, false),
-                Err(error) => notify_call(error, true),
-            }
-            busy.store(false, Ordering::SeqCst);
-        });
     }
 
     pub fn install_fonts(&self, ctx: &egui::Context) {
@@ -413,43 +296,6 @@ impl XfApp {
         });
     }
 
-    pub fn spawn_detect(&self) {
-        let store = self.store.clone();
-        let settings = self.settings.clone();
-        let tx = self.detect_tx.clone();
-        std::thread::spawn(move || {
-            let result = games::detect(&store, &settings);
-            let _ = tx.send(result);
-        });
-    }
-
-    fn poll_detect(&mut self) {
-        loop {
-            match self.detect_rx.try_recv() {
-                Ok(detection) => {
-                    self.games = detection.games;
-                    self.exes = detection.exes;
-                    self.installed = detection.installed;
-                    self.steam_apps = detection.steam_apps;
-                    self.detect_pending = false;
-                    if self.selected_game.is_none() {
-                        self.selected_game = self
-                            .games
-                            .iter()
-                            .find(|game| game.installed)
-                            .or_else(|| self.games.first())
-                            .map(|game| game.id.clone());
-                    }
-                }
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    self.detect_pending = false;
-                    break;
-                }
-            }
-        }
-    }
-
     // ------------------------------------------------------------ 动作
 
     pub fn toast(&mut self, text: impl Into<String>, error: bool) {
@@ -483,7 +329,7 @@ impl XfApp {
                 Ok(()) => {
                     // 刚连上就起一轮测速：首批（上次最快的几条）测完立刻选线，
                     // 不必等全部节点测完——整轮在常驻循环里逐拍补测，界面不会被占住。
-                    // 建连时已经按"区内最快 → 记住的线路"选过一条，这里只在自动选择
+                    // 建连时已经按"最快 → 记住的线路"选过一条，这里只在自动选择
                     // 开着的时候才改成实测最快；锁定过的线路不动。
                     let intent = if guard.settings.auto_select {
                         TestIntent::Refresh
@@ -866,9 +712,6 @@ impl XfApp {
                 name: node.name.clone(),
                 kind: node.kind.clone(),
                 server: node.server.clone(),
-                region: xf_core::regions::node_region_label(&xf_core::regions::node_region(
-                    &node.name,
-                )),
                 latency: latencies.get(node.name.as_str()).copied().flatten(),
                 tested: latencies.contains_key(node.name.as_str()),
             })
@@ -877,8 +720,6 @@ impl XfApp {
         self.snapshot = Some(Snapshot {
             connected: guard.connected,
             target_label: guard.target.label(),
-            target_game_id: guard.target.game_id().map(str::to_string),
-            scope_global: !guard.target.is_game(),
             rule: guard.target.is_rule(),
             selected: guard.selected.clone(),
             nodes,
@@ -986,7 +827,6 @@ impl XfApp {
                 let mut goto = None;
                 for page in Page::ALL {
                     let badge = match page {
-                        Page::Library => Some(format!("{}", self.installed)),
                         Page::Nodes => Some(format!(
                             "{}",
                             self.snapshot
@@ -1073,10 +913,9 @@ impl XfApp {
                 {
                     "连接正常，实时状态每 5 秒刷新"
                 } else {
-                    "点下面的代理模式即可开始；游戏库可以按区服单独加速"
+                    "点下面的代理模式即可开始"
                 },
             ),
-            Page::Library => ("游戏库", "只显示本机已安装的游戏，选中后可单独加速"),
             Page::Nodes => ("节点", "延迟越低越好；手动选一条线路后会锁定它"),
             Page::Subscriptions => ("订阅", "粘贴机场订阅链接即可导入，可随时刷新或删除"),
             Page::Settings => ("设置", "改动会立即保存；已连接时会按新设置重建连接"),
@@ -1231,13 +1070,12 @@ impl eframe::App for XfApp {
             ctx.request_repaint();
         }
 
-        self.poll_detect();
         self.drain_async_results();
         self.take_snapshot();
 
-        // 本机游戏还在扫描时先别截：游戏库页会停在占位态。
+        // 自检截图：引擎状态还没拿到时先别截，页面会停在占位态。
         let mut shot_page = false;
-        if self.snapshot.is_some() && !self.detect_pending {
+        if self.snapshot.is_some() {
             if let Some(page) = self.capture.as_mut().and_then(|capture| capture.page()) {
                 self.page = page;
                 shot_page = true;
@@ -1273,7 +1111,6 @@ impl eframe::App for XfApp {
                             .auto_shrink([false, false])
                             .show(ui, |ui| match self.page {
                                 Page::Home => home::show(self, ui, snapshot.as_ref()),
-                                Page::Library => library::show(self, ui, snapshot.as_ref()),
                                 Page::Nodes => nodes::show(self, ui, snapshot.as_ref()),
                                 Page::Subscriptions => subscriptions::show(self, ui),
                                 Page::Settings => settings::show(self, ui, snapshot.as_ref()),

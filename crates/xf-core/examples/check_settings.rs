@@ -16,7 +16,6 @@ fn main() {
     );
     println!("subscription={}", settings.subscription_url);
     println!("selectedNode={}", settings.selected_node);
-    println!("gameRegions={:?}", settings.game_regions);
     println!(
         "splitChina={} samples={} tolerance={}",
         settings.split_china, settings.samples, settings.tolerance

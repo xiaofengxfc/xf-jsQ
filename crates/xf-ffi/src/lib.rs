@@ -1,32 +1,13 @@
 //! Android 侧的绑定层：把 `xf-core` 暴露给 Kotlin。
 //!
 //! 桌面端直接调 `xf-core` 的函数，Android 走这里生成的 Kotlin 绑定。
-//! 两端共用同一份实现——这正是"全量重写"最实在的收益：区服表、协议解析、
-//! 订阅格式、测速打分只有一处实现，不会漂移。
+//! 两端共用同一份实现——协议解析、订阅格式、测速打分、配置生成只有一处实现，不会漂移。
 //!
 //! 生成 Kotlin 绑定：
 //!   cargo run -p xf-ffi --bin uniffi-bindgen -- generate \
 //!     --library target\release\xf_ffi.dll --language kotlin --out-dir android\app\src\main\kotlin
 
 uniffi::setup_scaffolding!();
-
-/// 一个区服条目。刻意在边界上重新声明，而不是直接把 `xf_core` 的类型标成 uniffi 类型——
-/// 核心库不该被绑定层的宏污染，Android 端也不该看见桌面端才用的字段。
-#[derive(Debug, Clone, uniffi::Record)]
-pub struct RegionRecord {
-    pub id: String,
-    pub name: String,
-    pub target: String,
-    pub domains: Vec<String>,
-}
-
-/// 区服方案：`node` 只用区内节点、`fallback` 借用现有节点、`direct` 直连。
-#[derive(Debug, Clone, uniffi::Record)]
-pub struct RegionPlanRecord {
-    pub mode: String,
-    pub candidates: Vec<String>,
-    pub targets: Vec<String>,
-}
 
 /// 一个节点。`proxy_json` 是内核要的代理对象原文——Android 不解析它，
 /// 只在写配置时原样交给 mihomo。
@@ -59,12 +40,7 @@ pub struct ConfigRequest {
     pub nodes_json: Vec<String>,
     /// TUN 模式（需要 VpnService 授权）。
     pub tun: bool,
-    /// 全局代理，而不是只加速选中的游戏。
-    pub global: bool,
     /// 国内直连（GEOIP,CN,DIRECT + 平台下载规则）。
-    ///
-    /// Android 旧版配置里没有这一段：手机端的出口是 tun2socks + 本地代理，
-    /// 加直连会让部分游戏流量绕过加速，和原来的行为不一致。
     pub split_china: bool,
     pub secret: String,
     pub mixed_port: u16,
@@ -72,8 +48,6 @@ pub struct ConfigRequest {
     pub dns_port: u16,
     /// VpnService 交给内核的 fd（Android 传 3；桌面端不设）。
     pub tun_fd: Option<i32>,
-    /// Android 不支持按进程分流：整机走 GAME。
-    pub per_process_rules: bool,
     /// 平台特有直连规则（Android 的 Play 平台缓存段）。
     pub extra_direct_rules: Vec<String>,
     pub tun_mtu: u32,
@@ -102,27 +76,6 @@ pub struct LatencyStat {
 #[uniffi::export]
 pub fn core_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
-}
-
-/// 节点区域识别：Android 侧给节点打标用，和桌面端同一套规则。
-#[uniffi::export]
-pub fn node_region(name: String) -> String {
-    xf_core::regions::node_region(&name)
-}
-
-/// 一款游戏可选的区服。`game_id` 在区服表里查不到就返回空列表，
-/// Android 侧据此决定"不显示区服选择器"。
-#[uniffi::export]
-pub fn game_regions(game_id: String) -> Vec<RegionRecord> {
-    xf_core::regions::game_regions_for(&game_id, None)
-        .into_iter()
-        .map(|region| RegionRecord {
-            id: region.id,
-            name: region.name,
-            target: region.target,
-            domains: region.domains,
-        })
-        .collect()
 }
 
 /// 解析一段订阅文本（Base64 节点列表或 Clash YAML）。
@@ -193,40 +146,6 @@ pub fn sanitize_proxy_json(proxy_json: String) -> SanitizeOutcome {
     }
 }
 
-/// 区域代码 → 中文名（hk → 香港）。认不出返回空串。
-#[uniffi::export]
-pub fn region_label(code: String) -> String {
-    xf_core::regions::node_region_label(&code)
-}
-
-/// 区服 → 可接受的节点区域，按优先级排列。空列表表示不限制出口（`auto`）。
-#[uniffi::export]
-pub fn region_targets(target: String) -> Vec<String> {
-    xf_core::regions::region_targets(&target)
-        .into_iter()
-        .map(str::to_string)
-        .collect()
-}
-
-/// 节点是否属于当前区服；没有区服约束时一律算匹配。
-///
-/// `node_region` 传空串时按节点名现场识别——Android 侧不需要自己缓存区域。
-#[uniffi::export]
-pub fn node_in_region(node_region: String, node_name: String, target: String) -> bool {
-    let region = xf_core::regions::Region {
-        id: target.clone(),
-        name: String::new(),
-        target,
-        domains: Vec::new(),
-    };
-    let explicit = if node_region.is_empty() {
-        None
-    } else {
-        Some(node_region.as_str())
-    };
-    xf_core::regions::node_in_region(&region, explicit, &node_name)
-}
-
 /// 生成 mihomo 配置。Android 侧写 `config.yaml` 前调用。
 #[uniffi::export]
 pub fn build_mihomo_config(request: ConfigRequest) -> ConfigOutcome {
@@ -243,11 +162,9 @@ pub fn build_mihomo_config(request: ConfigRequest) -> ConfigOutcome {
         control_port: request.control_port,
         dns_port: request.dns_port,
         secret: request.secret,
-        global_proxy: request.global,
         split_china: request.split_china,
         ..Default::default()
     };
-    settings.region_nodes = Vec::new();
     settings.tun_mtu = if request.tun_mtu == 0 {
         xf_core::config::DEFAULT_TUN_MTU
     } else {
@@ -258,13 +175,9 @@ pub fn build_mihomo_config(request: ConfigRequest) -> ConfigOutcome {
         tun_file_descriptor: request.tun_fd,
         auto_route: request.tun_fd.is_none(),
         dns_mode: request.tun_fd.map(|_| "hijack".to_string()),
-        find_process_mode: if request.per_process_rules {
-            None
-        } else {
-            Some("off".to_string())
-        },
+        // 内核看不到 Android 的进程表：交了 VpnService 的 fd 就把进程查找关掉。
+        find_process_mode: request.tun_fd.map(|_| "off".to_string()),
         extra_direct_rules: request.extra_direct_rules,
-        per_process_rules: request.per_process_rules,
     };
     let tunnel = if request.tun {
         xf_core::config::TunnelMode::Tun
@@ -304,23 +217,5 @@ pub fn latency_stats(values: Vec<u32>, failures: u32, samples: u32) -> LatencySt
         jitter: stats.jitter,
         loss: stats.loss,
         score: stats.score,
-    }
-}
-
-/// 按区服规划线路：Android 侧点「加速」前调用它，决定用区内节点、借用现有节点还是直连。
-#[uniffi::export]
-pub fn plan_for_region(target: Option<String>, node_names: Vec<String>) -> RegionPlanRecord {
-    let region = target.map(|target| xf_core::regions::Region {
-        id: target.clone(),
-        name: String::new(),
-        target,
-        domains: Vec::new(),
-    });
-    let names: Vec<&str> = node_names.iter().map(String::as_str).collect();
-    let plan = xf_core::regions::region_plan(region.as_ref(), &names);
-    RegionPlanRecord {
-        mode: plan.mode.as_str().to_string(),
-        candidates: plan.candidates,
-        targets: plan.targets,
     }
 }

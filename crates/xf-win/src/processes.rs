@@ -1,8 +1,7 @@
-//! 进程快照与游戏进程识别。
+//! 进程快照：一次取全表，给内核生命周期用。
 //!
-//! 一次取全表再按「exe 名 / 安装目录」判断游戏有没有在跑。
-//! 旧版每个进程名起一次 `tasklist`，进程名对不上就完全识别不到（启动器拉起的游戏就是这样），
-//! 而且 spawnSync 一次要几百毫秒，连着查几个名字就把主线程占住了。
+//! 认残留内核、结束指定 PID 都要看进程表。旧版每次起一次 `tasklist`，
+//! spawnSync 一次要几百毫秒；这里是 Toolhelp 快照，一次枚举全表。
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -18,7 +17,7 @@ use windows_sys::Win32::System::Threading::{
 pub struct ProcessEntry {
     /// 进程号；0 表示不是从快照里来的（测试构造的假条目）。
     pub pid: u32,
-    /// 小写、不含 `.exe`，用于和清单里的进程名比较。
+    /// 小写、不含 `.exe`。
     pub name: String,
     /// 小写、含 `.exe`。
     pub exe: String,
@@ -52,64 +51,6 @@ pub fn normalize_process_name(value: &str) -> String {
     base.strip_suffix(".exe").unwrap_or(&base).to_string()
 }
 
-fn normalize_dir(value: &str) -> String {
-    let text = value.trim().replace('/', "\\");
-    let text = text.trim_end_matches('\\').to_lowercase();
-    text
-}
-
-/// 进程可执行文件是否在任意一个游戏目录下（含子目录）。
-pub fn is_under_dirs(file_path: &str, dirs: &[String]) -> bool {
-    let file = file_path.trim().replace('/', "\\").to_lowercase();
-    if file.is_empty() {
-        return false;
-    }
-    for dir in dirs {
-        let root = normalize_dir(dir);
-        if root.is_empty() {
-            continue;
-        }
-        if file == root || file.starts_with(&(root.clone() + "\\")) {
-            return true;
-        }
-    }
-    false
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-pub struct GameProcessMatcher<'a> {
-    pub processes: &'a [String],
-    pub dirs: &'a [String],
-}
-
-/// 在进程快照里找属于这个游戏的进程。
-///
-/// 命中顺序：exe 名完全匹配 → 进程路径在游戏安装目录下。
-/// 名字优先，避免把同一目录下的启动器当成本体。
-pub fn find_game_process<'a>(
-    items: &'a [ProcessEntry],
-    matcher: GameProcessMatcher<'_>,
-) -> Option<&'a ProcessEntry> {
-    if items.is_empty() {
-        return None;
-    }
-    let wanted: Vec<String> = matcher
-        .processes
-        .iter()
-        .map(|item| normalize_process_name(item))
-        .filter(|item| !item.is_empty())
-        .collect();
-    if let Some(hit) = items.iter().find(|item| wanted.contains(&item.name)) {
-        return Some(hit);
-    }
-    if matcher.dirs.is_empty() {
-        return None;
-    }
-    items
-        .iter()
-        .find(|item| !item.path.is_empty() && is_under_dirs(&item.path, matcher.dirs))
-}
-
 fn wide_to_string(buffer: &[u16]) -> String {
     let end = buffer
         .iter()
@@ -135,7 +76,7 @@ fn process_image_path(pid: u32) -> String {
     wide_to_string(&buffer[..size as usize])
 }
 
-/// 取一次进程快照。拿不到路径的进程只保留名字，够判断"游戏在不在跑"。
+/// 取一次进程快照。拿不到路径的进程只保留名字——内核认残留时按路径比，名字用来兜底日志。
 pub fn snapshot() -> Vec<ProcessEntry> {
     let mut items = Vec::new();
     let handle = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };

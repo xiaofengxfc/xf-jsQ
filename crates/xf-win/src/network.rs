@@ -195,7 +195,7 @@ pub fn network_fingerprint(network: Option<&NetworkInfo>, adapters: &[AdapterInf
         .join("|")
 }
 
-/// 网络类型 → 界面文案用的键（真正的文案在 xf-core::catalog）。
+/// 网络类型 → 界面文案用的键（真正的文案在 xf-core::format）。
 pub fn detect_network(adapters: &[AdapterInfo]) -> Option<NetworkInfo> {
     pick_adapter(adapters).map(|adapter| NetworkInfo {
         kind: adapter.kind,

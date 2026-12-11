@@ -4,9 +4,8 @@
 //! 内核只校验一次整份配置，任何一条节点不合法都会让**所有**节点都用不了。
 
 use serde_json::{json, Map, Value};
-use xf_core::config::{build_config, build_rules, ConfigSettings, GameProfile, TunnelMode};
+use xf_core::config::{build_config, ConfigSettings, TunnelMode};
 use xf_core::protocols::{parse_node_uri, proxy_from_clash, sanitize_proxy, ProxyNode};
-use xf_core::regions::{self, PlanMode};
 use xf_core::settings::Settings;
 use xf_core::subscription::parse_subscription;
 
@@ -239,36 +238,7 @@ fn hysteria2_obfs_requires_password() {
     assert!(sanitize_proxy(&proxy).is_err(), "不认识的 obfs 应被拒绝");
 }
 
-/// 区服识别：结尾短横段既是"版本标记"又是"唯一的地区代码"，两种都要认出来。
-#[test]
-fn node_region_keeps_trailing_codes_and_version_tags() {
-    assert_eq!(regions::node_region("IEPL-HK"), "hk");
-    assert_eq!(regions::node_region("01-hk"), "hk");
-    assert_eq!(regions::node_region("0.5x-HK"), "hk");
-    assert_eq!(regions::node_region("CN2-GIA-LAX"), "us");
-    assert_eq!(regions::node_region("IEPL-SG"), "sg");
-    // 版本标记不能盖掉前面写明的落地地区。
-    assert_eq!(
-        regions::node_region("🇭🇰 HY2-独角鲸云-HK香港落地机-th"),
-        "hk"
-    );
-}
-
-/// `target=auto` 的区服不限制出口，不该被报成「没有区内线路」。
-#[test]
-fn auto_region_is_not_reported_as_fallback() {
-    let region = regions::Region {
-        id: "auto".to_string(),
-        name: "自动".to_string(),
-        target: "auto".to_string(),
-        domains: Vec::new(),
-    };
-    let names = ["香港 01", "日本 02"];
-    let plan = regions::region_plan(Some(&region), &names);
-    assert_eq!(plan.mode, PlanMode::Auto);
-}
-
-/// 设置里一个坏数值不该让整份设置回落默认（订阅链接会一起丢）。
+/// `chacha20-poly1305` 是 `chacha20-ietf-poly1305` 的别名：内核只认后者。
 #[test]
 fn a_broken_number_does_not_drop_the_subscription_url() {
     let text = r#"{"subscriptionUrl":"https://example.com/sub","samples":-1,"mixedPort":60.5,"selectedNode":"香港 01"}"#;
@@ -278,15 +248,15 @@ fn a_broken_number_does_not_drop_the_subscription_url() {
     assert_eq!(settings.samples, 0);
 }
 
-/// 嵌套结构坏掉（数组元素类型不对）时，只能丢那一个字段，别连带丢掉订阅地址。
+/// 某个字段类型不对（这里塞了个数组）时，只能丢那一个字段，别连带丢掉订阅地址。
 #[test]
-fn a_broken_nested_field_keeps_the_other_settings() {
-    let text = r#"{"subscriptionUrl":"https://example.com/sub","selectedNode":"香港 01","gameProcesses":[1,2],"gamePaths":{"cs2":5}}"#;
+fn a_broken_field_keeps_the_other_settings() {
+    let text = r#"{"subscriptionUrl":"https://example.com/sub","selectedNode":"香港 01","splitChina":[1,2],"tunStack":{"a":1}}"#;
     let settings = Settings::parse(text);
     assert_eq!(settings.subscription_url, "https://example.com/sub");
     assert_eq!(settings.selected_node, "香港 01");
-    assert!(settings.game_processes.is_empty(), "坏字段应回落默认");
-    assert!(settings.game_paths.is_empty(), "坏字段应回落默认");
+    assert!(!settings.split_china, "坏字段应回落默认");
+    assert_eq!(settings.tun_stack, "mixed", "坏字段应回落默认");
 }
 
 /// `chacha20-poly1305` 是 `chacha20-ietf-poly1305` 的别名：内核只认后者。
@@ -334,31 +304,26 @@ fn shadowsocks_2022_requires_a_proper_key() {
     assert!(sanitize_proxy(&build("2022-blake3-aes-128-gcm", "plain-password")).is_err());
 }
 
-/// 空的域名/带逗号的进程名会拼出非法规则，让整份配置失效。
+/// 一条含空字段或逗号的规则会让内核拒绝整份配置：所有规则都必须是完整的三段式。
 #[test]
-fn profile_domains_and_processes_with_commas_are_dropped() {
-    let settings = ConfigSettings {
-        profile: Some(GameProfile {
-            id: "x".to_string(),
-            name: "X".to_string(),
-            processes: vec!["cs2.exe".to_string(), "my game, 2".to_string()],
-            dirs: Vec::new(),
-            domains: vec![
-                "".to_string(),
-                "example.com".to_string(),
-                "bad,domain".to_string(),
-            ],
-        }),
-        ..Default::default()
-    };
-    let rules = build_rules(&settings);
-    assert!(rules.iter().any(|rule| rule == "PROCESS-NAME,cs2.exe,GAME"));
-    assert!(rules
-        .iter()
-        .any(|rule| rule == "DOMAIN-SUFFIX,example.com,GAME"));
+fn every_generated_rule_is_a_well_formed_triple() {
+    let settings = ConfigSettings::default();
+    let rules = xf_core::config::build_rules(&settings);
+    assert!(!rules.is_empty());
     for rule in &rules {
-        assert!(!rule.contains(",,GAME"), "空字段拼出非法规则: {rule}");
-        assert!(!rule.contains("bad,domain"), "含逗号的域名没被丢掉: {rule}");
-        assert!(!rule.contains("my game"), "含逗号的进程名没被丢掉: {rule}");
+        let parts: Vec<&str> = rule.split(',').collect();
+        assert!(
+            parts.len() >= 2,
+            "规则缺少逗号分隔: {rule}"
+        );
+        assert!(
+            parts.iter().all(|part| !part.trim().is_empty()),
+            "规则里出现空字段: {rule}"
+        );
+        if parts[0].starts_with("MATCH") {
+            assert_eq!(parts.len(), 2, "MATCH 规则只带一个目标: {rule}");
+        } else {
+            assert!(parts.len() >= 3, "分流规则缺少策略段: {rule}");
+        }
     }
 }

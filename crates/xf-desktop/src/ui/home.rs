@@ -11,9 +11,9 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
     let node_count = snapshot.map(|item| item.nodes.len()).unwrap_or(0);
     let now = now_ms();
     let connected_since = snapshot.and_then(|item| item.connected_since).unwrap_or(0);
-    let session_ms = xf_core::catalog::accel_uptime(connected, connected_since, now);
+    let session_ms = xf_core::format::accel_uptime(connected, connected_since, now);
     let settled = snapshot.map(|item| item.usage_ms).unwrap_or(0);
-    let total_ms = xf_core::catalog::total_accel_ms(settled, connected, connected_since, now);
+    let total_ms = xf_core::format::total_accel_ms(settled, connected, connected_since, now);
     let net = snapshot
         .map(|item| item.net.clone())
         .filter(|item| !item.is_empty())
@@ -29,8 +29,7 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
     });
     let busy = app.busy();
     let rule_active = snapshot.map(|item| item.rule).unwrap_or(false);
-    let global_active =
-        connected && !rule_active && snapshot.map(|item| item.scope_global).unwrap_or(true);
+    let global_active = connected && !rule_active;
 
     // ---------------------------------------------------------------- 状态卡
     card(ui, 20.0, |ui| {
@@ -54,7 +53,7 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                     ui.label(
                         RichText::new(format!(
                             "出口节点 · {} · {}",
-                            xf_core::catalog::format_latency(latency),
+                            xf_core::format::format_latency(latency),
                             net
                         ))
                         .size(12.5)
@@ -153,11 +152,11 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
         ui.horizontal(|ui| {
             for (index, (value, label)) in [
                 (
-                    xf_core::catalog::format_duration(session_ms),
+                    xf_core::format::format_duration(session_ms),
                     "本次已代理".to_string(),
                 ),
                 (
-                    xf_core::catalog::format_total_duration(total_ms),
+                    xf_core::format::format_total_duration(total_ms),
                     "累计代理".to_string(),
                 ),
                 (

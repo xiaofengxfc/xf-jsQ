@@ -113,43 +113,6 @@ impl DataStore {
         );
     }
 
-    /// 游戏清单：随包分发的 `shared/games-catalog.json`。
-    ///
-    /// 查找顺序和内核一致——先看可执行文件旁边（发布包），再往回退到开发目录。
-    pub fn load_catalog(&self) -> Vec<xf_core::catalog::Game> {
-        let mut candidates: Vec<PathBuf> = Vec::new();
-        if let Some(value) = std::env::var("XF_CATALOG")
-            .ok()
-            .filter(|item| !item.trim().is_empty())
-        {
-            candidates.push(PathBuf::from(value.trim()));
-        }
-        if let Ok(exe) = std::env::current_exe() {
-            let mut dir = exe.parent().map(Path::to_path_buf);
-            while let Some(current) = dir {
-                candidates.push(current.join("shared").join("games-catalog.json"));
-                candidates.push(
-                    current
-                        .join("resources")
-                        .join("shared")
-                        .join("games-catalog.json"),
-                );
-                dir = current.parent().map(Path::to_path_buf);
-            }
-        }
-        for candidate in candidates {
-            let Ok(text) = std::fs::read_to_string(&candidate) else {
-                continue;
-            };
-            if let Ok(catalog) = xf_core::catalog::Catalog::parse(&text) {
-                if !catalog.pc.is_empty() {
-                    return catalog.pc;
-                }
-            }
-        }
-        Vec::new()
-    }
-
     /// 把 nodes.json 里的所有订阅节点摊平成一个列表。
     ///
     /// 结构是 `{subscriptions: [{nodes: [{proxy: {...}}]}]}`；
@@ -440,8 +403,8 @@ mod tests {
         );
         assert!(store.config_path().is_absolute());
         // 绝对路径原样保留，不会被再拼一次。
-        let absolute = DataStore::at(PathBuf::from(r"D:\Games\xf"));
-        assert_eq!(absolute.user_dir(), std::path::Path::new(r"D:\Games\xf"));
+        let absolute = DataStore::at(PathBuf::from(r"D:\xf"));
+        assert_eq!(absolute.user_dir(), std::path::Path::new(r"D:\xf"));
     }
 
     fn temp_store() -> DataStore {

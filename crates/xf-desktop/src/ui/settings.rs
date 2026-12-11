@@ -207,7 +207,7 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                 let url = url.clone();
                 ui.horizontal(|ui| {
                     if primary_button(ui, "打开发布页", !url.is_empty()).clicked() {
-                        let _ = xf_win::steam::launch_shell(&url);
+                        let _ = xf_win::admin::open_file(&url, "");
                     }
                     ui.add_space(6.0);
                     if ghost_button(

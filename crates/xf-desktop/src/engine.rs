@@ -9,15 +9,14 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use xf_core::config::{build_config, render_yaml, ConfigSettings, GameProfile, TunnelMode};
+use xf_core::config::{build_config, render_yaml, ConfigSettings, TunnelMode};
 use xf_core::latency::BACKUP_TEST_URLS;
 use xf_core::protocols::ProxyNode;
 use xf_core::session::{
     auto_round_plan, core_exit_action, merge_latency, merge_probe_failure, network_busy,
-    pick_switch_target, plan_test_batch, probe_urls, should_abort_test_round, test_order,
-    worth_switching, AutoRound, CoreExitAction, DeadNodes, GameTraffic, GameWindow, HealthCounter,
-    NodeLatency, RecoverAction, RecoverReason, RecoveryState, SwitchGuard, SwitchHold,
-    GAME_ACTIVE_BYTES_PER_SEC, GAME_BATCH_SIZE, NODE_FAILURE_THRESHOLD,
+    pick_switch_target, plan_test_batch, probe_urls, test_order, worth_switching, AutoRound,
+    CoreExitAction, DeadNodes, HealthCounter, NodeLatency, RecoverAction, RecoverReason,
+    RecoveryState, SwitchGuard, SwitchHold, NODE_FAILURE_THRESHOLD,
 };
 use xf_core::settings::Settings;
 use xf_core::usage::UsageStats;
@@ -31,8 +30,7 @@ use tokio::task::JoinSet;
 ///
 /// 手机端同一个内核一直是 16 个（AppController 的线程池），电脑端原来只有 8 个。
 /// 同一份 132 节点订阅交替各跑三轮：8 个并发 73–83 秒，16 个并发 48–58 秒，
-/// 全表快约三成，可用节点数没有差别（128–130/132 都一样）。游戏内的批次只有 8 条，
-/// 本来就小于这个数，不会因此给对局多开连接。
+/// 全表快约三成，可用节点数没有差别（128–130/132 都一样）。
 const MEASURE_CONCURRENCY: usize = 16;
 const MEASURE_TIMEOUT_MS: u64 = 5000;
 const READY_TIMEOUT: Duration = Duration::from_secs(20);
@@ -43,27 +41,17 @@ const QUICK_PICK: usize = 12;
 /// 而不是把 178 个节点全扫一遍——绝大多数探测只是在重新确认"这条已知很慢"。
 const TEST_BATCH_SIZE: usize = 40;
 
-/// 建连的目标：全局代理、规则代理，或者只放行一款游戏（含它该走的区服节点）。
+/// 建连的目标：全局代理，或按国内清单分流的规则代理。
 #[derive(Debug, Clone, Default)]
 pub enum AccelTarget {
     /// 所有流量都走节点。
     #[default]
     Global,
-    /// 按规则分流：国内地址与 Steam 下载直连，其余走节点。
+    /// 按规则分流：国内地址直连，其余走节点。
     Rule,
-    /// 只加速指定游戏；`profile` 为空时退化成「什么都不分流」的老行为。
-    Game {
-        profile: Option<GameProfile>,
-        /// 区服对应的节点名（按优先级排好），内核的 GAME 组按这个顺序选。
-        region_nodes: Vec<String>,
-    },
 }
 
 impl AccelTarget {
-    pub fn is_game(&self) -> bool {
-        matches!(self, AccelTarget::Game { .. })
-    }
-
     pub fn is_rule(&self) -> bool {
         matches!(self, AccelTarget::Rule)
     }
@@ -73,34 +61,6 @@ impl AccelTarget {
         match self {
             AccelTarget::Global => "全局代理".to_string(),
             AccelTarget::Rule => "规则代理".to_string(),
-            AccelTarget::Game { profile, .. } => match profile {
-                Some(profile) => format!("只加速 {}", profile.name),
-                None => "游戏加速".to_string(),
-            },
-        }
-    }
-
-    /// 正在加速的那款游戏（全局/规则代理时为 None）。
-    ///
-    /// 界面判断"是不是这款游戏在加速"必须用它，不能拿标题文案去猜：
-    /// 名字互相包含的两款游戏（Hades / Hades II）会串味。
-    pub fn game_id(&self) -> Option<&str> {
-        match self {
-            AccelTarget::Game {
-                profile: Some(profile),
-                ..
-            } => Some(profile.id.as_str()),
-            _ => None,
-        }
-    }
-
-    /// 区服对应的候选节点：自动选路/换线只在这一池里挑，跨区等于把游戏换到另一个服务器。
-    fn region_pool(&self) -> Option<Vec<String>> {
-        match self {
-            AccelTarget::Game { region_nodes, .. } if !region_nodes.is_empty() => {
-                Some(region_nodes.clone())
-            }
-            _ => None,
         }
     }
 }
@@ -114,8 +74,6 @@ pub enum TestIntent {
     AutoPick,
     /// 建连后补测、后台定期测速：只在用户没锁定时挑最快。
     Refresh,
-    /// 游戏正在跑：只测一小批候选，够自动选路判断有没有更好的线路。
-    GameBatch,
 }
 
 impl TestIntent {
@@ -125,15 +83,7 @@ impl TestIntent {
 
     /// 用户手动锁过线路时，后台测速不能把他挑的线路换掉。
     fn respect_pin(self) -> bool {
-        matches!(self, TestIntent::Refresh | TestIntent::GameBatch)
-    }
-
-    /// 后台轮的规模：游戏里只测一小批，不抢游戏带宽。
-    fn batch_size(self) -> usize {
-        match self {
-            TestIntent::GameBatch => GAME_BATCH_SIZE,
-            _ => TEST_BATCH_SIZE,
-        }
+        matches!(self, TestIntent::Refresh)
     }
 }
 
@@ -305,8 +255,6 @@ pub struct Engine {
     pub store: DataStore,
     pub settings: Settings,
     pub nodes: Vec<ProxyNode>,
-    /// 内置游戏清单（几百款），游戏库页从这里取条目。
-    pub games: Vec<xf_core::catalog::Game>,
     pub latencies: Vec<NodeLatency>,
     pub selected: Option<String>,
     pub connected: bool,
@@ -316,7 +264,7 @@ pub struct Engine {
     pub logs: Vec<LogLine>,
     /// 界面要的实时量（测速进度、上下行速率、网络类型）。
     pub shared: Arc<SharedStatus>,
-    /// 当前连接目标（全局 / 某款游戏），界面标题靠它区分。
+    /// 当前连接目标（全局 / 规则），界面标题靠它区分。
     pub target: AccelTarget,
     /// 连接后从内核接口读到的版本号。
     pub core_version: Option<String>,
@@ -355,35 +303,13 @@ pub struct Engine {
     test_batch_cursor: usize,
     /// 未连接时测速用的临时内核：轮次跨好几拍，进程得存在引擎里，不能放在调用栈上。
     temp_core: Option<CoreProcess>,
-    /// 自动换线的稳定策略：冷却、连续确认、回头门槛、游戏中保持线路。
-    /// 自动换线会把正在跑的对局拆掉，判定统一走它，不在这里各写一套。
+    /// 自动换线的稳定策略：冷却、连续确认、回头门槛。
+    /// 换线会把正在跑的连接重来一遍，判定统一走它，不在这里各写一套。
     switch_guard: SwitchGuard,
     /// 上一次「暂缓换线」的日志内容：同一原因只记一次，别每分钟刷一行。
     last_switch_hold: Option<String>,
-    /// 游戏流量画像的缓存：一次决策里要读好几遍，别每次都等一个采样窗口。
-    game_traffic_cache: Option<(i64, GameTraffic)>,
-    /// 对局中被暂缓的换线：等流量落到大厅/空闲窗口就立刻落地。
-    pending_switch: Option<PendingSwitch>,
-    /// 上一次检查待换线窗口的时刻（按 5 秒节流，别每一拍都去采一次流量）。
-    last_pending_at: i64,
 }
 
-/// 对局中被暂缓的换线：候选已经确认过，只差一个没有对局流量的窗口。
-#[derive(Debug, Clone)]
-struct PendingSwitch {
-    name: String,
-    /// 记下来的时刻：太久等不到窗口就作废，重新测一轮再决定。
-    since: i64,
-}
-
-/// 游戏流量采样的观察窗口：两次 `/connections` 相减算速率。
-const GAME_TRAFFIC_WINDOW_MS: u64 = 700;
-/// 流量画像缓存时长：一次决策里"判定 + 写日志 + 待换线复查"会连着读几次。
-const GAME_TRAFFIC_CACHE_MS: i64 = 3_000;
-/// 待换线的复查间隔。
-const PENDING_CHECK_MS: i64 = 5_000;
-/// 待换线最多等这么久：再久数据也旧了，等下一轮测速重新判定。
-const PENDING_TTL_MS: i64 = 600_000;
 /// 判定"网络正忙"之后的撤退时长。
 ///
 /// 采样一次要等 700ms 的窗口，而常驻循环是每秒一拍：不撤退的话，用户在看视频/
@@ -392,48 +318,32 @@ const AUTO_BUSY_RETREAT_MS: i64 = 30_000;
 
 /// 按连接目标算出内核配置参数。
 ///
-/// 抽成纯函数是为了能在单元测试里直接断言三种模式生成的规则，不必真的起内核。
+/// 抽成纯函数是为了能在单元测试里直接断言两种模式生成的规则，不必真的起内核。
 fn settings_for_target(settings: &Settings, target: &AccelTarget, secret: &str) -> ConfigSettings {
     let mut config = ConfigSettings::from_settings(settings);
     config.secret = secret.to_string();
     match target {
         AccelTarget::Global => {
             // 全局代理：境外流量一条不漏走节点；国内大流量（视频/下载/商店 CDN）由
-            // 规则层固定直连。设置里打开「全局代理也直连国内站点」时按完整清单分流——
-            // 那个开关以前是死的（这里被写死成 false，设置页又没有入口）。
-            config.global_proxy = true;
+            // 规则层固定直连。设置里打开「全局代理也直连国内站点」时按完整清单分流。
             config.split_china = settings.split_china;
-            config.profile = None;
-            config.region_nodes = Vec::new();
         }
         AccelTarget::Rule => {
             // 规则代理：国内域名直连，其余走节点。
             //
             // 域名清单不依赖 GeoIP 数据库，启动即生效；有数据库时
             // `connect_scoped` 会把 `GEOIP,CN,DIRECT` 追加到平台规则里做 IP 级兜底。
-            config.global_proxy = true;
             config.split_china = true;
-            config.profile = None;
-            config.region_nodes = Vec::new();
-        }
-        AccelTarget::Game {
-            profile,
-            region_nodes,
-        } => {
-            config.global_proxy = false;
-            config.profile = profile.clone();
-            config.region_nodes = region_nodes.clone();
         }
     }
     config
 }
 
-/// 这次建连要不要按国内直连分流：规则代理恒分流，全局代理看设置，游戏分流不需要。
+/// 这次建连要不要按国内直连分流：规则代理恒分流，全局代理看设置。
 fn target_splits_china(target: &AccelTarget, config: &ConfigSettings) -> bool {
     match target {
         AccelTarget::Rule => true,
         AccelTarget::Global => config.split_china,
-        AccelTarget::Game { .. } => false,
     }
 }
 
@@ -560,29 +470,9 @@ pub(crate) fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// 两次采样之间，同一批连接多走了多少字节（按连接 id 逐条算）。
-///
-/// 新建的连接（上一次采样里没有的 id）带来的字节全算增量；消失的连接不管——
-/// 它的字节已经算在更早的窗口里了。
-fn traffic_delta(previous: &[(String, u64)], current: &[(String, u64)]) -> u64 {
-    let mut delta = 0_u64;
-    for (id, bytes) in current {
-        let before = previous
-            .iter()
-            .find(|(item, _)| item == id)
-            .map(|(_, value)| *value)
-            .unwrap_or(0);
-        delta += bytes.saturating_sub(before);
-    }
-    delta
-}
-
-/// 这条线路是否可选：有区服约束时只在区内找，否则全表。
-fn node_allowed(name: &str, pool: Option<&[String]>, nodes: &[ProxyNode]) -> bool {
-    match pool {
-        Some(names) => names.iter().any(|item| item == name),
-        None => nodes.iter().any(|node| node.name == name),
-    }
+/// 这条线路是否可选：名字在订阅里存在。
+fn node_allowed(name: &str, nodes: &[ProxyNode]) -> bool {
+    nodes.iter().any(|node| node.name == name)
 }
 
 /// 本地控制接口的 Bearer secret。不需要密码学强度——它只保护 127.0.0.1 上的接口。
@@ -607,7 +497,6 @@ impl Engine {
     pub fn new(store: DataStore) -> Self {
         let settings = store.load_settings();
         let nodes = store.load_nodes();
-        let games = store.load_catalog();
         // 上次是连接中被强杀/断电的：把那段没结算的时长补回来，否则累计时长少一截。
         let usage = xf_core::usage::recover_dangling(&store.usage_path(), now_ms());
         // 记住的线路可能已经被新订阅换掉：留着只会让心跳去探测一个不存在的节点。
@@ -622,7 +511,6 @@ impl Engine {
             store,
             settings,
             nodes,
-            games,
             latencies: Vec::new(),
             selected,
             connected: false,
@@ -660,16 +548,12 @@ impl Engine {
             temp_core: None,
             switch_guard: SwitchGuard::default(),
             last_switch_hold: None,
-            game_traffic_cache: None,
-            pending_switch: None,
-            last_pending_at: 0,
         };
         engine.push_log(
             "info",
             &format!(
-                "加载完成: {} 个节点、{} 款游戏，设置来自 {}",
+                "加载完成: {} 个节点，设置来自 {}",
                 engine.nodes.len(),
-                engine.games.len(),
                 engine.store.settings_path().display()
             ),
         );
@@ -738,7 +622,7 @@ impl Engine {
     /// 建连或切换模式：已连接时先断开再按新目标重连。
     ///
     /// 直接再 `connect_scoped` 会漏掉这一步：旧内核还在跑、系统代理还指着旧端口，
-    /// 本段累计时长也不会结算。界面在全局/规则/单游戏之间切换时都走这里。
+    /// 本段累计时长也不会结算。界面在全局/规则之间切换时都走这里。
     pub async fn connect_or_switch(
         &mut self,
         tunnel: TunnelMode,
@@ -758,28 +642,6 @@ impl Engine {
     ) -> Result<(), String> {
         if self.nodes.is_empty() {
             return Err("没有可用节点，请先导入订阅".to_string());
-        }
-        // 只加速一款游戏，却既没有进程名也没有域名：这样的规则集到最后只剩
-        // `MATCH,DIRECT`，界面显示"已加速"而实际一点流量都没走代理。这条只提示、
-        // 不拦建连——拦下来会让"没识别到 exe 的游戏"连启动都做不到。
-        if let AccelTarget::Game {
-            profile: Some(profile),
-            ..
-        } = &target
-        {
-            if profile.processes.is_empty()
-                && profile.dirs.is_empty()
-                && profile.domains.is_empty()
-                && self.settings.game_processes.is_empty()
-            {
-                self.push_log(
-                    "warn",
-                    &format!(
-                        "没有识别到「{}」的启动程序，这次加速不会带来实际效果：请在游戏库刷新列表或指定安装位置",
-                        profile.name
-                    ),
-                );
-            }
         }
         // TUN 要建虚拟网卡，没有管理员权限内核起不来。在这里拦下，比让内核
         // 启动失败再回一句"等待 API 超时"清楚得多。
@@ -896,7 +758,7 @@ impl Engine {
         self.push_log("info", "内核接口就绪");
         // GAME 组的第一个成员是 AUTO 分组，内核默认就落在它上面——也就是订阅里的第一条，
         // 不是用户选的那条。必须显式选一次具体线路，否则界面显示 A、实际走 B。
-        let chosen = self.initial_node(&target);
+        let chosen = self.initial_node();
         if let Some(name) = chosen.clone() {
             match client.select("GAME", &name).await {
                 Ok(()) => self.push_log("info", &format!("当前线路: {name}")),
@@ -935,9 +797,6 @@ impl Engine {
         self.retry_at = 0;
         // 新连接从头算起：上一条连接的换线冷却、候选确认都不该带过来。
         self.switch_guard.reset();
-        self.pending_switch = None;
-        self.game_traffic_cache = None;
-        self.last_pending_at = 0;
         self.last_switch_hold = None;
         self.shared.end_test();
         self.shared.clear_traffic();
@@ -961,7 +820,7 @@ impl Engine {
         Ok(())
     }
 
-    /// 建连时该用哪条线路：区内最快的（用户没锁定时）→ 记住的那条 → 区服第一条。
+    /// 建连时该用哪条线路：实测最快的（用户没锁定时）→ 记住的那条 → 订阅第一条。
     ///
     /// 先挑最快、而不是先挑"上次记住的那条"：记住的线路可能早就掉到 200ms 了，
     /// 用户开加速看到的就是"明明列表里有 30ms 的节点，却落在慢线路上"。
@@ -969,8 +828,7 @@ impl Engine {
     ///
     /// 「最近失效」必须跳过：自愈重连时如果继续选回刚判死的线路，只会把恢复次数耗光，
     /// 用户看到的是"一直在自动恢复，最后放弃"。
-    fn initial_node(&self, target: &AccelTarget) -> Option<String> {
-        let pool = target.region_pool();
+    fn initial_node(&self) -> Option<String> {
         let now = now_ms();
         if !self.settings.pinned_node {
             let usable: Vec<NodeLatency> = self
@@ -979,21 +837,14 @@ impl Engine {
                 .filter(|row| !self.dead.is_dead(&row.name, now))
                 .cloned()
                 .collect();
-            if let Some(best) = xf_core::session::fastest_node(&usable, pool.as_deref()) {
+            if let Some(best) = xf_core::session::fastest_node(&usable) {
                 return Some(best);
             }
         }
         if let Some(name) = self.selected.clone() {
-            if node_allowed(&name, pool.as_deref(), &self.nodes) && !self.dead.is_dead(&name, now) {
+            if node_allowed(&name, &self.nodes) && !self.dead.is_dead(&name, now) {
                 return Some(name);
             }
-        }
-        if let Some(names) = pool {
-            return names
-                .iter()
-                .find(|name| !self.dead.is_dead(name, now))
-                .cloned()
-                .or_else(|| names.into_iter().next());
         }
         self.nodes
             .iter()
@@ -1091,13 +942,12 @@ impl Engine {
     fn begin_test_round(&mut self, names: Vec<String>, intent: TestIntent) {
         // 后台轮次只测一批：当前线路 + 没测过的 + 历史最优 + 轮转补足。
         // 用户自己点的「全部测速」仍然测全表——那是他明确要看所有节点。
-        // 游戏里再缩到 `GAME_BATCH_SIZE`：刷新候选够用，又不占游戏带宽。
-        let names = if matches!(intent, TestIntent::Refresh | TestIntent::GameBatch) {
+        let names = if matches!(intent, TestIntent::Refresh) {
             let (batch, cursor) = plan_test_batch(
                 &names,
                 &self.latencies,
                 self.selected.as_deref(),
-                intent.batch_size(),
+                TEST_BATCH_SIZE,
                 self.test_batch_cursor,
             );
             self.test_batch_cursor = cursor;
@@ -1140,17 +990,6 @@ impl Engine {
             self.stop_temp_core().await;
             return false;
         }
-        // 后台测速跑到一半用户开了游戏：剩下的批次不再继续，别和游戏抢带宽。
-        // 用户自己点的测速（MeasureOnly/AutoPick）不在这里打断。
-        if should_abort_test_round(
-            round.intent == TestIntent::Refresh,
-            self.accelerated_game_running(),
-        ) {
-            self.push_log("info", "游戏已启动，后台测速提前结束（已测结果保留）");
-            self.shared.end_test();
-            self.stop_temp_core().await;
-            return false;
-        }
         let Some(client) = self.client.clone() else {
             self.push_log("error", "测速失败: 内核未启动");
             self.shared.end_test();
@@ -1158,8 +997,8 @@ impl Engine {
         };
         let batch = round.take_batch();
         // 主目标测不通的节点在自己的并发位里换备选目标补测：同一个节点对不同域名的
-        // 可达性差别很大（机场有的出口只放行部分域名），只认一个目标会把能带走游戏
-        // 流量的线路测成"不可用"。以前是整轮测完再重排一遍，坏节点多时总耗时要翻倍。
+        // 可达性差别很大（机场有的出口只放行部分域名），只认一个目标会把能用的线路
+        // 测成"不可用"。以前是整轮测完再重排一遍，坏节点多时总耗时要翻倍。
         let targets = probe_urls(&self.settings.test_url, &BACKUP_TEST_URLS);
         let mut results = measure_batch(
             &client,
@@ -1285,10 +1124,7 @@ impl Engine {
         let mut config_settings = ConfigSettings::from_settings(&self.settings);
         config_settings.secret = self.secret.clone();
         // 测速内核只负责本地代理端口，不接管系统流量：不写系统代理、也不开 TUN。
-        config_settings.global_proxy = true;
         config_settings.split_china = false;
-        config_settings.profile = None;
-        config_settings.region_nodes = Vec::new();
         config_settings.mixed_port =
             pick_free_port(&[config_settings.mixed_port, 27890, 27891, 7891, 7892]);
         config_settings.control_port =
@@ -1343,7 +1179,7 @@ impl Engine {
         let adapters = xf_win::network_ffi::enumerate_adapters();
         let detected = xf_win::network::detect_network(&adapters);
         let label =
-            xf_core::catalog::network_text(detected.as_ref().map(|info| info.kind.as_str()), None);
+            xf_core::format::network_text(detected.as_ref().map(|info| info.kind.as_str()), None);
         self.shared.set_net(label);
     }
 
@@ -1407,18 +1243,6 @@ impl Engine {
         Ok(())
     }
 
-    /// 只落盘，不重建连接。
-    ///
-    /// 「下次加速才生效」的偏好（区服）走这里：用 `update_settings` 会立刻断开重连，
-    /// 用户正在玩的游戏会被打断。
-    pub fn persist_settings(&mut self, patch: impl FnOnce(&mut Settings)) {
-        patch(&mut self.settings);
-        match self.store.save_settings(&self.settings) {
-            Ok(()) => self.push_log("info", "设置已保存"),
-            Err(error) => self.push_log("error", &format!("保存设置失败: {error}")),
-        }
-    }
-
     /// 手动选一个节点：写进内核的 GAME 组，并记进设置（下次启动沿用）。
     ///
     /// 手动选过就算锁定（`pinned_node`）：自动选路不该把用户特意挑的线路换掉。
@@ -1438,7 +1262,7 @@ impl Engine {
 
     /// 把最快的节点选进 GAME 组。
     ///
-    /// 区服加速时只在区内挑。`respect_pin` 为真时（后台自动测速）不碰用户锁定的线路；
+    /// `respect_pin` 为真时（后台自动测速）不碰用户锁定的线路；
     /// 用户自己点「自动选择」要传 false，否则这个按钮等于没反应。
     ///
     /// `note` 是这次切换写进日志的前缀：手动点「自动选择」与后台自动换线是两回事，
@@ -1456,8 +1280,7 @@ impl Engine {
         if respect_pin && self.settings.pinned_node && self.selected.is_some() {
             return Ok(self.selected.clone());
         }
-        let pool = self.target.region_pool();
-        let best = xf_core::session::fastest_node(&self.latencies, pool.as_deref());
+        let best = xf_core::session::fastest_node(&self.latencies);
         let Some(name) = best.clone() else {
             return Ok(None);
         };
@@ -1491,20 +1314,16 @@ impl Engine {
     /// 自动换线（测速批次/轮次结束后调用，不是用户点的「自动选择」）。
     ///
     /// 和 `select_fastest` 的区别全在 `SwitchGuard` 上：必须有确实的领先幅度、
-    /// 连续两轮确认、过了换线冷却。游戏正在跑时看的是**游戏流量窗口**而不是
-    /// "游戏进程在不在"：对局流量正在跑才保持当前线路，大厅/排队/对局结束这些
-    /// 没有对局流量的窗口照常换——这正是"游戏期间也能自动选择"的落点。
+    /// 连续两轮确认、过了换线冷却。
     async fn auto_pick_if_worth(&mut self, respect_pin: bool) -> Result<Option<String>, String> {
         if respect_pin && self.settings.pinned_node && self.selected.is_some() {
             return Ok(self.selected.clone());
         }
-        let pool = self.target.region_pool();
-        let Some(best) = xf_core::session::fastest_node(&self.latencies, pool.as_deref()) else {
+        let Some(best) = xf_core::session::fastest_node(&self.latencies) else {
             return Ok(None);
         };
         let current = self.selected.clone();
         if current.as_deref() == Some(best.as_str()) {
-            self.pending_switch = None;
             return Ok(Some(best));
         }
         let Some(best_score) = self.score_of(&best) else {
@@ -1524,39 +1343,22 @@ impl Engine {
             return self.select_fastest(respect_pin, "自动选路", None).await;
         }
         let now = now_ms();
-        let (game_running, window) = self.game_window().await;
         let verdict = self.switch_guard.decide(
             current.as_deref().map(|name| (name, current_score)),
             (&best, best_score),
-            window,
             now,
         );
         if let Err(hold) = verdict {
-            // 对局流量正热：把候选记下来，等流量落到大厅/空闲窗口立刻落地，
-            // 不必等下一个测速间隔（对局可能刚好在这时候结束）。
-            if hold == SwitchHold::GameRunning {
-                self.pending_switch = Some(PendingSwitch {
-                    name: best.clone(),
-                    since: now,
-                });
-            }
             self.log_switch_hold(hold, &best, best_ms);
             return Ok(current);
         }
-        self.pending_switch = None;
         self.apply_selection(&best).await?;
         self.switch_guard.record_switch(current.as_deref(), now);
         self.last_switch_hold = None;
         let from = current.unwrap_or_else(|| "初始".to_string());
-        // 只有游戏在跑时窗口才有意义：没游戏时一律是 Idle，写出来只是噪音。
-        let suffix = if game_running {
-            format!("（{}窗口）", window.label())
-        } else {
-            String::new()
-        };
         self.push_log(
             "switch",
-            &format!("自动选路: {from} → {best}（{best_ms:.0}ms）{suffix}"),
+            &format!("自动选路: {from} → {best}（{best_ms:.0}ms）"),
         );
         Ok(Some(best))
     }
@@ -1600,52 +1402,11 @@ impl Engine {
         );
     }
 
-    /// 对局中被暂缓的换线：隔几秒看一眼流量，落到大厅/空闲窗口就立刻落地。
-    ///
-    /// 没有这一段的话，候选要等到下一个测速间隔（默认 60 秒）才可能被换上——
-    /// 而对局可能在这中间就结束了，白白多跑一段慢线路。
-    async fn try_pending_switch(&mut self, now: i64) {
-        let Some(pending) = self.pending_switch.clone() else {
-            return;
-        };
-        if !self.connected {
-            self.pending_switch = None;
-            return;
-        }
-        // 等太久还没等到窗口：数据也旧了，交给下一轮测速重新判定。
-        if now - pending.since > PENDING_TTL_MS {
-            self.pending_switch = None;
-            return;
-        }
-        if now - self.last_pending_at < PENDING_CHECK_MS {
-            return;
-        }
-        // 候选节点已经从订阅里消失（刷新订阅）或没测出延迟：不用再等了。
-        if !self
-            .latencies
-            .iter()
-            .any(|row| row.name == pending.name && row.avg.is_some())
-        {
-            self.pending_switch = None;
-            return;
-        }
-        self.last_pending_at = now;
-        let (_, window) = self.game_window().await;
-        if window.is_active() {
-            return;
-        }
-        if let Err(error) = self.auto_pick_if_worth(true).await {
-            self.push_log("warn", &format!("自动选路失败: {error}"));
-        }
-    }
-
     /// 把线路写进内核的 GAME 组，并落盘/发布。
     ///
     /// 未连接时只记偏好（下次建连直接用它）：这时候没有真正的内核分组可切，
     /// 临时测速内核上的 GAME 组也不代表用户的连接。
     async fn apply_selection(&mut self, name: &str) -> Result<(), String> {
-        // 线路已经换成这条了：之前排队等窗口的候选自动作废。
-        self.pending_switch = None;
         if self.connected {
             let client = self
                 .client
@@ -1705,7 +1466,6 @@ impl Engine {
         self.shared.publish_node(self.selected.as_deref());
         // 换线偏好变了：自动选路的候选从头算，别接着上一个候选的确认次数。
         self.switch_guard.note_selected(name, now_ms());
-        self.pending_switch = None;
         self.last_switch_hold = None;
     }
 
@@ -1745,8 +1505,8 @@ impl Engine {
                         self.node_failures, NODE_FAILURE_THRESHOLD
                     ),
                 );
-                // 一次探测失败多半是节点抖了一下、机场限流，或者游戏正把带宽占满。
-                // 连续两次都失败才换线：以前一次超时就把玩家搬到另一条线路上，
+                // 一次探测失败多半是节点抖了一下、机场限流，或者正赶上带宽被占满。
+                // 连续两次都失败才换线：以前一次超时就把连接搬到另一条线路上，
                 // 表现就是"测个速就掉线"。
                 if self.node_failures < NODE_FAILURE_THRESHOLD {
                     return HealthOutcome::Failed;
@@ -1766,7 +1526,7 @@ impl Engine {
     /// 探测一条线路：主目标不通就换备选目标再试。
     ///
     /// 只认一个测速目标时，"这个域名从这条线路走不通"（机场限流、地区干扰）会被
-    /// 当成节点挂了：心跳随后换线或重建，游戏里就是白掉一次线。
+    /// 当成节点挂了：心跳随后换线或重建，用户手里正在跑的连接就白断一次。
     async fn probe_node(
         &self,
         client: &CoreClient,
@@ -1865,7 +1625,6 @@ impl Engine {
             // 上一次全量测速没起来（内核缺失/端口全占）：等重试时刻到了再试，
             // 别把下一次拖满一个完整间隔。
             .max(self.full_test_retry_at);
-        let game_running = self.accelerated_game_running();
         // 上一拍判定过"代理上正跑着流量"：撤退期内直接按忙处理，不再花 700ms 重新采样。
         let retreating = now < self.auto_busy_retreat_at;
         // 采样流量速率要等 700ms，只有「确实到点该测速」时才值得付这个代价。
@@ -1875,18 +1634,16 @@ impl Engine {
                     now,
                     self.last_full_test_at,
                     interval_ms,
-                    game_running,
                     not_before,
                     false,
                 ),
-                AutoRound::FullTest | AutoRound::GameBatch
+                AutoRound::FullTest
             );
         let busy = retreating || (due && self.network_is_busy().await);
         let action = match auto_round_plan(
             now,
             self.last_full_test_at,
             interval_ms,
-            game_running,
             not_before,
             busy,
         ) {
@@ -1906,15 +1663,6 @@ impl Engine {
                 }
                 "full-test"
             }
-            AutoRound::GameBatch => {
-                // 游戏里不做全量，但也不能一直不测：一小批候选够自动选路判断，
-                // 探测走的是别的节点，不碰游戏正在用的那条连接。
-                if let Err(error) = self.start_test(TestIntent::GameBatch).await {
-                    self.push_log("warn", &format!("游戏内测速未能启动: {error}"));
-                    self.full_test_retry_at = now + 60_000;
-                }
-                "game-batch"
-            }
             AutoRound::ProbeCurrent => {
                 // 轻量探测按「自动测速间隔」节流。每一拍（1 秒）都发一次真实探测的话，
                 // 既一直占着代理带宽，又会让两次抖动就触发换线。
@@ -1928,103 +1676,12 @@ impl Engine {
                     if let Err(error) = self.auto_pick_if_worth(true).await {
                         self.push_log("warn", &format!("自动选路失败: {error}"));
                     }
-                    self.try_pending_switch(now).await;
                     return "probe";
                 }
                 "probe-wait"
             }
         };
-        // 对局中被暂缓的换线：不占测速的那几拍里盯一眼流量窗口。
-        self.try_pending_switch(now).await;
         action
-    }
-
-    /// 正在加速的那款游戏是否在运行：游戏里每 5 分钟扫一遍全部节点会直接造成卡顿。
-    fn accelerated_game_running(&self) -> bool {
-        let AccelTarget::Game {
-            profile: Some(profile),
-            ..
-        } = &self.target
-        else {
-            return false;
-        };
-        if profile.processes.is_empty() && profile.dirs.is_empty() {
-            return false;
-        }
-        let snapshot = xf_win::processes::snapshot_cached(Duration::from_secs(8));
-        xf_win::processes::find_game_process(
-            &snapshot,
-            xf_win::processes::GameProcessMatcher {
-                processes: &profile.processes,
-                dirs: &profile.dirs,
-            },
-        )
-        .is_some()
-    }
-
-    /// 此刻能不能安全换线：返回（游戏是否在跑, 换线窗口）。
-    ///
-    /// 实测（mihomo 1.19.34，长连接中途 `PUT /proxies/GAME`）：换组不会拆掉已经建立的
-    /// 连接，旧连接继续走老线路，只有新连接走新线路。所以游戏里的风险不是"换线拆了
-    /// 正在跑的对局"，而是"游戏新开的会话换了出口 IP，服务端认不出这是同一个人"。
-    /// 判定因此看的是 GAME 分组上此刻有没有对局流量，而不是"游戏进程在不在"。
-    async fn game_window(&mut self) -> (bool, GameWindow) {
-        if !self.accelerated_game_running() {
-            return (false, GameWindow::Idle);
-        }
-        let traffic = self.game_traffic().await;
-        (true, GameWindow::from_traffic(traffic.as_ref()))
-    }
-
-    /// GAME 分组上的游戏流量画像（连接数 + 收发速率）。
-    ///
-    /// 读不到（内核没起、接口报错）返回 None，由 `GameWindow::from_traffic` 按最保守的
-    /// "对局中"处理：宁可这一轮不换，也不赌一次掉线。
-    ///
-    /// 速率按**连接 id 逐条求增量**：游戏/下载会不断新建和关闭连接，拿两次采样的
-    /// 总量相减会把"旧连接关掉、新连接刚开"算成 0 增量，正在跑的对局会被判成没流量。
-    ///
-    /// 两个采样窗口取较大值：高延迟线路上单条 TCP 是一阵一阵到的（2 秒 RTT 时每两秒
-    /// 才来一批），一个 700ms 窗口可能正好落在空档里，那会把正在跑的对局判成空闲。
-    async fn game_traffic(&mut self) -> Option<GameTraffic> {
-        let client = self.client.as_ref().cloned()?;
-        let now = now_ms();
-        if let Some((at, value)) = self.game_traffic_cache {
-            if now - at < GAME_TRAFFIC_CACHE_MS {
-                return Some(value);
-            }
-        }
-        let mut previous = client.game_connections("GAME").await.ok()?;
-        // 一条都没有：换线碰不到任何在跑的会话，不用再等一个采样窗口。
-        if previous.is_empty() {
-            let value = GameTraffic {
-                connections: 0,
-                bytes_per_sec: 0,
-            };
-            self.game_traffic_cache = Some((now_ms(), value));
-            return Some(value);
-        }
-        let mut connections = previous.len();
-        let mut best = 0_u64;
-        for _ in 0..2 {
-            tokio::time::sleep(Duration::from_millis(GAME_TRAFFIC_WINDOW_MS)).await;
-            let current = client.game_connections("GAME").await.ok()?;
-            connections = connections.max(current.len());
-            let delta = traffic_delta(&previous, &current);
-            let rate = (delta as f64 / (GAME_TRAFFIC_WINDOW_MS as f64 / 1000.0)) as u64;
-            best = best.max(rate);
-            previous = current;
-            // 已经判得出"在对局里交换数据"就不用再等第二个窗口了。
-            if best >= GAME_ACTIVE_BYTES_PER_SEC {
-                break;
-            }
-        }
-        let value = GameTraffic {
-            connections,
-            bytes_per_sec: best,
-        };
-        self.game_traffic_cache = Some((now_ms(), value));
-        Some(value)
     }
 
     /// 换 Wi-Fi / 拔网线 / 切热点：指纹变了就得重建连接。
@@ -2159,18 +1816,13 @@ impl Engine {
         false
     }
 
-    /// 区内（没有区服约束时是全表）分数最低的几条候选线路，供轻量轮做同一时刻的对照。
+    /// 分数最低的几条候选线路，供轻量轮做同一时刻的对照。
     fn best_candidates(&self, limit: usize) -> Vec<String> {
-        let pool = self.target.region_pool();
         let mut rows: Vec<&NodeLatency> = self
             .latencies
             .iter()
             .filter(|row| row.avg.is_some())
             .filter(|row| Some(row.name.as_str()) != self.selected.as_deref())
-            .filter(|row| match pool.as_ref() {
-                Some(names) => names.contains(&row.name),
-                None => true,
-            })
             .collect();
         rows.sort_by(|left, right| {
             left.score
@@ -2188,11 +1840,9 @@ impl Engine {
         let Some(client) = self.client.as_ref().cloned() else {
             return false;
         };
-        let pool = self.target.region_pool();
         let target = pick_switch_target(
             self.selected.as_deref(),
             &self.latencies,
-            pool.as_deref(),
             &self.dead,
             now_ms(),
         );
@@ -2209,7 +1859,6 @@ impl Engine {
         self.shared.publish_node(self.selected.as_deref());
         // 救援换线同样是"换线"：冷却与回头门槛从这里重新算，别马上又跳回去。
         self.switch_guard.record_switch(from.as_deref(), now_ms());
-        self.pending_switch = None;
         self.last_switch_hold = None;
         self.push_log("switch", &format!("当前线路不可用，已切换到 {name}"));
         true
@@ -2231,14 +1880,11 @@ impl Engine {
                 );
                 if pick_new_node {
                     // 线路本身坏了就换一条重建，按原节点重连只会继续失败。
-                    // 区服加速时只在区内找：换到区外等于把游戏搬到另一个服务器。
-                    let pool = self.target.region_pool();
                     let names: Vec<String> =
                         self.nodes.iter().map(|node| node.name.clone()).collect();
                     let fallback = xf_core::session::pick_recovery_node(
                         &names,
                         self.selected.as_deref(),
-                        pool.as_deref(),
                         &self.dead,
                         now,
                     );
@@ -2320,9 +1966,6 @@ impl Engine {
         self.full_test_retry_at = 0;
         self.auto_busy_retreat_at = 0;
         self.switch_guard.reset();
-        self.pending_switch = None;
-        self.game_traffic_cache = None;
-        self.last_pending_at = 0;
         self.last_switch_hold = None;
         self.shared.end_test();
         self.shared.clear_traffic();
@@ -2387,10 +2030,8 @@ mod tests {
         let rules = build_rules(&config);
         assert_eq!(rules.last().map(String::as_str), Some("MATCH,GAME"));
         assert!(
-            rules
-                .iter()
-                .any(|rule| rule == "DOMAIN-SUFFIX,steamcontent.com,DIRECT"),
-            "全局代理应直连下载 CDN: {rules:?}"
+            rules.iter().any(|rule| rule == "DOMAIN-SUFFIX,hdslb.com,DIRECT"),
+            "全局代理应直连国内视频 CDN: {rules:?}"
         );
         // 普通国内站点在全局模式下仍走节点——那是规则代理的活。
         assert!(
@@ -2458,29 +2099,13 @@ mod tests {
         assert_eq!(rules.last().map(String::as_str), Some("MATCH,GAME"));
     }
 
-    /// 单游戏：只放行这款游戏的进程与域名，其余直连。
+    /// 连接目标只有全局与规则两种，界面上显示的就是这两个词。
     #[test]
-    fn game_target_only_routes_the_selected_game() {
-        let target = AccelTarget::Game {
-            profile: Some(GameProfile {
-                id: "cs2".to_string(),
-                name: "CS2".to_string(),
-                processes: vec!["cs2.exe".to_string()],
-                dirs: Vec::new(),
-                domains: vec!["steampowered.com".to_string()],
-            }),
-            region_nodes: vec!["香港 01".to_string()],
-        };
-        let config = settings_for_target(&base_settings(), &target, "s3cret");
-        let rules = build_rules(&config);
-        assert!(
-            rules.iter().any(|rule| rule == "PROCESS-NAME,cs2.exe,GAME"),
-            "游戏模式缺少进程规则: {rules:?}"
-        );
-        assert!(rules
-            .iter()
-            .any(|rule| rule == "DOMAIN-SUFFIX,steampowered.com,GAME"));
-        assert_eq!(rules.last().map(String::as_str), Some("MATCH,DIRECT"));
+    fn targets_are_only_global_or_rule() {
+        assert_eq!(AccelTarget::Global.label(), "全局代理");
+        assert_eq!(AccelTarget::Rule.label(), "规则代理");
+        assert!(!AccelTarget::Global.is_rule());
+        assert!(AccelTarget::Rule.is_rule());
     }
 
     /// 日志时间必须是本地钟点：以前写的是 UTC ISO，比本地慢 8 小时，
@@ -2584,34 +2209,6 @@ mod tests {
         row
     }
 
-    fn game_target(region_nodes: Vec<String>) -> AccelTarget {
-        AccelTarget::Game {
-            profile: Some(GameProfile {
-                id: "genshin".to_string(),
-                name: "原神".to_string(),
-                processes: vec!["genshinimpact.exe".to_string()],
-                dirs: Vec::new(),
-                domains: Vec::new(),
-            }),
-            region_nodes,
-        }
-    }
-
-    /// 区服加速时，建连只在区内选：区外再快也不能用，否则等于把游戏搬到别的服务器。
-    #[test]
-    fn connect_picks_a_node_from_the_region_pool() {
-        let mut engine = engine_with_nodes(&["香港 01", "日本 02", "洛杉矶 03"]);
-        engine.latencies = vec![
-            latency("香港 01", 120.0),
-            latency("日本 02", 60.0),
-            latency("洛杉矶 03", 30.0),
-        ];
-        // 记住的线路在区外（洛杉矶），必须被区服池挡掉。
-        engine.selected = Some("洛杉矶 03".to_string());
-        let target = game_target(vec!["香港 01".to_string(), "日本 02".to_string()]);
-        assert_eq!(engine.initial_node(&target).as_deref(), Some("日本 02"));
-    }
-
     /// 没被手动锁定时建连要用已知最快的一条：记住的线路可能早就掉到 200ms 了，
     /// 先挑它再等两轮确认，用户看到的就是"开加速还落在一条慢线路上"。
     #[test]
@@ -2620,19 +2217,17 @@ mod tests {
         engine.latencies = vec![latency("香港 01", 200.0), latency("日本 02", 20.0)];
         engine.selected = Some("香港 01".to_string());
         engine.settings.pinned_node = false;
-        let target = game_target(vec!["香港 01".to_string(), "日本 02".to_string()]);
-        assert_eq!(engine.initial_node(&target).as_deref(), Some("日本 02"));
+        assert_eq!(engine.initial_node().as_deref(), Some("日本 02"));
     }
 
     /// 用户手动锁定过的线路仍然优先：那是他自己挑的，不该被"最快"顶掉。
     #[test]
-    fn connect_keeps_the_pinned_node_inside_the_pool() {
+    fn connect_keeps_the_pinned_node() {
         let mut engine = engine_with_nodes(&["香港 01", "日本 02"]);
         engine.latencies = vec![latency("香港 01", 200.0), latency("日本 02", 20.0)];
         engine.selected = Some("香港 01".to_string());
         engine.settings.pinned_node = true;
-        let target = game_target(vec!["香港 01".to_string(), "日本 02".to_string()]);
-        assert_eq!(engine.initial_node(&target).as_deref(), Some("香港 01"));
+        assert_eq!(engine.initial_node().as_deref(), Some("香港 01"));
     }
 
     /// 记住的线路刚被判失效时，重建不能又选回它：继续撞死线路只会把自愈次数耗光。
@@ -2643,36 +2238,22 @@ mod tests {
         engine.selected = Some("香港 01".to_string());
         engine.dead.mark("香港 01", now_ms());
         assert_eq!(
-            engine.initial_node(&AccelTarget::Global).as_deref(),
+            engine.initial_node().as_deref(),
             Some("日本 02"),
             "失效线路不能作为重建目标"
         );
     }
 
-    /// 没有区服约束、也没有测速结果时，退到订阅第一条，别返回 None
+    /// 没有偏好、也没有测速结果时，退到订阅第一条，别返回 None
     /// （None 会让内核留在 AUTO 分组上，界面上显示的线路就成了摆设）。
     #[test]
     fn connect_falls_back_to_the_first_node_without_measurements() {
         let mut engine = engine_with_nodes(&["香港 01", "日本 02"]);
         engine.selected = None;
         engine.latencies.clear();
-        let target = AccelTarget::Global;
-        assert_eq!(engine.initial_node(&target).as_deref(), Some("香港 01"));
-        assert!(node_allowed("香港 01", None, &engine.nodes));
-        assert!(!node_allowed(
-            "香港 01",
-            Some(&["日本 02".to_string()][..]),
-            &engine.nodes
-        ));
-    }
-
-    /// 界面判断"是不是这款在加速"用的是游戏 id，不是标题文案。
-    #[test]
-    fn game_id_identifies_the_accelerated_game() {
-        let target = game_target(Vec::new());
-        assert_eq!(target.game_id(), Some("genshin"));
-        assert_eq!(AccelTarget::Global.game_id(), None);
-        assert_eq!(AccelTarget::Rule.game_id(), None);
+        assert_eq!(engine.initial_node().as_deref(), Some("香港 01"));
+        assert!(node_allowed("香港 01", &engine.nodes));
+        assert!(!node_allowed("已经不存在的节点", &engine.nodes));
     }
 
     /// 「自动选择」必须真的解锁：锁定状态下的自动选路会直接返回旧线路，按钮等于没反应，
@@ -2737,7 +2318,7 @@ mod tests {
         assert_eq!(row.avg, Some(40.0), "一次没测通先保留上一轮延迟");
         assert!(!row.score.is_finite(), "分数要作废");
         assert_eq!(
-            xf_core::session::fastest_node(&engine.latencies, None).as_deref(),
+            xf_core::session::fastest_node(&engine.latencies).as_deref(),
             Some("日本 02"),
             "刚没测通的线路不能当选最快"
         );
@@ -2751,7 +2332,7 @@ mod tests {
         assert_eq!(row.avg, None, "连续两轮都没通才判不可用");
     }
 
-    /// 轻量轮要拿同一时刻的数据比：候选按分数取最低的，区服加速时只看区内。
+    /// 轻量轮要拿同一时刻的数据比：候选按综合分取最低的两条。
     #[test]
     fn the_light_round_compares_the_current_line_with_two_candidates() {
         let mut engine = engine_with_nodes(&["香港 01", "日本 02", "洛杉矶 03"]);
@@ -2765,10 +2346,6 @@ mod tests {
             engine.best_candidates(2),
             vec!["洛杉矶 03".to_string(), "日本 02".to_string()]
         );
-
-        // 区服池只放香港/日本：区外再快也不能当候选，否则等于把游戏搬到别的服务器。
-        engine.target = game_target(vec!["香港 01".to_string(), "日本 02".to_string()]);
-        assert_eq!(engine.best_candidates(2), vec!["日本 02".to_string()]);
     }
 
     /// 补测之后只快一点点不换线：换一次等于把正在跑的连接重来一遍。
@@ -2829,10 +2406,10 @@ mod tests {
         );
     }
 
-    /// 已经连着时，自动测速发现更快的线路也不能立刻切：换线会把正在跑的对局拆掉。
+    /// 已经连着时，自动测速发现更快的线路也不能立刻切：换线会把正在跑的连接重来一遍。
     /// 这里 connected=true 且没有内核客户端——真的去发切换指令就会报「内核未启动」。
     #[tokio::test]
-    async fn a_connected_line_keeps_the_game_until_the_candidate_is_confirmed() {
+    async fn a_connected_line_waits_for_the_candidate_to_be_confirmed() {
         let mut engine = engine_with_nodes(&["香港 01", "日本 02"]);
         engine.latencies = vec![latency("香港 01", 200.0), latency("日本 02", 60.0)];
         engine.selected = Some("香港 01".to_string());

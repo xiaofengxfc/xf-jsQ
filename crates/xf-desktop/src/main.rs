@@ -12,8 +12,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod engine;
-mod game_icon;
-mod games;
 mod icon;
 mod store;
 mod subscriptions;
@@ -31,7 +29,6 @@ use xf_core::config::TunnelMode;
 struct Options {
     data_dir: Option<PathBuf>,
     tunnel: TunnelMode,
-    global: bool,
     rule: bool,
     measure: bool,
     run_seconds: Option<u64>,
@@ -40,8 +37,6 @@ struct Options {
     headless: bool,
     select: Option<String>,
     set_port: Option<u32>,
-    /// 按某款游戏建连（id 或名字）：无界面自检与「只加速这款游戏」走同一条路径。
-    game: Option<String>,
     help: bool,
     check_update: bool,
     install_update: Option<String>,
@@ -56,7 +51,6 @@ fn parse_args() -> Options {
     let mut options = Options {
         data_dir: None,
         tunnel: TunnelMode::System,
-        global: false,
         rule: false,
         measure: true,
         run_seconds: None,
@@ -64,7 +58,6 @@ fn parse_args() -> Options {
         headless: false,
         select: None,
         set_port: None,
-        game: None,
         help: false,
         check_update: false,
         install_update: None,
@@ -90,7 +83,7 @@ fn parse_args() -> Options {
                 options.headless = true;
             }
             "--global" => {
-                options.global = true;
+                // 全局代理是现在的唯一目标：保留这个开关只为兼容既有脚本。
                 options.headless = true;
             }
             "--rule" => {
@@ -119,12 +112,6 @@ fn parse_args() -> Options {
                 options.headless = true;
                 if let Some(value) = args.next() {
                     options.set_port = value.parse().ok();
-                }
-            }
-            "--game" => {
-                options.headless = true;
-                if let Some(value) = args.next() {
-                    options.game = Some(value);
                 }
             }
             "--help" | "-h" => options.help = true,
@@ -163,7 +150,7 @@ fn parse_args() -> Options {
 /// 性能基准：把旧版 `performance.test.js` 锁过的几件事用新架构重测。
 ///
 /// 旧版那几条断言是"PowerShell 调用不超过 N 毫秒""状态接口不超过 N 毫秒"，
-/// 在新架构里对应的是"进程快照""网络探测""数据加载"——门槛值也要重新定义。
+/// 在新架构里对应的是"网络探测""数据加载"——门槛值也要重新定义。
 fn run_bench(options: &Options) {
     use std::time::Instant;
 
@@ -188,25 +175,6 @@ fn run_bench(options: &Options) {
         started.elapsed().as_secs_f64() * 1000.0,
         nodes.len()
     );
-
-    let started = Instant::now();
-    let catalog = store.load_catalog();
-    println!(
-        "  catalog.json    {:>7.2} ms  ({} 款游戏)",
-        started.elapsed().as_secs_f64() * 1000.0,
-        catalog.len()
-    );
-
-    // 进程快照：旧版走 PowerShell，单次 700ms 以上，这条是新架构最直接的收益。
-    let mut total = 0.0;
-    let mut count = 0;
-    for _ in 0..rounds {
-        let started = Instant::now();
-        let _ = xf_win::processes::snapshot();
-        total += started.elapsed().as_secs_f64() * 1000.0;
-        count += 1;
-    }
-    println!("  进程快照        {:>7.2} ms/次", total / count as f64);
 
     println!(
         "  端口 {} / 模式 {:?}",
@@ -237,7 +205,7 @@ async fn main() {
              \n  --select <节点名> 连上后切换到指定节点\n\
              \n  --set-port <端口> 改本地代理端口并重新建连\n\
              \n  --no-measure     连上后不测速\n\
-             \n  --capture <目录>  界面自检：把六个页面各截一张图后退出（开发用）\n\
+             \n  --capture <目录>  界面自检：把五个页面各截一张图后退出（开发用）\n\
              \n  --help, -h       显示本帮助",
             env!("CARGO_PKG_VERSION")
         );
@@ -464,51 +432,17 @@ async fn run_headless(options: Options) {
         } else {
             "系统代理"
         },
-        xf_core::catalog::format_total_duration(engine.usage().total_ms)
+        xf_core::format::format_total_duration(engine.usage().total_ms)
     );
     if engine.nodes.is_empty() {
         eprintln!("没有可用节点，请先用旧版客户端导入订阅");
         std::process::exit(2);
     }
 
-    let target = if options.global {
-        AccelTarget::Global
-    } else if options.rule {
+    let target = if options.rule {
         AccelTarget::Rule
-    } else if let Some(game) = options.game.clone() {
-        // 和界面「只加速这款游戏」同一条路径：按 id 或名字找到清单条目，
-        // 用它的进程/安装目录做分流，区服沿用上次选的那一个。
-        let detection = games::detect(&engine.store, &engine.settings);
-        let Some(found) = detection
-            .games
-            .iter()
-            .find(|item| item.id == game || item.name == game)
-        else {
-            eprintln!("找不到游戏: {game}（用 --game <id|名字>）");
-            std::process::exit(2);
-        };
-        let exe = detection.exes.get(&found.id);
-        let regions = xf_core::regions::game_regions_for(&found.id, None);
-        let saved = engine
-            .settings
-            .game_regions
-            .get(&found.id)
-            .cloned()
-            .unwrap_or_default();
-        let region = xf_core::regions::pick_region(&regions, &saved).cloned();
-        let node_names: Vec<String> = engine.nodes.iter().map(|node| node.name.clone()).collect();
-        let refs: Vec<&str> = node_names.iter().map(String::as_str).collect();
-        let plan = xf_core::regions::region_plan(region.as_ref(), &refs);
-        println!("游戏: {}（{}）", found.name, found.id);
-        AccelTarget::Game {
-            profile: Some(games::profile_for(found, exe.map(|path| path.as_path()))),
-            region_nodes: plan.candidates,
-        }
     } else {
-        AccelTarget::Game {
-            profile: None,
-            region_nodes: Vec::new(),
-        }
+        AccelTarget::Global
     };
     println!("模式: {}", target.label());
     if let Err(error) = engine.connect_scoped(options.tunnel, target).await {
@@ -586,7 +520,7 @@ async fn run_headless(options: Options) {
     }
     println!(
         "已停止代理，累计时长 {}（本次已结算）",
-        xf_core::catalog::format_total_duration(engine.usage().total_ms)
+        xf_core::format::format_total_duration(engine.usage().total_ms)
     );
     println!("--- 日志 ---");
     for line in engine.logs.iter().rev().take(10).rev() {
