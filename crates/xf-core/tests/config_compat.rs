@@ -4,9 +4,7 @@
 //! 只会表现为"局域网访问被卷进代理"或"国内视频/下载也绕了一圈境外节点"。
 
 use serde_json::json;
-use xf_core::config::{
-    build_config, build_rules, render_yaml, ConfigSettings, TunnelMode,
-};
+use xf_core::config::{build_config, build_rules, render_yaml, ConfigSettings, TunnelMode};
 use xf_core::protocols::ProxyNode;
 
 fn node(name: &str, kind: &str, server: &str, password: &str) -> ProxyNode {
@@ -101,7 +99,10 @@ fn private_networks_stay_direct_and_come_first() {
         .position(|rule| rule.starts_with("DOMAIN-SUFFIX,") && rule.ends_with(",DIRECT"))
         .expect("缺国内直连规则");
     // 私网规则必须排在所有国内直连规则之前，否则局域网访问会被判成国内站点。
-    assert!(last_private < first_direct, "私网规则应排在国内直连规则之前");
+    assert!(
+        last_private < first_direct,
+        "私网规则应排在国内直连规则之前"
+    );
     assert_eq!(config.rules.last().map(String::as_str), Some("MATCH,GAME"));
 }
 
@@ -163,7 +164,10 @@ fn rules_only_reference_the_two_proxy_groups() {
         .collect();
     assert_eq!(group_names, vec!["AUTO", "GAME"]);
     // 没有按进程/目录分流的规则：连接目标只有全局代理。
-    assert!(!config.rules.iter().any(|rule| rule.starts_with("PROCESS-NAME")));
+    assert!(!config
+        .rules
+        .iter()
+        .any(|rule| rule.starts_with("PROCESS-NAME")));
     assert!(!config
         .rules
         .iter()

@@ -1630,57 +1630,46 @@ impl Engine {
         // 采样流量速率要等 700ms，只有「确实到点该测速」时才值得付这个代价。
         let due = !retreating
             && matches!(
-                auto_round_plan(
-                    now,
-                    self.last_full_test_at,
-                    interval_ms,
-                    not_before,
-                    false,
-                ),
+                auto_round_plan(now, self.last_full_test_at, interval_ms, not_before, false,),
                 AutoRound::FullTest
             );
         let busy = retreating || (due && self.network_is_busy().await);
-        let action = match auto_round_plan(
-            now,
-            self.last_full_test_at,
-            interval_ms,
-            not_before,
-            busy,
-        ) {
-            AutoRound::Skip => {
-                if !retreating {
-                    self.auto_busy_retreat_at = now + AUTO_BUSY_RETREAT_MS;
-                }
-                "skip"
-            }
-            AutoRound::FullTest => {
-                // 不再在这里同步跑完整轮：起一轮分批测速，首批测完就先选线，
-                // 其余节点由后面几拍补测。用户手动锁定过线路时不动他的选择。
-                if let Err(error) = self.start_test(TestIntent::Refresh).await {
-                    self.push_log("error", &format!("测速失败: {error}"));
-                    // 一分钟后重试：起不来的原因（内核还没释放端口等）常常自己会好。
-                    self.full_test_retry_at = now + 60_000;
-                }
-                "full-test"
-            }
-            AutoRound::ProbeCurrent => {
-                // 轻量探测按「自动测速间隔」节流。每一拍（1 秒）都发一次真实探测的话，
-                // 既一直占着代理带宽，又会让两次抖动就触发换线。
-                let probe_interval = (self.settings.auto_interval.max(15) as i64) * 1000;
-                if now - self.last_probe_at >= probe_interval {
-                    self.last_probe_at = now;
-                    self.probe_current().await;
-                    // 轻量轮也要重新评估换线：这一轮已经拿到"当前线路 vs 两条候选"
-                    // 同一时刻的对照，却要等到 5 分钟一批的后台测速才判一次的话，
-                    // 用户看到的就是"开着加速一直不换到延迟更低的节点"。
-                    if let Err(error) = self.auto_pick_if_worth(true).await {
-                        self.push_log("warn", &format!("自动选路失败: {error}"));
+        let action =
+            match auto_round_plan(now, self.last_full_test_at, interval_ms, not_before, busy) {
+                AutoRound::Skip => {
+                    if !retreating {
+                        self.auto_busy_retreat_at = now + AUTO_BUSY_RETREAT_MS;
                     }
-                    return "probe";
+                    "skip"
                 }
-                "probe-wait"
-            }
-        };
+                AutoRound::FullTest => {
+                    // 不再在这里同步跑完整轮：起一轮分批测速，首批测完就先选线，
+                    // 其余节点由后面几拍补测。用户手动锁定过线路时不动他的选择。
+                    if let Err(error) = self.start_test(TestIntent::Refresh).await {
+                        self.push_log("error", &format!("测速失败: {error}"));
+                        // 一分钟后重试：起不来的原因（内核还没释放端口等）常常自己会好。
+                        self.full_test_retry_at = now + 60_000;
+                    }
+                    "full-test"
+                }
+                AutoRound::ProbeCurrent => {
+                    // 轻量探测按「自动测速间隔」节流。每一拍（1 秒）都发一次真实探测的话，
+                    // 既一直占着代理带宽，又会让两次抖动就触发换线。
+                    let probe_interval = (self.settings.auto_interval.max(15) as i64) * 1000;
+                    if now - self.last_probe_at >= probe_interval {
+                        self.last_probe_at = now;
+                        self.probe_current().await;
+                        // 轻量轮也要重新评估换线：这一轮已经拿到"当前线路 vs 两条候选"
+                        // 同一时刻的对照，却要等到 5 分钟一批的后台测速才判一次的话，
+                        // 用户看到的就是"开着加速一直不换到延迟更低的节点"。
+                        if let Err(error) = self.auto_pick_if_worth(true).await {
+                            self.push_log("warn", &format!("自动选路失败: {error}"));
+                        }
+                        return "probe";
+                    }
+                    "probe-wait"
+                }
+            };
         action
     }
 
@@ -2030,7 +2019,9 @@ mod tests {
         let rules = build_rules(&config);
         assert_eq!(rules.last().map(String::as_str), Some("MATCH,GAME"));
         assert!(
-            rules.iter().any(|rule| rule == "DOMAIN-SUFFIX,hdslb.com,DIRECT"),
+            rules
+                .iter()
+                .any(|rule| rule == "DOMAIN-SUFFIX,hdslb.com,DIRECT"),
             "全局代理应直连国内视频 CDN: {rules:?}"
         );
         // 普通国内站点在全局模式下仍走节点——那是规则代理的活。

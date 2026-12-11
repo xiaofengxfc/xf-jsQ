@@ -6,8 +6,8 @@ use xf_core::session::{
     auto_round_plan, core_exit_action, fastest_node, full_test_not_before, health_gap_is_wake,
     merge_latency, merge_probe_failure, network_busy, pick_recovery_node, pick_switch_target,
     probe_urls, should_run_full_test, test_order, worth_switching, AutoRound, CoreExitAction,
-    DeadNodes, HealthCounter, NodeLatency, RecoverAction, RecoverReason, RecoveryState, SwitchGuard,
-    SwitchHold, FULL_TEST_FLOOR_MS, NETWORK_BUSY_BYTES_PER_SEC, SWITCH_BACKOFF_MS,
+    DeadNodes, HealthCounter, NodeLatency, RecoverAction, RecoverReason, RecoveryState,
+    SwitchGuard, SwitchHold, FULL_TEST_FLOOR_MS, NETWORK_BUSY_BYTES_PER_SEC, SWITCH_BACKOFF_MS,
     SWITCH_CONFIRM_GAP_MS, SWITCH_COOLDOWN_MS,
 };
 

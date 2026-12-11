@@ -166,12 +166,9 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                                             .color(if current { PRIMARY_DARK } else { TEXT }),
                                     );
                                     ui.label(
-                                        RichText::new(format!(
-                                            "{} · {}",
-                                            row.kind, row.server
-                                        ))
-                                        .size(11.5)
-                                        .color(FAINT),
+                                        RichText::new(format!("{} · {}", row.kind, row.server))
+                                            .size(11.5)
+                                            .color(FAINT),
                                     );
                                 });
                                 ui.with_layout(

@@ -312,10 +312,7 @@ fn every_generated_rule_is_a_well_formed_triple() {
     assert!(!rules.is_empty());
     for rule in &rules {
         let parts: Vec<&str> = rule.split(',').collect();
-        assert!(
-            parts.len() >= 2,
-            "规则缺少逗号分隔: {rule}"
-        );
+        assert!(parts.len() >= 2, "规则缺少逗号分隔: {rule}");
         assert!(
             parts.iter().all(|part| !part.trim().is_empty()),
             "规则里出现空字段: {rule}"
