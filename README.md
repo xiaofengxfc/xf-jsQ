@@ -80,7 +80,7 @@ cargo test --workspace
 ```bash
 npm run fetch-core                    # 取 mihomo.exe、wintun.dll 与内置数据库
 cargo build --release -p xf-desktop
-makensis -INPUTCHARSET UTF8 /DVERSION=0.8.8 /DROOT=<仓库路径> installer/xf-accelerator.nsi
+makensis -INPUTCHARSET UTF8 /DVERSION=0.8.9 /DROOT=<仓库路径> installer/xf-accelerator.nsi
 ```
 
 ### Android 端
