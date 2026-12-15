@@ -1,4 +1,4 @@
-# 电脑端（xf-desktop）真实连接自检：不依赖界面的点击，直接跑内核链路。
+﻿# 电脑端（xf-desktop）真实连接自检：不依赖界面的点击，直接跑内核链路。
 #
 # 做五件事：
 #   1) 用全局代理跑一次真实连接，断言生成的 config.yaml 里没有国内直连规则
@@ -76,24 +76,41 @@ function Run-Mode([string]$label, [string]$flag, [string[]]$expectRule, [string[
     }
   }
   Check "$label 兜底规则正确" ($config -match 'MATCH,GAME') "缺少 MATCH,GAME"
+  # 新特性：TUN/系统代理配置都要带域名嗅探与 DNS 分流策略（国内与境外各走各的 DoH）。
+  Check "$label 启用域名嗅探" (($config -match '(?m)^sniffer:') -and ($config -match '(?m)^\s+enable: true')) "缺少 sniffer.enable"
+  Check "$label DNS 分流策略" (($config -match '(?m)^\s+nameserver-policy:') -and ($config -match 'dns\.alidns\.com') -and ($config -match '#GAME')) "缺少 nameserver-policy 或国内/境外 DNS"
 }
 
 $before = Read-Proxy
 Write-Output ("系统代理（测试前）: Enable=$($before.Enable) Server=$($before.Server)")
 
-# 全局代理要不要有 GEOIP,CN 取决于设置里的「全局也直连国内」，
-# 硬写"一定没有"会在用户打开过这个开关的机器上误报。
+# 全局代理要不要有 GEOIP,CN 取决于设置里的「全局也直连国内」与「严格全局」，
+# 硬写"一定没有"会在用户打开过开关的机器上误报。
+# 同时在临时副本里注入一条已知自定义规则，验证它确实进了两种模式的规则表。
 $settingsFile = Join-Path $dataDir 'settings.json'
+$customRule = 'DOMAIN-SUFFIX,example.test,DIRECT'
 $splitChina = $false
+$strictGlobal = $false
 if (Test-Path $settingsFile) {
-  $splitChina = (Get-Content $settingsFile -Raw | ConvertFrom-Json).splitChina -eq $true
-}
-if ($splitChina) {
-  Run-Mode '全局代理' '--global' @('GEOSITE,cn', 'GEOIP,CN') @()
+  $settingsObj = Get-Content $settingsFile -Raw | ConvertFrom-Json
+  $splitChina = $settingsObj.splitChina -eq $true
+  $strictGlobal = $settingsObj.strictGlobal -eq $true
 } else {
-  Run-Mode '全局代理' '--global' @() @('GEOIP,CN')
+  $settingsObj = [pscustomobject]@{}
 }
-Run-Mode '规则代理' '--rule' @('DOMAIN-SUFFIX,cn,DIRECT', 'GEOSITE,cn', 'GEOIP,CN') @()
+if ($settingsObj.PSObject.Properties.Name -contains 'customRules') {
+  $settingsObj.customRules = @($customRule)
+} else {
+  $settingsObj | Add-Member -NotePropertyName customRules -NotePropertyValue @($customRule)
+}
+$settingsObj | ConvertTo-Json -Depth 20 | Set-Content -Path $settingsFile -Encoding UTF8
+
+if ($splitChina -and -not $strictGlobal) {
+  Run-Mode '全局代理' '--global' @('GEOSITE,cn', 'GEOIP,CN', $customRule) @()
+} else {
+  Run-Mode '全局代理' '--global' @($customRule) @('GEOIP,CN')
+}
+Run-Mode '规则代理' '--rule' @('DOMAIN-SUFFIX,cn,DIRECT', 'GEOSITE,cn', 'GEOIP,CN', $customRule) @()
 
 # 内置库随安装包放在 core/ 里，启动时要被复制进数据目录。
 # 单独列一项是为了把原因说清楚：库没复制成功时，规则代理那条 GEOIP,CN 断言也会一起失败。
