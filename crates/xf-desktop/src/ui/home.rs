@@ -84,10 +84,10 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                         RichText::new("停止代理")
                             .family(bold_family())
                             .size(13.5)
-                            .color(egui::Color32::WHITE),
+                            .color(DANGER),
                     )
-                    .fill(DANGER)
-                    .stroke(egui::Stroke::NONE)
+                    .fill(SURFACE)
+                    .stroke(egui::Stroke::new(1.0_f32, BORDER))
                     .rounding(egui::Rounding::same(9.0))
                     .min_size(Vec2::new(104.0, 36.0));
                     if ui.add_enabled(!busy, button).clicked() {

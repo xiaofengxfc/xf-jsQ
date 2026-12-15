@@ -6,6 +6,9 @@ use eframe::egui;
 use egui::RichText;
 
 pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
+    if !app.subs_loaded {
+        app.reload_subs();
+    }
     let page_height = ui.available_height();
     let page_top = ui.cursor().top();
     let Some(snapshot) = snapshot else {
@@ -15,8 +18,21 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
         return;
     };
     let busy = app.op_busy.load(std::sync::atomic::Ordering::SeqCst);
-    let items: Vec<xf_core::nodes::NodeSortItem> = snapshot
+    let active_subscription = app
+        .node_subscription
+        .filter(|id| app.subs.iter().any(|sub| sub.id == *id))
+        .or_else(|| app.subs.first().map(|sub| sub.id));
+    app.node_subscription = active_subscription;
+    let scoped: Vec<&super::NodeRow> = snapshot
         .nodes
+        .iter()
+        .filter(|row| {
+            active_subscription
+                .map(|id| row.subscription_id == id)
+                .unwrap_or(true)
+        })
+        .collect();
+    let items: Vec<xf_core::nodes::NodeSortItem> = scoped
         .iter()
         .map(|row| xf_core::nodes::NodeSortItem {
             name: row.name.clone(),
@@ -34,8 +50,45 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
     );
     let rows: Vec<&super::NodeRow> = order
         .into_iter()
-        .filter_map(|index| snapshot.nodes.get(index))
+        .filter_map(|index| scoped.get(index).copied())
         .collect();
+
+    if !app.subs.is_empty() {
+        let options: Vec<(u32, String, usize)> = app
+            .subs
+            .iter()
+            .map(|sub| (sub.id, sub.name.clone(), sub.nodes.len()))
+            .collect();
+        let mut chosen = None;
+        card(ui, 12.0, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(bold("订阅", 13.0, TEXT));
+                if options.len() > 1 {
+                    ui.add_space(4.0);
+                    hint(ui, "左右滑动切换");
+                }
+            });
+            ui.add_space(6.0);
+            egui::ScrollArea::horizontal()
+                .id_source("node-subscriptions")
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        for (id, name, count) in &options {
+                            let active = Some(*id) == active_subscription;
+                            if subscription_chip(ui, name, *count, active).clicked() {
+                                chosen = Some(*id);
+                            }
+                        }
+                    });
+                });
+        });
+        if let Some(id) = chosen {
+            app.node_subscription = Some(id);
+        }
+        ui.add_space(12.0);
+    }
 
     card(ui, 16.0, |ui| {
         ui.horizontal(|ui| {
@@ -56,12 +109,8 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                         ui,
                         &format!(
                             "{} 个节点 · {} 个可用",
-                            snapshot.nodes.len(),
-                            snapshot
-                                .nodes
-                                .iter()
-                                .filter(|row| row.latency.is_some())
-                                .count()
+                            scoped.len(),
+                            scoped.iter().filter(|row| row.latency.is_some()).count()
                         ),
                     );
                 },
@@ -131,7 +180,11 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
                 if rows.is_empty() {
-                    empty_state(ui, "没有匹配的节点", "换个关键词，或先导入订阅");
+                    if active_subscription.is_some() && scoped.is_empty() {
+                        empty_state(ui, "该订阅没有节点", "在顶部切换到其他订阅");
+                    } else {
+                        empty_state(ui, "没有匹配的节点", "换个关键词，或先导入订阅");
+                    }
                 }
                 for row in rows {
                     let current = snapshot
@@ -237,4 +290,19 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
 
 fn connected_hint(snapshot: &Snapshot) -> bool {
     snapshot.connected
+}
+
+fn subscription_chip(ui: &mut egui::Ui, name: &str, count: usize, active: bool) -> egui::Response {
+    let label = RichText::new(format!("{} · {}", truncate(name, 18), count))
+        .size(12.5)
+        .color(if active { PRIMARY_DARK } else { MUTED });
+    let button = egui::Button::new(label)
+        .fill(if active { PRIMARY_SOFT } else { SURFACE_SOFT })
+        .stroke(egui::Stroke::new(
+            1.0_f32,
+            if active { PRIMARY } else { BORDER },
+        ))
+        .rounding(egui::Rounding::same(9.0))
+        .min_size(egui::Vec2::new(0.0, 30.0));
+    ui.add(button)
 }

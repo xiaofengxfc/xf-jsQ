@@ -152,8 +152,35 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui) {
                             if ghost_button(ui, "刷新", !busy).clicked() {
                                 app.refresh_subscription(id);
                             }
+                            ui.add_space(6.0);
+                            if ghost_button(ui, "改名", true).clicked() {
+                                app.sub_rename_id = Some(id);
+                                app.sub_rename_input = name.clone();
+                            }
                         });
                     });
+                    if app.sub_rename_id == Some(id) {
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            let width = (ui.available_width() - 200.0).max(160.0);
+                            ui.allocate_ui_with_layout(
+                                egui::Vec2::new(width, 34.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    text_field(ui, &mut app.sub_rename_input, "订阅名称");
+                                },
+                            );
+                            ui.add_space(6.0);
+                            if primary_button(ui, "保存名称", true).clicked() {
+                                app.rename_subscription(id);
+                            }
+                            ui.add_space(6.0);
+                            if ghost_button(ui, "取消", true).clicked() {
+                                app.sub_rename_id = None;
+                                app.sub_rename_input.clear();
+                            }
+                        });
+                    }
                 });
             ui.add_space(8.0);
         }

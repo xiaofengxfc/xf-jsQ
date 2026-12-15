@@ -66,6 +66,8 @@ pub struct NodeRow {
     pub latency: Option<f64>,
     /// 这一轮测过没有：测过但没通要显示「不可用」，没测过只显示「--」。
     pub tested: bool,
+    /// 所属订阅 ID：节点页顶部只显示当前选中的订阅。
+    pub subscription_id: u32,
 }
 
 /// 引擎状态的一次快照。
@@ -133,6 +135,8 @@ pub struct XfApp {
     /// 节点列表排序/筛选状态（只在本次运行内保留）。
     pub node_sort_latency: bool,
     pub node_only_available: bool,
+    /// 节点页当前选中的订阅 ID。
+    pub node_subscription: Option<u32>,
     /// 收藏的节点名，固定排在节点列表最前，落盘到 data/favorites.json。
     pub favorite_nodes: Vec<String>,
 
@@ -141,6 +145,9 @@ pub struct XfApp {
     /// 订阅列表缓存：`nodes.json` 里带着全部节点，每帧重读太浪费。
     pub subs: Vec<crate::store::SubscriptionEntry>,
     pub subs_loaded: bool,
+    /// 订阅页正在改名的订阅与输入框内容。
+    pub sub_rename_id: Option<u32>,
+    pub sub_rename_input: String,
     sub_busy_prev: bool,
 
     pub port_input: String,
@@ -207,11 +214,14 @@ impl XfApp {
             node_query: String::new(),
             node_sort_latency: false,
             node_only_available: false,
+            node_subscription: None,
             favorite_nodes,
             sub_url: String::new(),
             sub_message: None,
             subs: Vec::new(),
             subs_loaded: false,
+            sub_rename_id: None,
+            sub_rename_input: String::new(),
             sub_busy_prev: false,
             log_source: LogSource::App,
             log_only_errors: false,
@@ -507,6 +517,26 @@ impl XfApp {
         });
     }
 
+    /// 订阅改名：同步写入 nodes.json，节点名称与连接都不受影响。
+    pub fn rename_subscription(&mut self, id: u32) {
+        let name = self.sub_rename_input.trim().to_string();
+        if name.is_empty() {
+            self.sub_message = Some(("订阅名称不能为空".to_string(), true));
+            return;
+        }
+        match crate::subscriptions::rename(&self.store, id, &name) {
+            Ok(()) => {
+                self.reload_subs();
+                self.sub_rename_id = None;
+                self.sub_rename_input.clear();
+                self.sub_message = Some(("订阅名称已保存".to_string(), false));
+            }
+            Err(error) => {
+                self.sub_message = Some((format!("改名失败: {error}"), true));
+            }
+        }
+    }
+
     pub fn remove_subscription(&mut self, id: u32, name: String) {
         if self.sub_busy.load(Ordering::SeqCst) {
             return;
@@ -711,6 +741,7 @@ impl XfApp {
                 server: node.server.clone(),
                 latency: latencies.get(node.name.as_str()).copied().flatten(),
                 tested: latencies.contains_key(node.name.as_str()),
+                subscription_id: guard.node_owners.get(&node.name).copied().unwrap_or(0),
             })
             .collect();
         let connected_since = guard.connected_since();
@@ -857,15 +888,12 @@ impl XfApp {
                     let busy = self.busy();
                     if connected {
                         let width = ui.available_width();
-                        let button = egui::Button::new(
-                            RichText::new("停止代理")
-                                .size(13.5)
-                                .color(egui::Color32::WHITE),
-                        )
-                        .fill(DANGER)
-                        .stroke(egui::Stroke::NONE)
-                        .rounding(egui::Rounding::same(10.0))
-                        .min_size(Vec2::new(width, 36.0));
+                        let button =
+                            egui::Button::new(RichText::new("停止代理").size(13.5).color(DANGER))
+                                .fill(SURFACE)
+                                .stroke(egui::Stroke::new(1.0_f32, BORDER))
+                                .rounding(egui::Rounding::same(10.0))
+                                .min_size(Vec2::new(width, 36.0));
                         if ui.add_enabled(!busy, button).clicked() {
                             self.disconnect();
                         }

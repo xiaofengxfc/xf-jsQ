@@ -60,6 +60,22 @@ pub fn remove(store: &DataStore, id: u32) -> Result<(), String> {
         .map_err(|error| format!("保存订阅失败: {error}"))
 }
 
+/// 自定义订阅名称：只改 nodes.json 里的显示名，不动节点与连接。
+pub fn rename(store: &DataStore, id: u32, name: &str) -> Result<(), String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("订阅名称不能为空".to_string());
+    }
+    let mut entries = store.load_subscriptions();
+    let Some(target) = entries.iter_mut().find(|entry| entry.id == id) else {
+        return Err("这条订阅已经不在了".to_string());
+    };
+    target.name = trimmed.to_string();
+    store
+        .save_subscriptions(&entries)
+        .map_err(|error| format!("保存订阅失败: {error}"))
+}
+
 fn persist(
     store: &DataStore,
     url: &str,
@@ -73,6 +89,11 @@ fn persist(
         .iter()
         .find(|entry| entry.url == url)
         .map(|entry| entry.id);
+    let existing_name = entries
+        .iter()
+        .find(|entry| entry.url == url)
+        .map(|entry| entry.name.clone())
+        .filter(|name| !name.trim().is_empty());
     let id = existing.unwrap_or_else(|| {
         entries
             .iter()
@@ -84,7 +105,7 @@ fn persist(
     let entry = SubscriptionEntry {
         id,
         url: url.to_string(),
-        name: host_name(url),
+        name: existing_name.unwrap_or_else(|| host_name(url)),
         format: subscription.format.as_str().to_string(),
         imported_at: subscription.imported_at.clone(),
         nodes: subscription.nodes,

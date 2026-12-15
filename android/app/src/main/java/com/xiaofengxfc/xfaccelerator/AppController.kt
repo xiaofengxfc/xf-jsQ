@@ -208,10 +208,15 @@ object AppController {
     var subscriptions: MutableList<SubscriptionEntry> = mutableListOf()
         private set
 
+    /** 合并后的节点名 → 所属订阅 ID：重名节点会被改名，按最终节点名记录。 */
+    @Volatile
+    private var nodeSubscriptionIds: Map<String, Int> = emptyMap()
+
     /** 把多条订阅的节点合并成一个列表，重名节点加后缀，避免互相覆盖。 */
     fun rebuildNodes() {
         val seen = HashMap<String, Int>()
         val merged = ArrayList<ProxyNode>()
+        val owners = HashMap<String, Int>()
         for (entry in subscriptions) {
             for (node in entry.nodes) {
                 // 机场的信息条目（剩余流量 / 套餐到期）不是线路：不进列表、不参与测速与选路。
@@ -220,10 +225,12 @@ object AppController {
                 val seenCount = seen[base] ?: 0
                 seen[base] = seenCount + 1
                 val name = if (seenCount == 0) base else base + " #" + (seenCount + 1)
+                owners[name] = entry.id
                 merged.add(node.copy(name = name, proxy = node.proxy + ("name" to name)))
             }
         }
         nodes = merged
+        nodeSubscriptionIds = owners
         subscription = SubscriptionMeta(
             url = subscriptions.joinToString("\n") { it.url },
             importedAt = subscriptions.map { it.importedAt }.maxOrNull() ?: "",
@@ -286,13 +293,20 @@ object AppController {
         // 先补测当前节点的延迟，让界面能显示出口节点的实时数值。
         ensureSelectedLatency()
         val nodeArray = JSONArray()
+        val owners = nodeSubscriptionIds
+        val subscriptionNames = synchronized(subscriptions) {
+            subscriptions.associate { it.id to it.name }
+        }
         for (node in nodes) {
+            val subscriptionId = owners[node.name] ?: 0
             val item = JSONObject()
                 .put("id", node.id)
                 .put("name", node.name)
                 .put("type", node.type)
                 .put("server", node.server)
                 .put("port", node.port)
+                .put("subscriptionId", subscriptionId)
+                .put("subscriptionName", subscriptionNames[subscriptionId].orEmpty())
             val latency = latencies[node.name]
             if (latency != null) {
                 item.put("latency", JSONObject().put("avg", latency.avg).put("entryMs", latency.entryMs ?: JSONObject.NULL))
@@ -480,6 +494,22 @@ object AppController {
         } finally {
             setBusy(null)
         }
+    }
+
+    /** 自定义订阅名称：只改显示名，不动节点、连接和内核配置。 */
+    fun renameSubscription(id: Int, name: String): JSONObject {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) throw IllegalArgumentException("订阅名称不能为空")
+        val updated = synchronized(subscriptions) {
+            val index = subscriptions.indexOfFirst { it.id == id }
+            if (index < 0) throw IllegalArgumentException("订阅不存在")
+            subscriptions[index] = subscriptions[index].copy(name = trimmed)
+            subscriptions[index]
+        }
+        val saved = synchronized(subscriptions) { ArrayList(subscriptions) }
+        NodeStore.saveSubscriptions(appContext, saved)
+        log("已重命名订阅: " + updated.name)
+        return statusJson()
     }
 
     fun removeSubscription(id: Int): JSONObject {

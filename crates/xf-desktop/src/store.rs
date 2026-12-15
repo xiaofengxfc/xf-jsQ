@@ -155,16 +155,29 @@ impl DataStore {
     /// 结构是 `{subscriptions: [{nodes: [{proxy: {...}}]}]}`；
     /// 每条代理都重新过一遍清洗，旧缓存里的坏条目不会污染新配置。
     pub fn load_nodes(&self) -> Vec<ProxyNode> {
+        self.load_nodes_owned()
+            .into_iter()
+            .map(|(node, _)| node)
+            .collect()
+    }
+
+    /// 摊平节点并带上所属订阅 ID：节点页按订阅筛选时按这个归属分组。
+    pub fn load_nodes_owned(&self) -> Vec<(ProxyNode, u32)> {
         let Some(document) = self.load_nodes_document() else {
             return Vec::new();
         };
-        let mut nodes: Vec<ProxyNode> = Vec::new();
+        let mut nodes: Vec<(ProxyNode, u32)> = Vec::new();
         // 节点名要全局唯一：分组按名字引用节点，重名时内核直接拒绝整份配置。
         // 两个机场用同样的名字（"香港 01"）很常见，所以在这里一次性改名。
         let mut used: std::collections::BTreeSet<String> = ["AUTO".to_string(), "GAME".to_string()]
             .into_iter()
             .collect();
-        for subscription in entries_of(&document) {
+        for (index, subscription) in entries_of(&document).into_iter().enumerate() {
+            let owner = subscription
+                .get("id")
+                .and_then(|value| value.as_u64())
+                .map(|value| value as u32)
+                .unwrap_or(index as u32 + 1);
             for entry in subscription
                 .get("nodes")
                 .and_then(|value| value.as_array())
@@ -197,7 +210,7 @@ impl DataStore {
                 clean.insert("name".to_string(), serde_json::Value::String(name.clone()));
                 node.name = name;
                 node.proxy = clean;
-                nodes.push(node);
+                nodes.push((node, owner));
             }
         }
         nodes

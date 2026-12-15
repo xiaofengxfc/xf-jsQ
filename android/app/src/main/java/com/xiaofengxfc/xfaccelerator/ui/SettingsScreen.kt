@@ -41,6 +41,8 @@ fun SettingsScreen(state: XfUiState) {
     var strictGlobal by remember(snapshot?.strictGlobal) { mutableStateOf(snapshot?.strictGlobal ?: false) }
     var customRules by remember(snapshot?.customRules) { mutableStateOf(snapshot?.customRules.orEmpty()) }
     var ruleTestInput by remember { mutableStateOf("") }
+    var editingSubscriptionId by remember { mutableStateOf<Int?>(null) }
+    var subscriptionNameInput by remember { mutableStateOf("") }
 
     LaunchedEffect(Unit) { state.refreshSubscriptions() }
 
@@ -76,6 +78,8 @@ fun SettingsScreen(state: XfUiState) {
                         url = ""
                     },
                     enabled = url.isNotBlank() && state.busyLabel == null,
+                    colors = xfButtonColors(),
+                    border = XfButtonBorder,
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth(),
                 ) { Text(if (state.busyLabel != null) "请稍候…" else "导入") }
@@ -132,18 +136,64 @@ fun SettingsScreen(state: XfUiState) {
                                         color = TextMuted,
                                     )
                                 }
+                                if (editingSubscriptionId == sub.id) {
+                                    Spacer(Modifier.height(10.dp))
+                                    XfTextField(
+                                        value = subscriptionNameInput,
+                                        onValueChange = { subscriptionNameInput = it },
+                                        label = "订阅名称",
+                                        placeholder = "给这条订阅起个名字",
+                                    )
+                                    Spacer(Modifier.height(8.dp))
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Button(
+                                            onClick = {
+                                                val target = subscriptionNameInput.trim()
+                                                if (target.isEmpty()) {
+                                                    state.showMessage("订阅名称不能为空")
+                                                } else {
+                                                    state.renameSubscription(sub.id, target)
+                                                    editingSubscriptionId = null
+                                                }
+                                            },
+                                            enabled = state.busyLabel == null,
+                                            colors = xfButtonColors(),
+                                            border = XfButtonBorder,
+                                            shape = RoundedCornerShape(10.dp),
+                                        ) { Text("保存名称") }
+                                        OutlinedButton(
+                                            onClick = { editingSubscriptionId = null },
+                                            colors = xfOutlinedButtonColors(),
+                                            border = XfButtonBorder,
+                                            shape = RoundedCornerShape(10.dp),
+                                        ) { Text("取消") }
+                                    }
+                                }
                                 Spacer(Modifier.height(10.dp))
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     OutlinedButton(
                                         onClick = { state.refreshSubscription(sub.id) },
+                                        colors = xfOutlinedButtonColors(),
+                                        border = XfButtonBorder,
                                         shape = RoundedCornerShape(10.dp),
                                         enabled = state.busyLabel == null,
                                     ) { Text("刷新") }
                                     OutlinedButton(
+                                        onClick = {
+                                            editingSubscriptionId = sub.id
+                                            subscriptionNameInput = sub.name
+                                        },
+                                        colors = xfOutlinedButtonColors(),
+                                        border = XfButtonBorder,
+                                        shape = RoundedCornerShape(10.dp),
+                                    ) { Text("改名") }
+                                    OutlinedButton(
                                         onClick = { state.removeSubscription(sub.id) },
+                                        colors = xfOutlinedButtonColors(danger = true),
+                                        border = XfButtonBorder,
                                         shape = RoundedCornerShape(10.dp),
                                     ) {
-                                        Text("删除", color = Danger)
+                                        Text("删除")
                                     }
                                 }
                             }
@@ -222,6 +272,8 @@ fun SettingsScreen(state: XfUiState) {
                             customRules,
                         )
                     },
+                    colors = xfButtonColors(),
+                    border = XfButtonBorder,
                     shape = RoundedCornerShape(12.dp),
                 ) { Text("保存") }
             }
@@ -243,6 +295,8 @@ fun SettingsScreen(state: XfUiState) {
                 OutlinedButton(
                     onClick = { state.testRule(ruleTestInput, snapshot?.scope == "rule") },
                     enabled = ruleTestInput.isNotBlank(),
+                    colors = xfOutlinedButtonColors(),
+                    border = XfButtonBorder,
                     shape = RoundedCornerShape(10.dp),
                 ) { Text("测试") }
                 state.ruleTestResult?.let { result ->
@@ -269,10 +323,14 @@ fun SettingsScreen(state: XfUiState) {
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedButton(
                         onClick = { UpdateManager.requestCheckFromUi() },
+                        colors = xfOutlinedButtonColors(),
+                        border = XfButtonBorder,
                         shape = RoundedCornerShape(10.dp),
                     ) { Text("检查更新") }
                     OutlinedButton(
                         onClick = { state.openUrl("https://github.com/xiaofengxfc/xf-jsQ") },
+                        colors = xfOutlinedButtonColors(),
+                        border = XfButtonBorder,
                         shape = RoundedCornerShape(10.dp),
                     ) { Text("项目主页") }
                 }

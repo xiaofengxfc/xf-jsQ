@@ -5,6 +5,7 @@
 //! 这一层只负责按判定去执行 IO。
 
 use crate::store::DataStore;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -258,6 +259,8 @@ pub struct Engine {
     pub store: DataStore,
     pub settings: Settings,
     pub nodes: Vec<ProxyNode>,
+    /// 节点名 → 所属订阅 ID：节点页顶部切换订阅时按它过滤。
+    pub node_owners: HashMap<String, u32>,
     pub latencies: Vec<NodeLatency>,
     pub selected: Option<String>,
     pub connected: bool,
@@ -508,7 +511,12 @@ fn random_secret() -> String {
 impl Engine {
     pub fn new(store: DataStore) -> Self {
         let settings = store.load_settings();
-        let nodes = store.load_nodes();
+        let owned_nodes = store.load_nodes_owned();
+        let node_owners: HashMap<String, u32> = owned_nodes
+            .iter()
+            .map(|(node, owner)| (node.name.clone(), *owner))
+            .collect();
+        let nodes: Vec<ProxyNode> = owned_nodes.into_iter().map(|(node, _)| node).collect();
         // 上次是连接中被强杀/断电的：把那段没结算的时长补回来，否则累计时长少一截。
         let usage = xf_core::usage::recover_dangling(&store.usage_path(), now_ms());
         // 记住的线路可能已经被新订阅换掉：留着只会让心跳去探测一个不存在的节点。
@@ -523,6 +531,7 @@ impl Engine {
             store,
             settings,
             nodes,
+            node_owners,
             latencies: Vec::new(),
             selected,
             connected: false,
@@ -1025,7 +1034,12 @@ impl Engine {
     /// 重新读一次订阅落盘结果（导入/刷新/删除订阅后调用）。
     pub async fn reload_nodes(&mut self) {
         let was_connected = self.connected;
-        self.nodes = self.store.load_nodes();
+        let owned_nodes = self.store.load_nodes_owned();
+        self.node_owners = owned_nodes
+            .iter()
+            .map(|(node, owner)| (node.name.clone(), *owner))
+            .collect();
+        self.nodes = owned_nodes.into_iter().map(|(node, _)| node).collect();
         // 节点集合变了，旧的测速结果全部作废——否则自动选路会对着已经不存在的节点选。
         self.latencies.clear();
         self.test_batch_cursor = 0;

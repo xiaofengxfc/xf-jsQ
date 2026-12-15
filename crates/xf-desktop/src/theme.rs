@@ -19,23 +19,23 @@ use egui::{
 pub const WIDGET_FG: Color32 = Color32::from_rgb(0xB4, 0xBE, 0xCE);
 
 /// 页面底色。
-pub const BG: Color32 = Color32::from_rgb(0xF4, 0xF6, 0xFA);
+pub const BG: Color32 = Color32::from_rgb(0xF5, 0xF6, 0xF8);
 /// 卡片/面板。
 pub const SURFACE: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
 /// 卡片里的次级底（输入框、选中行）。
-pub const SURFACE_SOFT: Color32 = Color32::from_rgb(0xF7, 0xF9, 0xFC);
+pub const SURFACE_SOFT: Color32 = Color32::from_rgb(0xF7, 0xF8, 0xFA);
 /// 分隔线 / 卡片描边。
-pub const BORDER: Color32 = Color32::from_rgb(0xE4, 0xE8, 0xF2);
+pub const BORDER: Color32 = Color32::from_rgb(0xE4, 0xE7, 0xEC);
 /// 主文字。
 pub const TEXT: Color32 = Color32::from_rgb(0x10, 0x18, 0x28);
 /// 次文字。
-pub const MUTED: Color32 = Color32::from_rgb(0x5C, 0x66, 0x7A);
+pub const MUTED: Color32 = Color32::from_rgb(0x66, 0x70, 0x85);
 /// 更浅的说明文字。
-pub const FAINT: Color32 = Color32::from_rgb(0x92, 0x9C, 0xAD);
-/// 主色。
-pub const PRIMARY: Color32 = Color32::from_rgb(0x25, 0x63, 0xEB);
-pub const PRIMARY_DARK: Color32 = Color32::from_rgb(0x1D, 0x4E, 0xD8);
-pub const PRIMARY_SOFT: Color32 = Color32::from_rgb(0xEA, 0xF1, 0xFF);
+pub const FAINT: Color32 = Color32::from_rgb(0x98, 0xA2, 0xB3);
+/// 中性强调色（替代蓝色主色）。
+pub const PRIMARY: Color32 = Color32::from_rgb(0x34, 0x40, 0x54);
+pub const PRIMARY_DARK: Color32 = Color32::from_rgb(0x10, 0x18, 0x28);
+pub const PRIMARY_SOFT: Color32 = Color32::from_rgb(0xED, 0xEF, 0xF3);
 pub const SUCCESS: Color32 = Color32::from_rgb(0x12, 0xB7, 0x6A);
 pub const SUCCESS_SOFT: Color32 = Color32::from_rgb(0xE7, 0xF8, 0xEF);
 pub const WARN: Color32 = Color32::from_rgb(0xF7, 0x90, 0x09);
@@ -325,23 +325,9 @@ pub fn status_pill(ui: &mut Ui, connected: bool) -> Response {
     response
 }
 
-/// 主按钮（蓝底白字）。
+/// 主按钮（统一为白底描边，不再使用蓝色填充）。
 pub fn primary_button(ui: &mut Ui, text: &str, enabled: bool) -> Response {
-    let button = egui::Button::new(
-        RichText::new(text)
-            .family(bold_family())
-            .size(13.5)
-            .color(Color32::WHITE),
-    )
-    .fill(if enabled {
-        PRIMARY
-    } else {
-        Color32::from_rgb(0xB4, 0xC6, 0xEC)
-    })
-    .stroke(Stroke::NONE)
-    .rounding(Rounding::same(9.0))
-    .min_size(Vec2::new(0.0, 36.0));
-    ui.add_enabled(enabled, button)
+    ghost_button(ui, text, enabled)
 }
 
 /// 次按钮（白底描边）。
@@ -359,12 +345,13 @@ pub fn ghost_button(ui: &mut Ui, text: &str, enabled: bool) -> Response {
     ui.add_enabled(enabled, button)
 }
 
-/// 危险操作按钮（浅红底）。
+/// 危险操作按钮（与普通按钮同形同色，只把文字标红）。
 pub fn danger_button(ui: &mut Ui, text: &str) -> Response {
-    let button = egui::Button::new(RichText::new(text).size(12.5).color(DANGER))
-        .fill(DANGER_SOFT)
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0xFA, 0xC3, 0xBF)))
-        .rounding(Rounding::same(8.0));
+    let button = egui::Button::new(RichText::new(text).size(13.5).color(DANGER))
+        .fill(SURFACE)
+        .stroke(Stroke::new(1.0_f32, BORDER))
+        .rounding(Rounding::same(9.0))
+        .min_size(Vec2::new(0.0, 36.0));
     ui.add(button)
 }
 

@@ -1,18 +1,26 @@
 package com.xiaofengxfc.xfaccelerator.ui
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -21,16 +29,27 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.xiaofengxfc.xfaccelerator.XfCore
+import kotlinx.coroutines.launch
 import uniffi.xf_ffi.NodeOrderItem
+
+private data class SubscriptionOption(
+    val id: Int,
+    val name: String,
+    val count: Int,
+)
 
 @Composable
 fun NodesScreen(state: XfUiState) {
@@ -40,82 +59,197 @@ fun NodesScreen(state: XfUiState) {
     var onlyAvailable by remember { mutableStateOf(false) }
     val allNodes = snapshot?.nodes.orEmpty()
     val favorites = snapshot?.favorites.orEmpty()
-    val nodes = remember(allNodes, query, sortLatency, onlyAvailable, favorites) {
+    val orderedNodes = remember(allNodes, query, sortLatency, onlyAvailable, favorites) {
         val items = allNodes.map { NodeOrderItem(it.name, it.type, it.server, it.latency?.toDouble()) }
         XfCore.orderNodeIndices(query, onlyAvailable, sortLatency, favorites, items)
             .mapNotNull { allNodes.getOrNull(it) }
     }
+    val subscriptions = remember(state.subscriptions, allNodes) {
+        if (state.subscriptions.isNotEmpty()) {
+            state.subscriptions.map { sub ->
+                SubscriptionOption(sub.id, sub.name, allNodes.count { it.subscriptionId == sub.id })
+            }
+        } else {
+            allNodes.groupBy { it.subscriptionId }.map { (id, nodes) ->
+                val name = nodes.firstOrNull()?.subscriptionName.orEmpty()
+                    .ifBlank { if (id == 0) "未分组" else "订阅 $id" }
+                SubscriptionOption(id, name, nodes.size)
+            }
+        }
+    }
+    val pagerState = rememberPagerState(pageCount = { subscriptions.size })
+    val tabState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+    LaunchedEffect(subscriptions.size) {
+        if (subscriptions.isNotEmpty() && pagerState.currentPage > subscriptions.lastIndex) {
+            pagerState.scrollToPage(subscriptions.lastIndex)
+        }
+    }
+    LaunchedEffect(pagerState.currentPage, subscriptions.size) {
+        if (subscriptions.isNotEmpty()) {
+            tabState.animateScrollToItem(pagerState.currentPage.coerceIn(0, subscriptions.lastIndex))
+        }
+    }
+    val selectedId = subscriptions.getOrNull(pagerState.currentPage)?.id
+    val selectedNodes = remember(allNodes, selectedId) {
+        allNodes.filter { it.subscriptionId == selectedId }
+    }
+    val nodes = remember(orderedNodes, selectedId) {
+        orderedNodes.filter { it.subscriptionId == selectedId }
+    }
     val testing = snapshot?.testRunning == true
 
-    LazyColumn(
-        modifier = Modifier.fillMaxWidth(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 16.dp),
     ) {
-        item {
-            Column {
-                Text("节点", style = MaterialTheme.typography.headlineMedium)
-                Spacer(Modifier.height(4.dp))
-                Hint("延迟越低越好；手动选一条线路后会锁定它")
+        Spacer(Modifier.height(12.dp))
+        if (subscriptions.isNotEmpty()) {
+            LazyRow(
+                state = tabState,
+                horizontalArrangement = Arrangement.spacedBy(18.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                itemsIndexed(subscriptions, key = { _, option -> option.id }) { index, option ->
+                    val active = index == pagerState.currentPage
+                    Column(
+                        modifier = Modifier
+                            .clickable { scope.launch { pagerState.animateScrollToPage(index) } }
+                            .padding(top = 6.dp),
+                    ) {
+                        Text(
+                            option.name,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = if (active) PrimaryDark else TextMuted,
+                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Spacer(Modifier.height(5.dp))
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .height(2.dp)
+                                .background(if (active) Primary else Color.Transparent),
+                        )
+                    }
+                }
             }
+            Spacer(Modifier.height(10.dp))
         }
 
-        item {
-            SectionCard(padding = 14.dp) {
-                OutlinedTextField(
-                    value = query,
-                    onValueChange = { query = it },
-                    placeholder = { Text("搜索节点 / 类型 / 地址") },
-                    singleLine = true,
+        SectionCard(padding = 14.dp) {
+            OutlinedTextField(
+                value = query,
+                onValueChange = { query = it },
+                placeholder = { Text("搜索节点 / 类型 / 地址") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterPill("延迟优先", sortLatency) { sortLatency = !sortLatency }
+                FilterPill("仅显示可用", onlyAvailable) { onlyAvailable = !onlyAvailable }
+            }
+            Spacer(Modifier.height(10.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Hint(
+                    "${nodes.size} / ${selectedNodes.size} 个节点 · " +
+                        "${selectedNodes.count { it.latency != null }} 个可用",
+                )
+                Spacer(Modifier.weight(1f))
+                OutlinedButton(
+                    onClick = { state.testNodes() },
+                    // 未连接也能测：AppController 会临时拉起一个只做测速的内核。
+                    enabled = !testing && snapshot?.busy == null && !snapshot?.nodes.isNullOrEmpty(),
+                    colors = xfOutlinedButtonColors(),
+                    border = XfButtonBorder,
+                    shape = RoundedCornerShape(10.dp),
+                ) { Text(if (testing) "测速中" else "全部测速") }
+            }
+            if (testing) {
+                Spacer(Modifier.height(10.dp))
+                val total = snapshot?.total ?: 0
+                val tested = snapshot?.tested ?: 0
+                LinearProgressIndicator(
+                    progress = { if (total == 0) 0f else tested.toFloat() / total },
                     modifier = Modifier.fillMaxWidth(),
                 )
-                Spacer(Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterPill("延迟优先", sortLatency) { sortLatency = !sortLatency }
-                    FilterPill("仅显示可用", onlyAvailable) { onlyAvailable = !onlyAvailable }
-                }
-                Spacer(Modifier.height(10.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Hint(
-                        "${nodes.size} / ${allNodes.size} 个节点 · " +
-                            "${allNodes.count { it.latency != null }} 个可用",
-                    )
-                    Spacer(Modifier.weight(1f))
-                    OutlinedButton(
-                        onClick = { state.testNodes() },
-                        // 未连接也能测：AppController 会临时拉起一个只做测速的内核。
-                        enabled = !testing && snapshot?.busy == null && !snapshot?.nodes.isNullOrEmpty(),
-                        shape = RoundedCornerShape(10.dp),
-                    ) { Text(if (testing) "测速中" else "全部测速") }
-                }
-                if (testing) {
-                    Spacer(Modifier.height(10.dp))
-                    val total = snapshot?.total ?: 0
-                    val tested = snapshot?.tested ?: 0
-                    LinearProgressIndicator(
-                        progress = { if (total == 0) 0f else tested.toFloat() / total },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    Spacer(Modifier.height(6.dp))
-                    Hint("测速进度 $tested/$total")
-                }
-                Spacer(Modifier.height(4.dp))
-                if (snapshot?.connected != true) {
-                    Hint("未连接也可以测速（会临时启动测速内核）；选中的线路作为下次建连的偏好")
-                }
-                if (snapshot?.connected == true) {
-                    Text(
-                        "自动选择",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = Primary,
-                        modifier = Modifier
-                            .clickable { state.selectNode("") }
-                            .padding(top = 4.dp),
-                    )
-                }
+                Spacer(Modifier.height(6.dp))
+                Hint("测速进度 $tested/$total")
+            }
+            Spacer(Modifier.height(4.dp))
+            if (snapshot?.connected != true) {
+                Hint("未连接也可以测速（会临时启动测速内核）；选中的线路作为下次建连的偏好")
+            }
+            if (snapshot?.connected == true) {
+                Text(
+                    "自动选择",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = Primary,
+                    modifier = Modifier
+                        .clickable { state.selectNode("") }
+                        .padding(top = 4.dp),
+                )
             }
         }
+        Spacer(Modifier.height(12.dp))
 
+        if (subscriptions.isNotEmpty()) {
+            HorizontalPager(
+                state = pagerState,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+            ) { page ->
+                val option = subscriptions.getOrNull(page)
+                val pageNodes = remember(orderedNodes, option?.id) {
+                    orderedNodes.filter { it.subscriptionId == option?.id }
+                }
+                val pageAll = remember(allNodes, option?.id) {
+                    allNodes.filter { it.subscriptionId == option?.id }
+                }
+                NodeList(
+                    nodes = pageNodes,
+                    subscriptionEmpty = pageAll.isEmpty(),
+                    hasSubscriptions = true,
+                    snapshot = snapshot,
+                    favorites = favorites,
+                    state = state,
+                )
+            }
+        } else {
+            NodeList(
+                nodes = emptyList(),
+                subscriptionEmpty = false,
+                hasSubscriptions = false,
+                snapshot = snapshot,
+                favorites = favorites,
+                state = state,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+            )
+        }
+    }
+}
+
+@Composable
+private fun NodeList(
+    nodes: List<NodeItem>,
+    subscriptionEmpty: Boolean,
+    hasSubscriptions: Boolean,
+    snapshot: StatusSnapshot?,
+    favorites: List<String>,
+    state: XfUiState,
+    modifier: Modifier = Modifier,
+) {
+    LazyColumn(
+        modifier = modifier.fillMaxSize(),
+        contentPadding = PaddingValues(bottom = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
         items(nodes, key = { it.name }) { node ->
             val current = snapshot?.selected == node.name
             val favorite = favorites.contains(node.name)
@@ -175,7 +309,13 @@ fun NodesScreen(state: XfUiState) {
         }
 
         if (nodes.isEmpty()) {
-            item { EmptyState("没有匹配的节点", "换个关键词，或先取消筛选；也可以先在设置页导入订阅") }
+            item {
+                when {
+                    !hasSubscriptions -> EmptyState("还没有订阅", "先在设置页导入订阅")
+                    subscriptionEmpty -> EmptyState("该订阅没有节点", "左右滑动切换到其他订阅")
+                    else -> EmptyState("没有匹配的节点", "换个关键词，或先取消筛选")
+                }
+            }
         }
     }
 }

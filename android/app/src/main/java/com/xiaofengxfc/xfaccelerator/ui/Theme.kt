@@ -12,17 +12,17 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-// 配色与电脑端同一套：浅灰底、白卡片、一个蓝色主色，层级靠灰度区分。
-val Bg = Color(0xFFF4F6FA)
+// 配色与电脑端同一套：浅灰底、白卡片、中性深色强调，层级靠灰度区分。
+val Bg = Color(0xFFF5F6F8)
 val Surface = Color(0xFFFFFFFF)
-val SurfaceSoft = Color(0xFFF7F9FC)
-val Border = Color(0xFFE4E8F2)
+val SurfaceSoft = Color(0xFFF7F8FA)
+val Border = Color(0xFFE4E7EC)
 val TextMain = Color(0xFF101828)
 val TextMuted = Color(0xFF667085)
 val TextFaint = Color(0xFF98A2B3)
-val Primary = Color(0xFF2563EB)
-val PrimaryDark = Color(0xFF1D4ED8)
-val PrimarySoft = Color(0xFFEAF1FF)
+val Primary = Color(0xFF344054)
+val PrimaryDark = Color(0xFF101828)
+val PrimarySoft = Color(0xFFEDEFF3)
 val Success = Color(0xFF12B76A)
 val SuccessSoft = Color(0xFFE7F8EF)
 val Warn = Color(0xFFF79009)

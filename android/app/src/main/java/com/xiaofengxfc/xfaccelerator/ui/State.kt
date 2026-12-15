@@ -30,6 +30,8 @@ data class NodeItem(
     val server: String,
     val latency: Int?,
     val tested: Boolean,
+    val subscriptionId: Int,
+    val subscriptionName: String,
 )
 
 data class LogRow(val time: String, val level: String, val line: String)
@@ -99,6 +101,8 @@ private fun parseNodes(array: JSONArray?): List<NodeItem> {
                 server = item.optString("server"),
                 latency = latency,
                 tested = item.optBoolean("tested", false),
+                subscriptionId = item.optInt("subscriptionId", 0),
+                subscriptionName = item.optString("subscriptionName"),
             ),
         )
     }
@@ -464,6 +468,26 @@ class XfUiState(
             result
                 .onFailure { message = "刷新失败：${it.message}" }
                 .onSuccess { message = "订阅已刷新" }
+            refreshSubscriptions()
+            refreshSnapshot()
+        }
+    }
+
+    fun renameSubscription(id: Int, name: String) {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) {
+            message = "订阅名称不能为空"
+            return
+        }
+        scope.launch {
+            busyLabel = "正在保存订阅名称…"
+            val result = runCatching {
+                withContext(Dispatchers.IO) { AppController.renameSubscription(id, trimmed) }
+            }
+            busyLabel = null
+            result
+                .onFailure { message = "改名失败：${it.message}" }
+                .onSuccess { message = "订阅名称已保存" }
             refreshSubscriptions()
             refreshSnapshot()
         }

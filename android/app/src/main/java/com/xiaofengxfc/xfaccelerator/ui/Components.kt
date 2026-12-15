@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -30,6 +31,25 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+
+/** 统一按钮配色：白底灰边深色字；危险操作只把文字标红。 */
+@Composable
+fun xfButtonColors(danger: Boolean = false) = ButtonDefaults.buttonColors(
+    containerColor = Surface,
+    contentColor = if (danger) Danger else TextMain,
+    disabledContainerColor = SurfaceSoft,
+    disabledContentColor = TextFaint,
+)
+
+@Composable
+fun xfOutlinedButtonColors(danger: Boolean = false) = ButtonDefaults.outlinedButtonColors(
+    containerColor = Surface,
+    contentColor = if (danger) Danger else TextMain,
+    disabledContainerColor = SurfaceSoft,
+    disabledContentColor = TextFaint,
+)
+
+val XfButtonBorder = BorderStroke(1.dp, Border)
 
 @Composable
 fun SectionCard(
