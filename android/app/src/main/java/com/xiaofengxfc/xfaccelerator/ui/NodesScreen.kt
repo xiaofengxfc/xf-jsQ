@@ -1,10 +1,8 @@
 package com.xiaofengxfc.xfaccelerator.ui
 
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -14,6 +12,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -37,7 +36,6 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -48,7 +46,6 @@ import uniffi.xf_ffi.NodeOrderItem
 private data class SubscriptionOption(
     val id: Int,
     val name: String,
-    val count: Int,
 )
 
 @Composable
@@ -67,13 +64,13 @@ fun NodesScreen(state: XfUiState) {
     val subscriptions = remember(state.subscriptions, allNodes) {
         if (state.subscriptions.isNotEmpty()) {
             state.subscriptions.map { sub ->
-                SubscriptionOption(sub.id, sub.name, allNodes.count { it.subscriptionId == sub.id })
+                SubscriptionOption(sub.id, sub.name)
             }
         } else {
             allNodes.groupBy { it.subscriptionId }.map { (id, nodes) ->
                 val name = nodes.firstOrNull()?.subscriptionName.orEmpty()
                     .ifBlank { if (id == 0) "未分组" else "订阅 $id" }
-                SubscriptionOption(id, name, nodes.size)
+                SubscriptionOption(id, name)
             }
         }
     }
@@ -104,42 +101,24 @@ fun NodesScreen(state: XfUiState) {
             .fillMaxSize()
             .padding(horizontal = 16.dp),
     ) {
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(6.dp))
         if (subscriptions.isNotEmpty()) {
             LazyRow(
                 state = tabState,
-                horizontalArrangement = Arrangement.spacedBy(18.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 itemsIndexed(subscriptions, key = { _, option -> option.id }) { index, option ->
                     val active = index == pagerState.currentPage
-                    Column(
-                        modifier = Modifier
-                            .clickable { scope.launch { pagerState.animateScrollToPage(index) } }
-                            .padding(top = 6.dp),
-                    ) {
-                        Text(
-                            option.name,
-                            style = MaterialTheme.typography.titleMedium,
-                            color = if (active) PrimaryDark else TextMuted,
-                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Spacer(Modifier.height(5.dp))
-                        Box(
-                            Modifier
-                                .fillMaxWidth()
-                                .height(2.dp)
-                                .background(if (active) Primary else Color.Transparent),
-                        )
+                    SubscriptionChip(option, active) {
+                        scope.launch { pagerState.animateScrollToPage(index) }
                     }
                 }
             }
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(8.dp))
         }
 
-        SectionCard(padding = 14.dp) {
+        SectionCard(padding = 12.dp) {
             OutlinedTextField(
                 value = query,
                 onValueChange = { query = it },
@@ -147,12 +126,12 @@ fun NodesScreen(state: XfUiState) {
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(6.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 FilterPill("延迟优先", sortLatency) { sortLatency = !sortLatency }
                 FilterPill("仅显示可用", onlyAvailable) { onlyAvailable = !onlyAvailable }
             }
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(8.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Hint(
                     "${nodes.size} / ${selectedNodes.size} 个节点 · " +
@@ -179,7 +158,7 @@ fun NodesScreen(state: XfUiState) {
                 Spacer(Modifier.height(6.dp))
                 Hint("测速进度 $tested/$total")
             }
-            Spacer(Modifier.height(4.dp))
+            Spacer(Modifier.height(2.dp))
             if (snapshot?.connected != true) {
                 Hint("未连接也可以测速（会临时启动测速内核）；选中的线路作为下次建连的偏好")
             }
@@ -194,7 +173,7 @@ fun NodesScreen(state: XfUiState) {
                 )
             }
         }
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(10.dp))
 
         if (subscriptions.isNotEmpty()) {
             HorizontalPager(
@@ -316,6 +295,32 @@ private fun NodeList(
                     else -> EmptyState("没有匹配的节点", "换个关键词，或先取消筛选")
                 }
             }
+        }
+    }
+}
+
+/** 顶部订阅切换胶囊：选中态与页面里的筛选胶囊一致。 */
+@Composable
+private fun SubscriptionChip(option: SubscriptionOption, active: Boolean, onClick: () -> Unit) {
+    Surface(
+        modifier = Modifier.clickable(onClick = onClick),
+        color = if (active) PrimarySoft else Surface,
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(1.dp, if (active) Primary else Border),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                option.name,
+                style = MaterialTheme.typography.bodyMedium,
+                color = if (active) PrimaryDark else TextMuted,
+                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.widthIn(max = 180.dp),
+            )
         }
     }
 }

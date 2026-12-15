@@ -54,35 +54,23 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
         .collect();
 
     if !app.subs.is_empty() {
-        let options: Vec<(u32, String, usize)> = app
+        let options: Vec<(u32, String)> = app
             .subs
             .iter()
-            .map(|sub| (sub.id, sub.name.clone(), sub.nodes.len()))
+            .map(|sub| (sub.id, sub.name.clone()))
             .collect();
         let mut chosen = None;
         card(ui, 12.0, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(bold("订阅", 13.0, TEXT));
-                if options.len() > 1 {
-                    ui.add_space(4.0);
-                    hint(ui, "左右滑动切换");
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::Vec2::new(8.0, 8.0);
+                subscription_label(ui);
+                for (id, name) in &options {
+                    let active = Some(*id) == active_subscription;
+                    if subscription_chip(ui, name, active).clicked() {
+                        chosen = Some(*id);
+                    }
                 }
             });
-            ui.add_space(6.0);
-            egui::ScrollArea::horizontal()
-                .id_source("node-subscriptions")
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        for (id, name, count) in &options {
-                            let active = Some(*id) == active_subscription;
-                            if subscription_chip(ui, name, *count, active).clicked() {
-                                chosen = Some(*id);
-                            }
-                        }
-                    });
-                });
         });
         if let Some(id) = chosen {
             app.node_subscription = Some(id);
@@ -292,17 +280,56 @@ fn connected_hint(snapshot: &Snapshot) -> bool {
     snapshot.connected
 }
 
-fn subscription_chip(ui: &mut egui::Ui, name: &str, count: usize, active: bool) -> egui::Response {
-    let label = RichText::new(format!("{} · {}", truncate(name, 18), count))
-        .size(12.5)
-        .color(if active { PRIMARY_DARK } else { MUTED });
-    let button = egui::Button::new(label)
-        .fill(if active { PRIMARY_SOFT } else { SURFACE_SOFT })
-        .stroke(egui::Stroke::new(
-            1.0_f32,
-            if active { PRIMARY } else { BORDER },
-        ))
-        .rounding(egui::Rounding::same(9.0))
-        .min_size(egui::Vec2::new(0.0, 30.0));
-    ui.add(button)
+fn subscription_label(ui: &mut egui::Ui) {
+    let (rect, _) = ui.allocate_exact_size(egui::Vec2::new(34.0, 32.0), egui::Sense::hover());
+    let galley = ui.painter().layout_no_wrap(
+        "订阅".to_string(),
+        egui::FontId::new(13.0, bold_family()),
+        TEXT,
+    );
+    ui.painter().galley(
+        egui::pos2(rect.left(), rect.center().y - galley.size().y / 2.0),
+        galley,
+        TEXT,
+    );
+}
+
+fn subscription_chip(ui: &mut egui::Ui, name: &str, active: bool) -> egui::Response {
+    let name_color = if active { PRIMARY_DARK } else { MUTED };
+    let name_font = egui::FontId::new(
+        13.0,
+        if active {
+            bold_family()
+        } else {
+            egui::FontFamily::Proportional
+        },
+    );
+    let name_galley = ui
+        .painter()
+        .layout_no_wrap(truncate(name, 20), name_font, name_color);
+    let width = 12.0 + name_galley.size().x + 12.0;
+    let (rect, response) =
+        ui.allocate_exact_size(egui::Vec2::new(width, 32.0), egui::Sense::click());
+    let (fill, border) = if active {
+        (PRIMARY_SOFT, PRIMARY)
+    } else if response.hovered() {
+        (SURFACE_SOFT, egui::Color32::from_rgb(0xC9, 0xD3, 0xE6))
+    } else {
+        (SURFACE, BORDER)
+    };
+    ui.painter().rect(
+        rect,
+        egui::Rounding::same(11.0),
+        fill,
+        egui::Stroke::new(1.0_f32, border),
+    );
+    ui.painter().galley(
+        egui::pos2(
+            rect.left() + 12.0,
+            rect.center().y - name_galley.size().y / 2.0,
+        ),
+        name_galley,
+        name_color,
+    );
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
