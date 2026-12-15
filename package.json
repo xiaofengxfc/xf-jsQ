@@ -15,6 +15,7 @@
     "verify": "npm run check && npm test",
     "fetch-core": "node scripts/fetch-core.js",
     "fetch-geoip": "node scripts/fetch-geoip.mjs",
+    "fetch-geosite": "node scripts/fetch-geosite.mjs",
     "dist:win": "electron-builder --win nsis",
     "dist:dir": "electron-builder --win dir",
     "fetch-android-core": "node scripts/fetch-android-core.mjs",

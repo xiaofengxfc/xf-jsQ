@@ -117,7 +117,7 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                 "境外流量全走节点，国内视频与下载直连",
                 global_active,
                 !busy && node_count > 0,
-                "所有流量交给节点，只把国内视频/下载/商店这类大流量留在本地",
+                "境外流量交给节点；默认只把国内视频/下载这类大流量留在本地，设置里可开严格全局",
             );
             ui.add_space(12.0);
             let rule_card = mode_card(
@@ -127,7 +127,7 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                 "国内站点直连，其余走节点",
                 connected && rule_active,
                 !busy && node_count > 0,
-                "按域名清单分流：国内站点直连，其余走节点；内置 GeoIP 库按 IP 再兜一层",
+                "按国内域名清单与 GEOSITE/GeoIP 数据库直连国内站点，其余走节点",
             );
             // 点模式卡就直接建连：这里才是界面唯一的「开始加速」入口。
             if global_card.clicked() && !busy && node_count > 0 && !global_active {

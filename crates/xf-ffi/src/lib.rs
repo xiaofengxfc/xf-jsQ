@@ -40,7 +40,7 @@ pub struct ConfigRequest {
     pub nodes_json: Vec<String>,
     /// TUN 模式（需要 VpnService 授权）。
     pub tun: bool,
-    /// 国内直连（GEOIP,CN,DIRECT + 平台下载规则）。
+    /// 国内直连（规则代理恒为 true；全局代理按设置决定是否完整分流）。
     pub split_china: bool,
     pub secret: String,
     pub mixed_port: u16,
@@ -51,6 +51,13 @@ pub struct ConfigRequest {
     /// 平台特有直连规则（Android 的 Play 平台缓存段）。
     pub extra_direct_rules: Vec<String>,
     pub tun_mtu: u32,
+    /// 严格全局：全局模式下连国内大流量也交给节点。
+    pub strict_global: bool,
+    /// 用户自定义规则（`类型,值,目标`）。
+    pub custom_rules: Vec<String>,
+    /// 数据目录里有可用的 `geoip.metadb` / `geosite.dat`：有才放 GEOIP / GEOSITE 规则。
+    pub geoip_available: bool,
+    pub geosite_available: bool,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -163,6 +170,8 @@ pub fn build_mihomo_config(request: ConfigRequest) -> ConfigOutcome {
         dns_port: request.dns_port,
         secret: request.secret,
         split_china: request.split_china,
+        strict_global: request.strict_global,
+        custom_rules: request.custom_rules,
         ..Default::default()
     };
     settings.tun_mtu = if request.tun_mtu == 0 {
@@ -178,6 +187,8 @@ pub fn build_mihomo_config(request: ConfigRequest) -> ConfigOutcome {
         // 内核看不到 Android 的进程表：交了 VpnService 的 fd 就把进程查找关掉。
         find_process_mode: request.tun_fd.map(|_| "off".to_string()),
         extra_direct_rules: request.extra_direct_rules,
+        geoip_available: request.geoip_available,
+        geosite_available: request.geosite_available,
     };
     let tunnel = if request.tun {
         xf_core::config::TunnelMode::Tun

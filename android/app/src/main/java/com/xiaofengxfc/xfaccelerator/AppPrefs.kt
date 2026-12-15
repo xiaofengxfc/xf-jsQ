@@ -45,6 +45,16 @@ class AppPrefs(context: Context) {
         get() = prefs.getString("testUrl", "https://www.gstatic.com/generate_204") ?: "https://www.gstatic.com/generate_204"
         set(value) = prefs.edit().putString("testUrl", value).apply()
 
+    /** 全局代理严格模式：连国内大流量也交给节点（规则代理不受影响）。 */
+    var strictGlobal: Boolean
+        get() = prefs.getBoolean("strictGlobal", false)
+        set(value) = prefs.edit().putBoolean("strictGlobal", value).apply()
+
+    /** 自定义规则：换行分隔，每行 `类型,值,目标`，校验与电脑端同源（xf-core）。 */
+    var customRules: String
+        get() = prefs.getString("customRules", "") ?: ""
+        set(value) = prefs.edit().putString("customRules", value).apply()
+
     var downloadedApkPath: String
         get() = prefs.getString("downloadedApkPath", "") ?: ""
         set(value) = prefs.edit().putString("downloadedApkPath", value).apply()

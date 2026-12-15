@@ -6,6 +6,8 @@
 use crate::protocols::{sanitize_proxy, ProxyNode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 pub const DEFAULT_MIXED_PORT: u16 = 7890;
 pub const DEFAULT_CONTROL_PORT: u16 = 9090;
@@ -49,6 +51,10 @@ pub struct PlatformOptions {
     /// Android 用它给 Google Play 的国内缓存段（203.208.32.0/19）开直连：
     /// 那段流量走境外节点会 302 超时，下载卡在很低的速率。
     pub extra_direct_rules: Vec<String>,
+    /// 数据目录里有可用的 `geoip.metadb`：`GEOIP,CN,DIRECT` 才能进规则表。
+    pub geoip_available: bool,
+    /// 数据目录里有可用的 `geosite.dat`：`GEOSITE,cn,DIRECT` 才能进规则表。
+    pub geosite_available: bool,
 }
 
 impl Default for PlatformOptions {
@@ -59,6 +65,8 @@ impl Default for PlatformOptions {
             dns_mode: None,
             find_process_mode: None,
             extra_direct_rules: Vec::new(),
+            geoip_available: false,
+            geosite_available: false,
         }
     }
 }
@@ -75,6 +83,10 @@ pub struct ConfigSettings {
     pub tun_mtu: u32,
     /// 要不要按国内清单分流（关掉时只直连视频/下载这类大流量）。
     pub split_china: bool,
+    /// 严格全局：除私网、离线探测与自定义规则外，所有流量都走节点（连国内大流量也不直连）。
+    pub strict_global: bool,
+    /// 用户自定义规则（`类型,值,目标`），排在私网之后、国内直连清单之前。
+    pub custom_rules: Vec<String>,
     /// 平台差异（TUN fd / auto-route / dns-mode）。桌面端用默认值。
     pub platform: PlatformOptions,
 }
@@ -91,6 +103,8 @@ impl Default for ConfigSettings {
             tun_stack: "mixed".to_string(),
             tun_mtu: DEFAULT_TUN_MTU,
             split_china: false,
+            strict_global: false,
+            custom_rules: Vec::new(),
             platform: PlatformOptions::default(),
         }
     }
@@ -110,6 +124,8 @@ impl ConfigSettings {
                 DEFAULT_TUN_MTU
             },
             split_china: settings.split_china,
+            strict_global: settings.strict_global,
+            custom_rules: settings.custom_rules.clone(),
             ..Self::default()
         }
     }
@@ -160,6 +176,7 @@ pub struct MihomoConfig {
     pub profile: ProfileStore,
     pub dns: DnsConfig,
     pub tun: TunConfig,
+    pub sniffer: SnifferConfig,
     pub proxies: Vec<Value>,
     #[serde(rename = "proxy-groups")]
     pub proxy_groups: Vec<ProxyGroup>,
@@ -190,6 +207,32 @@ pub struct DnsConfig {
     #[serde(rename = "proxy-server-nameserver")]
     pub proxy_server_nameserver: Vec<String>,
     pub nameserver: Vec<String>,
+    /// 国内域名走国内 DNS，其余走经代理解析的境外 DNS：既防污染，也不向国内 DNS 泄漏境外域名。
+    #[serde(rename = "nameserver-policy")]
+    pub nameserver_policy: BTreeMap<String, Vec<String>>,
+}
+
+/// TUN 下的域名还原：目标只给到 IP 时从 TLS SNI / HTTP Host / QUIC 里嗅出域名，
+/// 让域名规则（以及后续的 GeoIP、GeoSite 判定）能正常命中。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnifferConfig {
+    pub enable: bool,
+    #[serde(rename = "force-dns-mapping")]
+    pub force_dns_mapping: bool,
+    #[serde(rename = "parse-pure-ip")]
+    pub parse_pure_ip: bool,
+    #[serde(rename = "override-destination")]
+    pub override_destination: bool,
+    pub sniff: BTreeMap<String, SniffRule>,
+    #[serde(rename = "skip-domain")]
+    pub skip_domain: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SniffRule {
+    pub ports: Vec<String>,
+    #[serde(rename = "override-destination")]
+    pub override_destination: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -340,7 +383,6 @@ pub const CN_DIRECT_RULES: &[&str] = &[
     "DOMAIN-SUFFIX,ximalaya.com,DIRECT",
     "DOMAIN-SUFFIX,xunlei.com,DIRECT",
     "DOMAIN-SUFFIX,pan.baidu.com,DIRECT",
-    "DOMAIN-SUFFIX,baidupcs.com,DIRECT",
     // 社交 / 社区 / 资讯
     "DOMAIN-SUFFIX,zhihu.com,DIRECT",
     "DOMAIN-SUFFIX,weibo.com,DIRECT",
@@ -386,14 +428,197 @@ pub fn cn_bulk_direct_rules() -> Vec<String> {
         .collect()
 }
 
-pub fn build_dns(tun_enabled: bool, dns_port: u16) -> DnsConfig {
+const DOMESTIC_DNS: &[&str] = &[
+    "https://dns.alidns.com/dns-query",
+    "https://doh.pub/dns-query",
+];
+
+/// 境外域名交给经代理组解析的境外 DoH：本地 DNS 不参与，结果也不受污染影响。
+const FOREIGN_DNS: &[&str] = &[
+    "https://1.1.1.1/dns-query#GAME",
+    "https://8.8.8.8/dns-query#GAME",
+];
+
+const CUSTOM_RULE_TYPES: &[&str] = &[
+    "DOMAIN",
+    "DOMAIN-SUFFIX",
+    "DOMAIN-KEYWORD",
+    "DOMAIN-REGEX",
+    "IP-CIDR",
+    "IP-CIDR6",
+    "PROCESS-NAME",
+    "PROCESS-PATH-WILDCARD",
+    "GEOSITE",
+    "GEOIP",
+];
+
+/// 校验并规范一条用户自定义规则：`类型,值,目标`，目标只能是 DIRECT / GAME。
+pub fn normalize_custom_rule(input: &str) -> Result<String, String> {
+    let text = input.trim();
+    if text.is_empty() {
+        return Err("规则为空".to_string());
+    }
+    let parts: Vec<&str> = text.split(',').map(str::trim).collect();
+    if parts.len() < 3 {
+        return Err("格式应为 类型,值,目标（例如 DOMAIN-SUFFIX,example.com,DIRECT）".to_string());
+    }
+    let kind = parts[0].to_ascii_uppercase();
+    if !CUSTOM_RULE_TYPES.contains(&kind.as_str()) {
+        return Err(format!("不支持的类型 {kind}"));
+    }
+    let value = parts[1];
+    if value.is_empty() {
+        return Err("匹配值为空".to_string());
+    }
+    if matches!(kind.as_str(), "IP-CIDR" | "IP-CIDR6") && !valid_cidr(&kind, value) {
+        return Err(format!("CIDR 不合法：{value}"));
+    }
+    let target = parts[2].to_ascii_uppercase();
+    if target != "DIRECT" && target != "GAME" {
+        return Err("目标只能是 DIRECT 或 GAME".to_string());
+    }
+    let mut out = format!("{kind},{value},{target}");
+    for option in &parts[3..] {
+        let allowed = matches!(kind.as_str(), "IP-CIDR" | "IP-CIDR6")
+            && option.eq_ignore_ascii_case("no-resolve");
+        if !allowed {
+            return Err(format!("不支持的附加选项 {option}"));
+        }
+        out.push_str(",no-resolve");
+    }
+    Ok(out)
+}
+
+fn valid_cidr(kind: &str, value: &str) -> bool {
+    let Some((address, prefix)) = value.split_once('/') else {
+        return false;
+    };
+    let Ok(bits) = prefix.parse::<u8>() else {
+        return false;
+    };
+    if kind == "IP-CIDR" {
+        address.parse::<Ipv4Addr>().is_ok() && bits <= 32
+    } else {
+        address.parse::<Ipv6Addr>().is_ok() && bits <= 128
+    }
+}
+
+/// 批量校验自定义规则：空行与 `#` 注释跳过，去重并保持用户顺序。
+pub fn normalize_custom_rules(raw: &[String]) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for line in raw {
+        let text = line.trim();
+        if text.is_empty() || text.starts_with('#') {
+            continue;
+        }
+        let rule = normalize_custom_rule(text)
+            .map_err(|error| format!("自定义规则「{text}」: {error}"))?;
+        if seen.insert(rule.clone()) {
+            out.push(rule);
+        }
+    }
+    Ok(out)
+}
+
+fn domestic_dns() -> Vec<String> {
+    DOMESTIC_DNS
+        .iter()
+        .map(|item| (*item).to_string())
+        .collect()
+}
+
+fn custom_rules_for(settings: &ConfigSettings) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for line in &settings.custom_rules {
+        let text = line.trim();
+        if text.is_empty() || text.starts_with('#') {
+            continue;
+        }
+        let Ok(rule) = normalize_custom_rule(text) else {
+            continue;
+        };
+        let kind = rule.split(',').next().unwrap_or("").to_ascii_uppercase();
+        if kind == "GEOIP" && !settings.platform.geoip_available {
+            continue;
+        }
+        if kind == "GEOSITE" && !settings.platform.geosite_available {
+            continue;
+        }
+        if seen.insert(rule.clone()) {
+            out.push(rule);
+        }
+    }
+    out
+}
+
+/// 自定义规则会把「本应境外解析」的域名改判直连：给它们的域名补一条国内 DNS 策略，
+/// 否则直连前还要先经节点解析一次，节点不通时连直连域名都打不开。
+fn add_custom_dns_policy(policy: &mut BTreeMap<String, Vec<String>>, rules: &[String]) {
+    for rule in rules {
+        let parts: Vec<&str> = rule.split(',').collect();
+        if parts.len() < 3 || !parts[2].eq_ignore_ascii_case("DIRECT") {
+            continue;
+        }
+        match parts[0].to_ascii_uppercase().as_str() {
+            "DOMAIN" => {
+                policy.insert(parts[1].to_string(), domestic_dns());
+            }
+            "DOMAIN-SUFFIX" => {
+                policy.insert(format!("+.{domain}", domain = parts[1]), domestic_dns());
+            }
+            _ => {}
+        }
+    }
+}
+
+fn nameserver_policy(settings: &ConfigSettings) -> BTreeMap<String, Vec<String>> {
+    let mut policy: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    // 严格全局限定「所有流量走节点」：连国内域名的 DNS 也不交给国内解析器，
+    // 否则境外流量走了节点、域名查询却仍然泄漏给了国内 DNS。
+    if !settings.strict_global {
+        if settings.platform.geosite_available {
+            policy.insert("geosite:cn".to_string(), domestic_dns());
+        }
+        for rule in cn_direct_rules()
+            .iter()
+            .chain(cn_bulk_direct_rules().iter())
+        {
+            if let Some(domain) = rule
+                .strip_prefix("DOMAIN-SUFFIX,")
+                .and_then(|rest| rest.strip_suffix(",DIRECT"))
+            {
+                policy.insert(format!("+.{domain}"), domestic_dns());
+            }
+        }
+    }
+    // 系统联网探测始终直连，解析也必须留在本地，否则节点不通时它会误报断网。
+    for rule in offline_rules().iter() {
+        if let Some(domain) = rule
+            .strip_prefix("DOMAIN-SUFFIX,")
+            .and_then(|rest| rest.strip_suffix(",DIRECT"))
+        {
+            policy.insert(format!("+.{domain}"), domestic_dns());
+        }
+    }
+    // 局域网名字交给系统解析器，不能让国内 DoH 去查 .lan/.local。
+    for key in ["localhost", "+.lan", "+.local"] {
+        policy.insert(key.to_string(), vec!["system".to_string()]);
+    }
+    let custom = custom_rules_for(settings);
+    add_custom_dns_policy(&mut policy, &custom);
+    policy
+}
+
+pub fn build_dns(tun_enabled: bool, settings: &ConfigSettings) -> DnsConfig {
     DnsConfig {
         enable: true,
         // DNS 端口可被上一轮残留的内核占用，所以允许指定；0.0.0.0 只在 TUN 时需要。
         listen: if tun_enabled {
-            format!("0.0.0.0:{dns_port}")
+            format!("0.0.0.0:{}", settings.dns_port)
         } else {
-            format!("127.0.0.1:{dns_port}")
+            format!("127.0.0.1:{}", settings.dns_port)
         },
         ipv6: false,
         enhanced_mode: if tun_enabled { "fake-ip" } else { "redir-host" }.to_string(),
@@ -405,16 +630,43 @@ pub fn build_dns(tun_enabled: bool, dns_port: u16) -> DnsConfig {
             "+.msftncsi.com",
             "localhost.ptlogin2.qq.com",
             "+.stun.*.*",
+            "+.stun.*.*.*",
+            "+.ntp.org",
+            "time.*.com",
+            "time.*.gov",
+            "time.*.edu.cn",
+            "time.*.apple.com",
+            "+.push.apple.com",
+            "connectivitycheck.gstatic.com",
+            "captive.apple.com",
         ]
         .iter()
         .map(|item| (*item).to_string())
         .collect(),
         default_nameserver: vec!["223.5.5.5".to_string(), "119.29.29.29".to_string()],
         proxy_server_nameserver: vec!["223.5.5.5".to_string(), "119.29.29.29".to_string()],
-        nameserver: vec![
-            "https://dns.alidns.com/dns-query".to_string(),
-            "https://doh.pub/dns-query".to_string(),
-        ],
+        nameserver: FOREIGN_DNS.iter().map(|item| (*item).to_string()).collect(),
+        nameserver_policy: nameserver_policy(settings),
+    }
+}
+
+/// 嗅探只还原域名、不改写目标地址：改写会把直连目标也当成代理域名去解析。
+pub fn build_sniffer() -> SnifferConfig {
+    let mut sniff = BTreeMap::new();
+    let rule = |ports: &[&str], override_destination: bool| SniffRule {
+        ports: ports.iter().map(|item| (*item).to_string()).collect(),
+        override_destination,
+    };
+    sniff.insert("HTTP".to_string(), rule(&["80", "8080-8880"], true));
+    sniff.insert("TLS".to_string(), rule(&["443", "8443"], false));
+    sniff.insert("QUIC".to_string(), rule(&["443", "8443"], false));
+    SnifferConfig {
+        enable: true,
+        force_dns_mapping: true,
+        parse_pure_ip: true,
+        override_destination: false,
+        sniff,
+        skip_domain: vec!["Mijia Cloud".to_string(), "+.push.apple.com".to_string()],
     }
 }
 
@@ -423,13 +675,25 @@ pub fn build_rules(settings: &ConfigSettings) -> Vec<String> {
     // 私网与探测域名先判定：局域网访问与系统联网探测不该被卷进代理。
     rules.extend(private_rules());
     rules.extend(offline_rules());
-    // 国内大流量（视频/下载/商店 CDN）一律直连：
-    // 这些资源国内就有节点，绕境外纯属把节点带宽和用户时间一起浪费掉。
-    // 打开 split_china 时用完整清单（本清单是它的子集），否则只直连这些大流量。
-    if settings.split_china {
-        rules.extend(cn_direct_rules());
-    } else {
-        rules.extend(cn_bulk_direct_rules());
+    // 用户自定义规则排在私网之后、国内直连之前：既能给国内域名开代理出口，
+    // 也能把境外域名改成直连，不会被后面的国内直连清单盖掉。
+    // 单行写错的规则只跳过它自己，不连累整份配置。
+    rules.extend(custom_rules_for(settings));
+    // 国内大流量（视频/下载/商店 CDN）默认直连：绕境外纯属把节点带宽和用户时间
+    // 一起浪费掉。规则代理 / 打开 split_china 时用完整清单（大流量清单是它的子集）；
+    // 严格全局则连这些也不直连，只保留平台必需项。
+    if !settings.strict_global {
+        if settings.split_china {
+            rules.extend(cn_direct_rules());
+            if settings.platform.geosite_available {
+                rules.push("GEOSITE,cn,DIRECT".to_string());
+            }
+            if settings.platform.geoip_available {
+                rules.push("GEOIP,CN,DIRECT".to_string());
+            }
+        } else {
+            rules.extend(cn_bulk_direct_rules());
+        }
     }
     rules.extend(settings.platform.extra_direct_rules.iter().cloned());
     rules.push("MATCH,GAME".to_string());
@@ -526,7 +790,7 @@ pub fn build_config(
             store_selected: true,
             store_fake_ip: true,
         },
-        dns: build_dns(tun_enabled, settings.dns_port),
+        dns: build_dns(tun_enabled, settings),
         tun: TunConfig {
             enable: tun_enabled,
             stack: settings.tun_stack.clone(),
@@ -539,6 +803,7 @@ pub fn build_config(
             // 和 mihomo 的默认值一致：比 1500 更不容易让隧道里的大包二次分片。
             mtu: settings.tun_mtu,
         },
+        sniffer: build_sniffer(),
         proxies,
         proxy_groups: vec![auto_group, route_group],
         rules: build_rules(settings),
@@ -550,14 +815,15 @@ pub fn render_yaml(config: &MihomoConfig) -> Result<String, String> {
     serde_yaml::to_string(config).map_err(|error| format!("配置序列化失败: {error}"))
 }
 
-/// 这条规则是不是依赖 GeoIP 数据库。
+/// 这条规则是不是依赖 GeoIP / GeoSite 数据库。
 pub fn is_geo_rule(rule: &str) -> bool {
-    rule.trim().to_ascii_uppercase().starts_with("GEOIP,")
+    let upper = rule.trim().to_ascii_uppercase();
+    upper.starts_with("GEOIP,") || upper.starts_with("GEOSITE,")
 }
 
-/// 拿不到数据库时把 GEOIP 规则摘掉。
+/// 拿不到数据库时把 GEOIP / GEOSITE 规则摘掉。
 ///
-/// 只有"国内直连分流"这一条依赖它，其余规则照常生效——以前这里是直接抛错，
+/// 只有"国内直连分流"这几条依赖它，其余规则照常生效——以前这里是直接抛错，
 /// 于是下载失败就整个连不上，用户看到的是"测速和加速都不能用"。
 pub fn drop_geo_rules(rules: &[String]) -> (Vec<String>, usize) {
     let kept: Vec<String> = rules
@@ -567,4 +833,116 @@ pub fn drop_geo_rules(rules: &[String]) -> (Vec<String>, usize) {
         .collect();
     let dropped = rules.len() - kept.len();
     (kept, dropped)
+}
+
+/// 离线近似判定一个域名/IP 会命中哪条规则（界面上的「规则测试」用）。
+///
+/// 只做域名、IP 与 MATCH 这类可以离线算的规则；GeoSite/GeoIP 需要数据库、
+/// 进程规则需要进程信息，遇到时明确说明"交给内核按数据库判定"，不假装知道结果。
+pub fn explain_rule(rules: &[String], input: &str) -> String {
+    let target = input.trim().trim_end_matches('.').to_ascii_lowercase();
+    if target.is_empty() {
+        return "请输入域名或 IP".to_string();
+    }
+    let ip: Option<std::net::IpAddr> = target.parse().ok();
+    let mut pending = Vec::new();
+    for rule in rules {
+        let parts: Vec<&str> = rule.split(',').map(str::trim).collect();
+        if parts.len() < 2 {
+            continue;
+        }
+        let kind = parts[0].to_ascii_uppercase();
+        let matched = match kind.as_str() {
+            "DOMAIN" => parts
+                .get(1)
+                .map(|value| target == value.to_ascii_lowercase())
+                .unwrap_or(false),
+            "DOMAIN-SUFFIX" => parts
+                .get(1)
+                .map(|value| {
+                    let suffix = value.to_ascii_lowercase();
+                    target == suffix || target.ends_with(&format!(".{suffix}"))
+                })
+                .unwrap_or(false),
+            "DOMAIN-KEYWORD" => parts
+                .get(1)
+                .map(|value| target.contains(&value.to_ascii_lowercase()))
+                .unwrap_or(false),
+            "IP-CIDR" | "IP-CIDR6" => match (ip, parts.get(1)) {
+                (Some(ip), Some(cidr)) => cidr_contains(&kind, cidr, ip),
+                _ => false,
+            },
+            "MATCH" => true,
+            "GEOSITE"
+            | "GEOIP"
+            | "DOMAIN-REGEX"
+            | "PROCESS-NAME"
+            | "PROCESS-PATH-WILDCARD"
+            | "RULE-SET" => {
+                pending.push(rule.clone());
+                false
+            }
+            _ => false,
+        };
+        if matched {
+            let target_name = if kind == "MATCH" {
+                parts.get(1)
+            } else {
+                parts.get(2)
+            };
+            let target_name = target_name.copied().unwrap_or("未知");
+            let action = if target_name == "DIRECT" {
+                "直连"
+            } else {
+                "走节点"
+            };
+            if pending.is_empty() {
+                return format!("命中 {rule} → {action}（{target_name}）");
+            }
+            let before = if kind == "MATCH" {
+                "域名/规则清单未命中，".to_string()
+            } else {
+                String::new()
+            };
+            let note = pending.join("、");
+            return format!("{before}命中 {rule} → {action}（{target_name}）。未判定需内核数据库的规则：{note}（若命中会提前返回）");
+        }
+    }
+    "没有命中任何规则".to_string()
+}
+
+fn cidr_contains(kind: &str, cidr: &str, ip: std::net::IpAddr) -> bool {
+    let Some((base, prefix)) = cidr.split_once('/') else {
+        return false;
+    };
+    let Ok(bits) = prefix.parse::<u32>() else {
+        return false;
+    };
+    match (kind, ip) {
+        ("IP-CIDR", std::net::IpAddr::V4(ip)) => {
+            let Ok(base) = base.parse::<Ipv4Addr>() else {
+                return false;
+            };
+            let bits = bits.min(32);
+            let mask = if bits == 0 {
+                0
+            } else {
+                u32::MAX << (32 - bits)
+            };
+            (u32::from(ip) & mask) == (u32::from(base) & mask)
+        }
+        ("IP-CIDR6", std::net::IpAddr::V6(ip)) => {
+            let Ok(base) = base.parse::<Ipv6Addr>() else {
+                return false;
+            };
+            let bits = bits.min(128);
+            let mask = if bits == 0 {
+                0
+            } else {
+                u128::MAX << (128 - bits)
+            };
+            (u128::from(ip) & mask) == (u128::from(base) & mask)
+        }
+        _ => false,
+    }
 }

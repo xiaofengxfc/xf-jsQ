@@ -1,4 +1,4 @@
-﻿# 电脑端（xf-desktop）真实连接自检：不依赖界面的点击，直接跑内核链路。
+# 电脑端（xf-desktop）真实连接自检：不依赖界面的点击，直接跑内核链路。
 #
 # 做五件事：
 #   1) 用全局代理跑一次真实连接，断言生成的 config.yaml 里没有国内直连规则
@@ -89,16 +89,18 @@ if (Test-Path $settingsFile) {
   $splitChina = (Get-Content $settingsFile -Raw | ConvertFrom-Json).splitChina -eq $true
 }
 if ($splitChina) {
-  Run-Mode '全局代理' '--global' @('GEOIP,CN') @()
+  Run-Mode '全局代理' '--global' @('GEOSITE,cn', 'GEOIP,CN') @()
 } else {
   Run-Mode '全局代理' '--global' @() @('GEOIP,CN')
 }
-Run-Mode '规则代理' '--rule' @('DOMAIN-SUFFIX,cn,DIRECT', 'GEOIP,CN') @()
+Run-Mode '规则代理' '--rule' @('DOMAIN-SUFFIX,cn,DIRECT', 'GEOSITE,cn', 'GEOIP,CN') @()
 
 # 内置库随安装包放在 core/ 里，启动时要被复制进数据目录。
 # 单独列一项是为了把原因说清楚：库没复制成功时，规则代理那条 GEOIP,CN 断言也会一起失败。
 Check '内置 GeoIP 库已复制到数据目录' (Test-Path (Join-Path $dataDir 'geoip.metadb')) `
   "数据目录里没有 geoip.metadb：确认 core/geoip.metadb 存在（npm run fetch-geoip）"
+Check '内置 GeoSite 库已复制到数据目录' (Test-Path (Join-Path $dataDir 'geosite.dat')) `
+  "数据目录里没有 geosite.dat：确认 core/geosite.dat 存在（npm run fetch-geosite）"
 
 $after = Read-Proxy
 Write-Output ("系统代理（测试后）: Enable=$($after.Enable) Server=$($after.Server)")

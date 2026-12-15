@@ -4,6 +4,7 @@
 //! 订阅下不下来只影响节点列表，GeoIP 下不下来只影响"国内直连分流"这一条规则。
 
 pub mod geoip;
+pub mod geosite;
 pub mod subscription;
 pub mod updates;
 

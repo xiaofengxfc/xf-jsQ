@@ -145,6 +145,10 @@ jobs:
       - name: Download GeoIP database for the APK
         run: npm run fetch-geoip -- --android
 
+      # GeoSite 库同样进 assets：GEOSITE,cn 兜底与 DNS 分流策略都按它开关。
+      - name: Download GeoSite database for the APK
+        run: npm run fetch-geosite -- --android
+
       # 绑定文件与 .so 是构建产物，不入库：这里按源码重新生成。
       - uses: dtolnay/rust-toolchain@stable
         with:

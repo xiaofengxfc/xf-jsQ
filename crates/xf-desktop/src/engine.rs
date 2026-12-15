@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use xf_core::config::{build_config, render_yaml, ConfigSettings, TunnelMode};
+use xf_core::config::{build_config, build_rules, render_yaml, ConfigSettings, TunnelMode};
 use xf_core::latency::BACKUP_TEST_URLS;
 use xf_core::protocols::ProxyNode;
 use xf_core::session::{
@@ -295,6 +295,9 @@ pub struct Engine {
     retry_at: i64,
     /// 实际在用的本地代理端口（配置端口被占时内核会换一个）。
     active_mixed_port: u16,
+    /// 热重载沿用同一组端口：端口变了系统代理/隧道都得跟着重建，就不能热切了。
+    active_control_port: u16,
+    active_dns_port: u16,
     /// 只有我们自己写过系统代理，断开时才还原——否则会把用户原本的关闭状态改成"关掉"。
     proxy_applied: bool,
     /// 正在推进的测速轮次（分批测，拍与拍之间放开引擎锁）。
@@ -325,31 +328,29 @@ fn settings_for_target(settings: &Settings, target: &AccelTarget, secret: &str) 
     match target {
         AccelTarget::Global => {
             // 全局代理：境外流量一条不漏走节点；国内大流量（视频/下载/商店 CDN）由
-            // 规则层固定直连。设置里打开「全局代理也直连国内站点」时按完整清单分流。
+            // 规则层固定直连。设置里打开「全局代理也直连国内站点」时按完整清单分流；
+            // 打开严格全局时连国内大流量也交给节点。
             config.split_china = settings.split_china;
+            config.strict_global = settings.strict_global;
         }
         AccelTarget::Rule => {
-            // 规则代理：国内域名直连，其余走节点。
-            //
-            // 域名清单不依赖 GeoIP 数据库，启动即生效；有数据库时
-            // `connect_scoped` 会把 `GEOIP,CN,DIRECT` 追加到平台规则里做 IP 级兜底。
+            // 规则代理：国内域名直连，其余走节点。严格全局只属于全局模式。
             config.split_china = true;
+            config.strict_global = false;
         }
     }
+    config.custom_rules = settings.custom_rules.clone();
     config
-}
-
-/// 这次建连要不要按国内直连分流：规则代理恒分流，全局代理看设置。
-fn target_splits_china(target: &AccelTarget, config: &ConfigSettings) -> bool {
-    match target {
-        AccelTarget::Rule => true,
-        AccelTarget::Global => config.split_china,
-    }
 }
 
 /// 数据目录里是否有一份可用的 GeoIP 数据库（内核会从这个目录读 `geoip.metadb`）。
 fn geoip_available(store: &DataStore) -> bool {
     xf_net::geoip::file_looks_valid(&store.data_dir().join(xf_net::geoip::GEOIP_FILE))
+}
+
+/// 数据目录里是否有一份可用的 GeoSite 数据库（内核会从这个目录读 `geosite.dat`）。
+fn geosite_available(store: &DataStore) -> bool {
+    xf_net::geosite::file_looks_valid(&store.data_dir().join(xf_net::geosite::GEOSITE_FILE))
 }
 
 /// 一发一个节点的探测：主目标不通就地换备选目标。
@@ -542,6 +543,8 @@ impl Engine {
             auto_busy_retreat_at: 0,
             retry_at: 0,
             active_mixed_port: 0,
+            active_control_port: 0,
+            active_dns_port: 0,
             proxy_applied: false,
             round: None,
             test_batch_cursor: 0,
@@ -559,6 +562,7 @@ impl Engine {
         );
         engine.refresh_network_label();
         engine.install_bundled_geoip();
+        engine.install_bundled_geosite();
         engine
     }
 
@@ -645,19 +649,129 @@ impl Engine {
         }
     }
 
-    /// 建连或切换模式：已连接时先断开再按新目标重连。
-    ///
-    /// 直接再 `connect_scoped` 会漏掉这一步：旧内核还在跑、系统代理还指着旧端口，
-    /// 本段累计时长也不会结算。界面在全局/规则之间切换时都走这里。
+    /// 内置 GeoSite 库：国内域名清单之外的漏网域名交给内核按 `GEOSITE,cn` 兜底，
+    /// 同名域名也用于 DNS 分流策略。缺库时退回只用本地域名清单。
+    fn install_bundled_geosite(&mut self) {
+        let bundled = self
+            .core_dirs()
+            .into_iter()
+            .map(|dir| dir.join(xf_net::geosite::GEOSITE_FILE))
+            .find(|path| xf_net::geosite::file_looks_valid(path));
+        let Some(bundled) = bundled else {
+            return;
+        };
+        match xf_net::geosite::install_bundled(&bundled, self.store.data_dir()) {
+            Ok(true) => self.push_log("info", "内置 GeoSite 库已就位：规则代理按 GEOSITE,cn 兜底"),
+            Ok(false) => {}
+            Err(error) => self.push_log("error", &format!("内置 GeoSite 库不可用: {error}")),
+        }
+    }
+
+    /// 建连或切换模式：同一种接管方式下优先热重载规则（不断开隧道、不重新测速），
+    /// 换接管方式（TUN ↔ 系统代理）或热重载失败时再断开重建。
     pub async fn connect_or_switch(
         &mut self,
         tunnel: TunnelMode,
         target: AccelTarget,
     ) -> Result<(), String> {
+        if self.connected
+            && self.mode == tunnel
+            && self.reload_for_target(tunnel, target.clone()).await?
+        {
+            return Ok(());
+        }
         if self.connected {
             self.disconnect().await?;
         }
         self.connect_scoped(tunnel, target).await
+    }
+
+    /// 用内核的 `PUT /configs?force=true` 原地换一份规则：端口、隧道、会话时长都不动。
+    ///
+    /// 返回 `Ok(false)` 表示这次没法热重载（没有客户端 / 内核拒绝），调用方回退到重建连接。
+    async fn reload_for_target(
+        &mut self,
+        tunnel: TunnelMode,
+        target: AccelTarget,
+    ) -> Result<bool, String> {
+        let Some(client) = self.client.clone() else {
+            return Ok(false);
+        };
+        let mut config_settings = settings_for_target(&self.settings, &target, &self.secret);
+        // 沿用正在监听的端口：配置里换了端口，系统代理和已建立的转发就都指向旧端口了。
+        config_settings.mixed_port = self.active_mixed_port;
+        config_settings.control_port = self.active_control_port;
+        config_settings.dns_port = self.active_dns_port;
+        self.apply_geo_flags(&mut config_settings);
+        let built = build_config(&self.nodes, tunnel, &config_settings)?;
+        let yaml = render_yaml(&built.config)?;
+        std::fs::write(self.store.config_path(), yaml).map_err(|error| {
+            format!(
+                "写入配置失败 {}: {error}",
+                self.store.config_path().display()
+            )
+        })?;
+        let path = self.store.config_path();
+        let path = if path.is_absolute() {
+            path
+        } else {
+            std::env::current_dir()
+                .map(|dir| dir.join(&path))
+                .unwrap_or(path)
+        };
+        match client.reload_config(&path).await {
+            Ok(()) => {
+                let label = target.label();
+                self.target = target;
+                // 重载后显式选回当前线路：store-selected 可能把它恢复成别的节点。
+                if let Some(name) = self.selected.clone() {
+                    if let Err(error) = client.select("GAME", &name).await {
+                        self.push_log("warn", &format!("热切换后选回线路 {name} 失败: {error}"));
+                    }
+                }
+                self.push_log(
+                    "info",
+                    &format!(
+                        "已热切换为{}（连接保持，规则 {} 条）",
+                        label,
+                        built.config.rules.len()
+                    ),
+                );
+                self.publish_state();
+                Ok(true)
+            }
+            Err(error) => {
+                self.push_log("warn", &format!("热重载配置失败，改为重建连接: {error}"));
+                Ok(false)
+            }
+        }
+    }
+
+    /// 把数据目录里两个数据库的可用状态带进配置：规则与 DNS 策略都按它开关。
+    fn apply_geo_flags(&self, config_settings: &mut ConfigSettings) {
+        config_settings.platform.geoip_available = geoip_available(&self.store);
+        config_settings.platform.geosite_available = geosite_available(&self.store);
+    }
+
+    /// 规则测试：按当前设置与目标生成规则表，离线判定一个域名/IP 会怎么走。
+    pub fn test_rule(&self, input: &str) -> String {
+        let target = if self.connected {
+            self.target.clone()
+        } else if self.settings.split_china {
+            AccelTarget::Rule
+        } else {
+            AccelTarget::Global
+        };
+        let mut config = settings_for_target(&self.settings, &target, "");
+        self.apply_geo_flags(&mut config);
+        let rules = build_rules(&config);
+        let label = target.label();
+        format!(
+            "按当前{}规则（{} 条）：{}",
+            label,
+            rules.len(),
+            xf_core::config::explain_rule(&rules, input)
+        )
     }
 
     /// 连上：挑空闲端口 → 写配置 → 清残留 → 拉起内核 → 等接口就绪 → 测速选路。
@@ -694,16 +808,9 @@ impl Engine {
         self.shared.end_test();
         self.stop_temp_core().await;
         let mut config_settings = settings_for_target(&self.settings, &target, &self.secret);
-        // 有 GeoIP 数据库时再补一条 IP 级国内直连：域名清单总有漏网的（IP 直连、
-        // 换了域名的 CDN），按 IP 兜底能把它们也留在国内。库来自安装包（启动时由
-        // `install_bundled_geoip` 复制进数据目录），没有库就只用域名清单——
-        // 缺库时那条规则会让内核当场去下载 mmdb，启动直接卡到超时。
-        if target_splits_china(&target, &config_settings) && geoip_available(&self.store) {
-            config_settings
-                .platform
-                .extra_direct_rules
-                .push("GEOIP,CN,DIRECT".to_string());
-        }
+        // 有 GeoIP / GeoSite 库时再补 IP 级与更全的域名兜底；缺库时只用本地域名清单——
+        // 缺库时那条规则会让内核当场去下载数据，启动直接卡到超时。
+        self.apply_geo_flags(&mut config_settings);
         // 端口被占（常见于上次异常退出留下的内核）时自动换端口，
         // 拦住用户只会让"系统代理/加速"看起来彻底不可用。
         config_settings.mixed_port =
@@ -815,6 +922,8 @@ impl Engine {
         self.connected_at = Some(now_ms());
         self.target = target;
         self.active_mixed_port = config_settings.mixed_port;
+        self.active_control_port = config_settings.control_port;
+        self.active_dns_port = config_settings.dns_port;
         self.health.reset();
         self.node_failures = 0;
         self.probe_failures = 0;
@@ -1974,6 +2083,8 @@ impl Engine {
         self.connected = false;
         self.target = AccelTarget::Global;
         self.active_mixed_port = 0;
+        self.active_control_port = 0;
+        self.active_dns_port = 0;
         // 用户主动断开就不要再自动救回来，重试定时器一起清掉。
         self.retry_at = 0;
         self.health.reset();
@@ -2078,27 +2189,76 @@ mod tests {
         assert_eq!(rules.last().map(String::as_str), Some("MATCH,GAME"));
     }
 
-    /// 有 GeoIP 数据库时，IP 级国内直连排在域名规则之后、兜底规则之前。
+    /// 严格全局：全局模式下连国内大流量也交给节点；规则代理不受影响。
+    #[test]
+    fn strict_global_only_applies_to_the_global_target() {
+        let mut settings = base_settings();
+        settings.strict_global = true;
+        let global = settings_for_target(&settings, &AccelTarget::Global, "s3cret");
+        let rules = build_rules(&global);
+        assert!(
+            !rules.iter().any(|rule| rule.contains("hdslb.com")),
+            "严格全局不该直连国内大流量: {rules:?}"
+        );
+        assert_eq!(rules.last().map(String::as_str), Some("MATCH,GAME"));
+
+        let rule = settings_for_target(&settings, &AccelTarget::Rule, "s3cret");
+        let rules = build_rules(&rule);
+        assert!(rules.iter().any(|rule| rule == "DOMAIN-SUFFIX,cn,DIRECT"));
+    }
+
+    /// 自定义规则随设置进入两种模式的规则表。
+    #[test]
+    fn custom_rules_reach_both_targets() {
+        let mut settings = base_settings();
+        settings.custom_rules = vec![
+            "DOMAIN-SUFFIX,example.com,DIRECT".to_string(),
+            "DOMAIN,blocked.test,GAME".to_string(),
+        ];
+        for target in [AccelTarget::Global, AccelTarget::Rule] {
+            let config = settings_for_target(&settings, &target, "s3cret");
+            let rules = build_rules(&config);
+            assert!(rules
+                .iter()
+                .any(|rule| rule == "DOMAIN-SUFFIX,example.com,DIRECT"));
+            assert!(rules.iter().any(|rule| rule == "DOMAIN,blocked.test,GAME"));
+        }
+    }
+
+    /// 规则测试按当前模式与设置给出可读结论。
+    #[test]
+    fn test_rule_explains_the_current_mode() {
+        let mut engine = engine_with_nodes(&["香港 01"]);
+        engine.settings.split_china = true;
+        let result = engine.test_rule("www.example.cn");
+        assert!(result.contains("规则代理"), "{result}");
+        assert!(result.contains("DOMAIN-SUFFIX,cn,DIRECT"), "{result}");
+    }
+
+    /// 有 GeoIP / GeoSite 数据库时，IP 级与域名库兜底排在域名规则之后、兜底规则之前。
     #[test]
     fn geoip_rule_lands_before_the_catch_all_rule() {
         let mut config = settings_for_target(&base_settings(), &AccelTarget::Rule, "s3cret");
-        config
-            .platform
-            .extra_direct_rules
-            .push("GEOIP,CN,DIRECT".to_string());
+        config.platform.geoip_available = true;
+        config.platform.geosite_available = true;
         let rules = build_rules(&config);
         let geo = rules
             .iter()
             .position(|rule| rule == "GEOIP,CN,DIRECT")
             .expect("缺 IP 级国内直连");
+        let geosite = rules
+            .iter()
+            .position(|rule| rule == "GEOSITE,cn,DIRECT")
+            .expect("缺 GeoSite 国内直连");
         assert_eq!(rules.last().map(String::as_str), Some("MATCH,GAME"));
+        assert!(geosite < geo, "GEOSITE 应在 GEOIP 之前");
         assert!(geo < rules.len() - 1, "GEOIP 必须排在 MATCH,GAME 之前");
         // 域名规则先判定：能按域名直连的流量不该掉到 IP 级兜底。
         let domain = rules
             .iter()
             .position(|rule| rule == "DOMAIN-SUFFIX,cn,DIRECT")
             .expect("缺国内域名直连");
-        assert!(domain < geo, "域名规则应早于 GEOIP");
+        assert!(domain < geosite, "域名规则应早于 GEOSITE/GEOIP");
     }
 
     /// 规则代理：国内地址直连，其余走节点。

@@ -28,6 +28,10 @@ pub struct Settings {
     pub mixed_port: u32,
     pub control_port: u32,
     pub split_china: bool,
+    /// 严格全局：全局代理下连国内大流量也不直连（全部交给节点）。
+    pub strict_global: bool,
+    /// 用户自定义规则（`类型,值,目标`），两端同一份校验见 `config::normalize_custom_rules`。
+    pub custom_rules: Vec<String>,
     pub selected_node: String,
     pub pinned_node: bool,
     pub tun_stack: String,
@@ -55,6 +59,8 @@ impl Default for Settings {
             // 全局代理默认走「境外全走节点、国内只有大流量 CDN 直连」：
             // 想连国内普通站点也直连的用户用规则代理，或在设置里打开「全局也直连国内」。
             split_china: false,
+            strict_global: false,
+            custom_rules: Vec::new(),
             selected_node: String::new(),
             pinned_node: false,
             tun_stack: "mixed".to_string(),

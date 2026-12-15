@@ -171,6 +171,18 @@ impl CoreClient {
             .map(str::to_string))
     }
 
+    /// 热重载配置文件（同一内核、同一组端口）：切换代理模式/规则时不必重建隧道。
+    pub async fn reload_config(&self, path: &std::path::Path) -> Result<(), CoreError> {
+        self.request(
+            reqwest::Method::PUT,
+            "/configs?force=true",
+            Some(serde_json::json!({ "path": path.to_string_lossy() })),
+            DEFAULT_TIMEOUT,
+        )
+        .await
+        .map(|_| ())
+    }
+
     pub async fn connection_count(&self) -> Result<usize, CoreError> {
         let payload = self
             .request(

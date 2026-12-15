@@ -147,6 +147,23 @@ fn ports_out_of_range_fall_back() {
 }
 
 #[test]
+fn strict_global_and_custom_rules_round_trip() {
+    let settings = Settings::parse(
+        r#"{"strictGlobal": true, "customRules": ["DOMAIN-SUFFIX,example.com,DIRECT", "PROCESS-NAME,game.exe,GAME"]}"#,
+    );
+    assert!(settings.strict_global);
+    assert_eq!(settings.custom_rules.len(), 2);
+    let rewritten = Settings::parse(&settings.to_json_pretty());
+    assert!(rewritten.strict_global);
+    assert_eq!(rewritten.custom_rules, settings.custom_rules);
+
+    // 坏字段只回落自己：customRules 不是字符串数组时清空，其它字段照旧。
+    let broken = Settings::parse(r#"{"strictGlobal": true, "customRules": "oops"}"#);
+    assert!(broken.custom_rules.is_empty());
+    assert!(broken.strict_global);
+}
+
+#[test]
 fn pretty_output_uses_two_spaces() {
     let text = Settings::parse(LEGACY_SETTINGS).to_json_pretty();
     assert!(

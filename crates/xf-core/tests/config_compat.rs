@@ -267,3 +267,213 @@ fn config_defaults_match_the_legacy_file() {
     );
     assert!(config.iter().any(|rule| rule == "DOMAIN,localhost,DIRECT"));
 }
+
+#[test]
+fn cn_direct_list_has_no_duplicates() {
+    use xf_core::config::{CN_BULK_DIRECT_RULES, CN_DIRECT_RULES};
+    for list in [CN_DIRECT_RULES, CN_BULK_DIRECT_RULES] {
+        let unique: std::collections::BTreeSet<&str> = list.iter().copied().collect();
+        assert_eq!(unique.len(), list.len(), "国内直连清单里有重复项");
+    }
+}
+
+#[test]
+fn custom_rules_are_validated_and_land_before_the_china_list() {
+    use xf_core::config::{normalize_custom_rule, normalize_custom_rules};
+    assert!(normalize_custom_rule("MATCH,GAME").is_err());
+    assert!(normalize_custom_rule("DOMAIN-SUFFIX,example.com,PROXY").is_err());
+    assert!(normalize_custom_rule("IP-CIDR,999.1.1.1/24,DIRECT").is_err());
+    assert_eq!(
+        normalize_custom_rule("  ip-cidr , 10.0.0.0/8 , game , no-resolve ").unwrap(),
+        "IP-CIDR,10.0.0.0/8,GAME,no-resolve"
+    );
+    assert_eq!(
+        normalize_custom_rule("DOMAIN,local.test,direct").unwrap(),
+        "DOMAIN,local.test,DIRECT"
+    );
+    assert!(normalize_custom_rule("DOMAIN,local.test,DIRECT,extra").is_err());
+
+    let mut settings = settings();
+    settings.split_china = true;
+    settings.custom_rules = vec![
+        "  domain-suffix, example.com , direct ".to_string(),
+        "# 注释与空行跳过".to_string(),
+        "bad-rule".to_string(),
+        "DOMAIN,taobao.com,GAME".to_string(),
+        "DOMAIN-SUFFIX,example.com,DIRECT".to_string(),
+    ];
+    let rules = build_rules(&settings);
+    let custom = rules
+        .iter()
+        .position(|rule| rule == "DOMAIN-SUFFIX,example.com,DIRECT")
+        .expect("自定义规则应进规则表");
+    let cn = rules
+        .iter()
+        .position(|rule| rule == "DOMAIN-SUFFIX,taobao.com,DIRECT")
+        .expect("缺国内直连规则");
+    assert!(custom < cn, "自定义规则应排在国内直连清单之前");
+    assert_eq!(
+        rules
+            .iter()
+            .filter(|rule| *rule == "DOMAIN-SUFFIX,example.com,DIRECT")
+            .count(),
+        1,
+        "重复规则应去重"
+    );
+    assert!(!rules.iter().any(|rule| rule.contains("bad-rule")));
+    // 写错的规则不能连累别的规则：taobao 自定义规则仍在。
+    assert!(rules.iter().any(|rule| rule == "DOMAIN,taobao.com,GAME"));
+    assert!(
+        normalize_custom_rules(&["# x".to_string(), "DOMAIN,a.com,DIRECT".to_string()]).is_ok()
+    );
+}
+
+#[test]
+fn strict_global_directs_nothing_except_private_and_custom() {
+    let mut settings = settings();
+    settings.strict_global = true;
+    settings.custom_rules = vec!["DOMAIN,keep-direct.test,DIRECT".to_string()];
+    let config = build(TunnelMode::Tun, &settings);
+    assert_eq!(config.rules.last().map(String::as_str), Some("MATCH,GAME"));
+    assert!(config
+        .rules
+        .iter()
+        .any(|rule| rule == "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve"));
+    assert!(config
+        .rules
+        .iter()
+        .any(|rule| rule == "DOMAIN,keep-direct.test,DIRECT"));
+    assert!(
+        !config
+            .rules
+            .iter()
+            .any(|rule| rule.contains("hdslb.com") || rule == "DOMAIN-SUFFIX,cn,DIRECT"),
+        "严格全局不该带任何国内直连清单: {:?}",
+        config.rules
+    );
+    // 严格全局也不把国内域名交给国内 DNS：否则流量走了节点、DNS 仍泄漏给国内解析器。
+    assert!(!config.dns.nameserver_policy.contains_key("+.baidu.com"));
+    assert!(!config.dns.nameserver_policy.contains_key("geosite:cn"));
+    assert!(config
+        .dns
+        .nameserver_policy
+        .contains_key("+.msftconnecttest.com"));
+}
+
+#[test]
+fn geosite_and_geoip_are_added_only_when_the_database_is_available() {
+    let mut settings = settings();
+    settings.split_china = true;
+    let without = build(TunnelMode::Tun, &settings);
+    assert!(!without.rules.iter().any(|rule| rule == "GEOSITE,cn,DIRECT"));
+    assert!(!without.rules.iter().any(|rule| rule == "GEOIP,CN,DIRECT"));
+
+    settings.platform.geosite_available = true;
+    settings.platform.geoip_available = true;
+    let with_db = build(TunnelMode::Tun, &settings);
+    let geosite = with_db
+        .rules
+        .iter()
+        .position(|rule| rule == "GEOSITE,cn,DIRECT")
+        .expect("有 GeoSite 库时应加 GEOSITE,cn");
+    let geoip = with_db
+        .rules
+        .iter()
+        .position(|rule| rule == "GEOIP,CN,DIRECT")
+        .expect("有 GeoIP 库时应加 GEOIP,CN");
+    let domain = with_db
+        .rules
+        .iter()
+        .position(|rule| rule == "DOMAIN-SUFFIX,cn,DIRECT")
+        .expect("缺国内域名直连");
+    assert!(
+        domain < geosite && geosite < geoip,
+        "域名 → GeoSite → GeoIP 顺序不对"
+    );
+    assert_eq!(with_db.rules.last().map(String::as_str), Some("MATCH,GAME"));
+
+    // 自定义 GEOIP/GEOSITE 规则同样跟着数据库开关。
+    settings.custom_rules = vec!["GEOSITE,cn,GAME".to_string(), "GEOIP,US,GAME".to_string()];
+    let custom_without = build(TunnelMode::Tun, &{
+        let mut settings = settings.clone();
+        settings.platform.geosite_available = false;
+        settings.platform.geoip_available = false;
+        settings
+    });
+    assert!(!custom_without
+        .rules
+        .iter()
+        .any(|rule| rule == "GEOIP,US,GAME"));
+}
+
+#[test]
+fn dns_splits_china_and_foreign_and_returns_local_names_to_system() {
+    let mut settings = settings();
+    settings.platform.geosite_available = true;
+    let config = build(TunnelMode::Tun, &settings);
+    // 默认 nameserver 带 #GAME：境外域名经节点解析，不经国内 DNS。
+    assert!(config
+        .dns
+        .nameserver
+        .iter()
+        .all(|server| server.ends_with("#GAME")));
+    let policy = &config.dns.nameserver_policy;
+    assert_eq!(
+        policy.get("geosite:cn").map(Vec::len),
+        Some(2),
+        "国内域名应走国内 DoH"
+    );
+    assert!(
+        policy.contains_key("+.taobao.com"),
+        "国内直连域名应有 DNS 策略"
+    );
+    assert_eq!(
+        policy.get("+.lan").map(|servers| servers.as_slice()),
+        Some(["system".to_string()].as_slice())
+    );
+    assert_eq!(
+        policy.get("+.local").map(|servers| servers.as_slice()),
+        Some(["system".to_string()].as_slice())
+    );
+
+    // 没用上 GeoSite 库时不能写 geosite:cn（内核会去现场下载 geosite.dat）。
+    let mut plain = settings.clone();
+    plain.platform.geosite_available = false;
+    let config = build(TunnelMode::Tun, &plain);
+    assert!(!config.dns.nameserver_policy.contains_key("geosite:cn"));
+    assert!(config.dns.nameserver_policy.contains_key("+.baidu.com"));
+}
+
+#[test]
+fn sniffer_is_enabled_in_the_generated_config() {
+    let config = build(TunnelMode::Tun, &settings());
+    assert!(config.sniffer.enable);
+    assert!(config.sniffer.parse_pure_ip);
+    for protocol in ["TLS", "HTTP", "QUIC"] {
+        assert!(
+            config.sniffer.sniff.contains_key(protocol),
+            "缺 {protocol} 嗅探"
+        );
+    }
+    let yaml = render_yaml(&config).expect("应能序列化");
+    assert!(yaml.contains("sniffer:"), "{yaml}");
+    assert!(yaml.contains("nameserver-policy:"), "{yaml}");
+}
+
+#[test]
+fn explain_rule_reports_domain_ip_and_database_fallbacks() {
+    use xf_core::config::explain_rule;
+    let mut settings = settings();
+    settings.split_china = true;
+    let rules = build_rules(&settings);
+    let cn = explain_rule(&rules, "www.example.cn");
+    assert!(cn.contains("DOMAIN-SUFFIX,cn,DIRECT"), "{cn}");
+    let private = explain_rule(&rules, "192.168.1.10");
+    assert!(
+        private.contains("IP-CIDR,192.168.0.0/16,DIRECT"),
+        "{private}"
+    );
+    let foreign = explain_rule(&rules, "github.com");
+    assert!(foreign.contains("MATCH,GAME"), "{foreign}");
+    assert!(explain_rule(&rules, "  ").contains("请输入"));
+}

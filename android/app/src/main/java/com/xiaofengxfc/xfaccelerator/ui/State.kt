@@ -53,6 +53,8 @@ data class StatusSnapshot(
     val autoSelect: Boolean,
     val interval: Int,
     val testUrl: String,
+    val strictGlobal: Boolean,
+    val customRules: String,
     val mixedPort: Int,
     val download: Long,
     val upload: Long,
@@ -146,6 +148,8 @@ fun readStatus(): StatusSnapshot {
         autoSelect = settings?.optBoolean("autoSelect", true) ?: true,
         interval = settings?.optInt("autoInterval", 60) ?: 60,
         testUrl = settings?.optString("testUrl").orEmpty(),
+        strictGlobal = settings?.optBoolean("strictGlobal", false) ?: false,
+        customRules = settings?.optString("customRules").orEmpty(),
         mixedPort = settings?.optInt("mixedPort", 7890) ?: 7890,
         download = status.optJSONObject("stats")?.optLong("download", 0L) ?: 0L,
         upload = status.optJSONObject("stats")?.optLong("upload", 0L) ?: 0L,
@@ -433,12 +437,20 @@ class XfUiState(
 
     // ------------------------------------------------------------ 设置
 
-    fun saveSettings(autoSelect: Boolean, interval: Int, testUrl: String) {
+    fun saveSettings(
+        autoSelect: Boolean,
+        interval: Int,
+        testUrl: String,
+        strictGlobal: Boolean = false,
+        customRules: String = "",
+    ) {
         scope.launch {
             val patch = JSONObject()
                 .put("autoSelect", autoSelect)
                 .put("autoInterval", interval)
                 .put("testUrl", testUrl.trim())
+                .put("strictGlobal", strictGlobal)
+                .put("customRules", customRules.trim())
             runCatching { withContext(Dispatchers.IO) { AppController.updateSettings(patch) } }
                 .onFailure { message = "保存失败：${it.message}" }
                 .onSuccess { message = "设置已保存" }

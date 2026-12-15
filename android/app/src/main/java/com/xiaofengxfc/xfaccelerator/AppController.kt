@@ -341,6 +341,8 @@ object AppController {
                     // 用户一点保存就把自己填过的地址清成了空串。
                     .put("testUrl", prefs.testUrl)
                     .put("pinned", prefs.pinnedNode)
+                    .put("strictGlobal", prefs.strictGlobal)
+                    .put("customRules", prefs.customRules)
                     .put("lastTestAt", lastTestAt)
                     .put("mixedPort", MihomoManager.mixedPort())
                     .put("controlPort", MihomoManager.controlPort())
@@ -874,13 +876,14 @@ object AppController {
             // （库随 APK 内置，正常情况下一直是"有"）。
             // 用户拿日志对「为什么这条流量走了节点」时，这句话能省一轮排查。
             if (activeScope == "rule") {
-                log(
-                    if (MihomoConfig.geoipReady()) {
-                        "规则代理: 国内域名清单 + GeoIP 库直连"
-                    } else {
-                        "规则代理: 国内域名清单直连（GeoIP 库不可用）"
-                    }
-                )
+                val layers = buildList {
+                    add("国内域名清单")
+                    if (MihomoConfig.geositeReady()) add("GeoSite")
+                    if (MihomoConfig.geoipReady()) add("GeoIP")
+                }
+                log("规则代理: " + layers.joinToString(" + ") + " 直连")
+            } else if (prefs.strictGlobal) {
+                log("全局代理（严格）: 除私网与自定义规则外全部走节点")
             }
             // mihomo 只负责本地 SOCKS/HTTP 代理；TUN 转发交给 tun2socks。
             val config = MihomoConfig.build(
@@ -888,6 +891,8 @@ object AppController {
                 0,
                 MihomoManager.newSecret(),
                 ruleMode = activeScope == "rule",
+                strictGlobal = prefs.strictGlobal,
+                customRules = customRulesList(),
             )
             MihomoManager.start(config, 0)
             if (generation != connectGeneration) return
@@ -1263,6 +1268,8 @@ object AppController {
             0,
             MihomoManager.newSecret(),
             ruleMode = activeScope == "rule",
+            strictGlobal = prefs.strictGlobal,
+            customRules = customRulesList(),
         )
         MihomoManager.start(config, 0)
         if (stale()) return
@@ -1362,6 +1369,8 @@ object AppController {
         if (body.has("subscriptionUrl")) prefs.subscriptionUrl = body.optString("subscriptionUrl", prefs.subscriptionUrl)
         if (body.has("githubToken")) prefs.githubToken = body.optString("githubToken", prefs.githubToken)
         if (body.has("testUrl")) prefs.testUrl = body.optString("testUrl", prefs.testUrl)
+        if (body.has("strictGlobal")) prefs.strictGlobal = body.optBoolean("strictGlobal", prefs.strictGlobal)
+        if (body.has("customRules")) prefs.customRules = body.optString("customRules", prefs.customRules)
         if (body.has("autoInterval")) {
             prefs.autoInterval = maxOf(15, body.optInt("autoInterval", prefs.autoInterval))
             // 间隔改了就按新间隔重建循环（同一个值不会重复开线程）。
@@ -1374,4 +1383,8 @@ object AppController {
     }
 
     fun githubToken(): String = prefs.githubToken
+
+    /** 自定义规则按行拆分；空行与 `#` 注释交给核心统一跳过。 */
+    private fun customRulesList(): List<String> =
+        prefs.customRules.lines().map { it.trim() }.filter { it.isNotEmpty() }
 }

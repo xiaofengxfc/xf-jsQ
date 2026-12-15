@@ -1,5 +1,6 @@
 import path from "node:path";
 import { ensureCore, ensureGeoData, ensureWintun, PROJECT_ROOT } from "../src/core.js";
+import { ensureGeosite } from "./fetch-geosite.mjs";
 
 try {
   const coreFile = await ensureCore((line) => console.log(line));
@@ -14,6 +15,9 @@ try {
   // 缺了这份，全新安装的机器上规则代理只能按域名分流，IP 直连的目标全走境外节点。
   const geo = await ensureGeoData(path.join(PROJECT_ROOT, "core"), (line) => console.log(line));
   console.log("GeoIP 库就绪:", geo);
+  // GeoSite 库同样随包内置：规则代理用 GEOSITE,cn 兜底国内域名，DNS 分流也按它开关。
+  const geosite = await ensureGeosite(path.join(PROJECT_ROOT, "core", "geosite.dat"));
+  console.log("GeoSite 库就绪:", geosite);
   console.log("项目目录:", PROJECT_ROOT);
 } catch (error) {
   console.error("内核准备失败:", error.message);

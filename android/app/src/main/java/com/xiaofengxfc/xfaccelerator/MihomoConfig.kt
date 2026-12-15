@@ -17,33 +17,37 @@ object MihomoConfig {
      */
     private const val PLAY_CACHE_DIRECT = "IP-CIDR,203.208.32.0/19,DIRECT,no-resolve"
 
-    /** 内核只在这条规则出现时才需要 GeoIP 数据库，所以它必须跟着数据库一起开关。 */
-    private const val GEOIP_CN_DIRECT = "GEOIP,CN,DIRECT"
-
     /**
      * 有没有可用的 GeoIP 数据库：没有就从 APK 内置的那份复制到数据目录（见 [GeoIpBundle]）。
      *
      * 有库才能按 IP 判定「是不是国内」；没有库时内核会为了这条规则现场去下载 mmdb，
      * 国内网络下经常卡到 25 秒启动超时——所以宁可只用域名清单。
      */
+    /** 有没有可用的 GeoIP 库：没有就从 APK 内置的那份复制到数据目录（见 [GeoIpBundle]）。
+     *
+     * 有库才能按 IP 判定「是不是国内」；没有库时内核会为了这条规则现场去下载 mmdb，
+     * 国内网络下经常卡到 25 秒启动超时——所以宁可只用域名清单。
+     */
     fun geoipReady(): Boolean = MihomoManager.ensureGeoIp()
+
+    /** GeoSite 库（`geosite.dat`）：GEOSITE,cn 兜底与 DNS 分流策略都按它开关。 */
+    fun geositeReady(): Boolean = MihomoManager.ensureGeosite()
 
     fun build(
         nodes: List<ProxyNode>,
         tunFd: Int,
         secret: String,
         ruleMode: Boolean = false,
+        strictGlobal: Boolean = false,
+        customRules: List<String> = emptyList(),
     ): String {
         if (nodes.isEmpty()) throw IllegalStateException("没有可用节点，无法生成配置")
         // 域名清单在 xf-core 里（`CN_DIRECT_RULES` / `CN_BULK_DIRECT_RULES`），两端同一份：
         // - 全局代理：只有视频/下载这类大流量国内直连，其余走节点；
-        // - 规则代理：完整国内清单直连（splitChina=true），其余走节点。
+        // - 规则代理：完整国内清单直连（splitChina=true），其余走节点；
+        // - 严格全局：连大流量也不直连（规则代理不受影响，由核心在 splitChina 下忽略）。
         val extraDirectRules = ArrayList<String>()
         extraDirectRules.add(PLAY_CACHE_DIRECT)
-        if (ruleMode && geoipReady()) {
-            // 域名清单总有漏网的（IP 直连、换过域名的 CDN），有库时再按 IP 兜一层。
-            extraDirectRules.add(GEOIP_CN_DIRECT)
-        }
         val request = ConfigRequest(
             nodesJson = nodes.map { node ->
                 org.json.JSONObject(node.proxy as Map<*, *>).toString()
@@ -60,6 +64,10 @@ object MihomoConfig {
             extraDirectRules = extraDirectRules,
             // VpnService 的隧道 MTU 就是 1500。
             tunMtu = 1500u,
+            strictGlobal = !ruleMode && strictGlobal,
+            customRules = customRules,
+            geoipAvailable = geoipReady(),
+            geositeAvailable = geositeReady(),
         )
         val outcome = XfCore.buildConfig(request)
         if (!outcome.ok) throw IllegalStateException(outcome.error)

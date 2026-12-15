@@ -38,6 +38,8 @@ fun SettingsScreen(state: XfUiState) {
     var autoSelect by remember(snapshot?.autoSelect) { mutableStateOf(snapshot?.autoSelect ?: true) }
     var interval by remember(snapshot?.interval) { mutableStateOf((snapshot?.interval ?: 60).toString()) }
     var testUrl by remember(snapshot?.testUrl) { mutableStateOf(snapshot?.testUrl.orEmpty()) }
+    var strictGlobal by remember(snapshot?.strictGlobal) { mutableStateOf(snapshot?.strictGlobal ?: false) }
+    var customRules by remember(snapshot?.customRules) { mutableStateOf(snapshot?.customRules.orEmpty()) }
 
     LaunchedEffect(Unit) { state.refreshSubscriptions() }
 
@@ -173,10 +175,37 @@ fun SettingsScreen(state: XfUiState) {
                     modifier = Modifier.fillMaxWidth(),
                 )
                 Spacer(Modifier.height(12.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("严格全局", style = MaterialTheme.typography.titleMedium)
+                        Hint("全局代理下连国内大流量也交给节点；规则代理不受影响")
+                    }
+                    Switch(checked = strictGlobal, onCheckedChange = { strictGlobal = it })
+                }
+                Spacer(Modifier.height(12.dp))
+                Text("自定义规则", style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.height(4.dp))
+                Hint("每行一条：类型,值,目标（DIRECT 直连 / GAME 走节点），例如 DOMAIN-SUFFIX,example.com,DIRECT")
+                Spacer(Modifier.height(6.dp))
+                OutlinedTextField(
+                    value = customRules,
+                    onValueChange = { customRules = it },
+                    placeholder = { Text("DOMAIN-SUFFIX,example.com,DIRECT") },
+                    minLines = 3,
+                    maxLines = 8,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(12.dp))
                 Button(
                     onClick = {
                         val value = interval.toIntOrNull() ?: 60
-                        state.saveSettings(autoSelect, value, testUrl.ifBlank { snapshot?.testUrl.orEmpty() })
+                        state.saveSettings(
+                            autoSelect,
+                            value,
+                            testUrl.ifBlank { snapshot?.testUrl.orEmpty() },
+                            strictGlobal,
+                            customRules,
+                        )
                     },
                     shape = RoundedCornerShape(12.dp),
                 ) { Text("保存") }
