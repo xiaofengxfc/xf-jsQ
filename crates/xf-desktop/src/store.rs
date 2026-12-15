@@ -80,6 +80,42 @@ impl DataStore {
         self.data_dir.join("config.yaml")
     }
 
+    pub fn favorites_path(&self) -> PathBuf {
+        self.data_dir.join("favorites.json")
+    }
+
+    /// 收藏的节点名（与设置分开存：改收藏不该触发内核重载，也不该被设置保存覆盖）。
+    pub fn load_favorites(&self) -> Vec<String> {
+        let Ok(text) = read_text(&self.favorites_path()) else {
+            return Vec::new();
+        };
+        let Ok(items) = serde_json::from_str::<Vec<String>>(&text) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for item in items {
+            let name = item.trim();
+            if !name.is_empty() && !out.iter().any(|existing| existing == name) {
+                out.push(name.to_string());
+            }
+        }
+        out
+    }
+
+    pub fn save_favorites(&self, favorites: &[String]) -> std::io::Result<()> {
+        self.ensure_dirs()?;
+        let mut clean: Vec<String> = Vec::new();
+        for item in favorites {
+            let name = item.trim();
+            if !name.is_empty() && !clean.iter().any(|existing| existing == name) {
+                clean.push(name.to_string());
+            }
+        }
+        let text = serde_json::to_string_pretty(&clean)
+            .map_err(|error| std::io::Error::other(format!("收藏序列化失败: {error}")))?;
+        write_atomic(&self.favorites_path(), &text)
+    }
+
     pub fn ensure_dirs(&self) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.data_dir)
     }
@@ -560,6 +596,27 @@ mod tests {
             .filter_map(|item| item.ok())
             .any(|item| item.file_name().to_string_lossy().contains("corrupt"));
         assert!(quarantined, "应留下 .corrupt-<时间戳> 备份");
+        std::fs::remove_dir_all(store.user_dir()).ok();
+    }
+
+    /// 收藏列表落盘后读回一致；重复项与空名会被清理，坏文件回落为空列表。
+    #[test]
+    fn favorites_round_trip_and_bad_file_is_empty() {
+        let store = temp_store();
+        store
+            .save_favorites(&[
+                "香港 01".to_string(),
+                " 香港 01 ".to_string(),
+                "".to_string(),
+                "日本 02".to_string(),
+            ])
+            .unwrap();
+        assert_eq!(
+            store.load_favorites(),
+            vec!["香港 01".to_string(), "日本 02".to_string()]
+        );
+        std::fs::write(store.favorites_path(), "{ broken").unwrap();
+        assert!(store.load_favorites().is_empty());
         std::fs::remove_dir_all(store.user_dir()).ok();
     }
 

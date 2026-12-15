@@ -333,6 +333,7 @@ object AppController {
                     .put("startedAt", progress?.startedAt ?: 0L)
             )
             .put("subscriptions", subscriptionsJson())
+            .put("favorites", JSONArray(prefs.favoriteNodes))
             .put(
                 "subscription",
                 JSONObject()
@@ -1388,6 +1389,16 @@ object AppController {
         }
         if (body.has("autoSelect")) {
             if (prefs.autoSelect) startAutoLoop() else stopAutoLoop()
+        }
+        return statusJson()
+    }
+
+    fun toggleFavorite(name: String): JSONObject {
+        val target = name.trim()
+        if (target.isNotEmpty()) {
+            val current = prefs.favoriteNodes.toMutableList()
+            if (!current.remove(target)) current.add(target)
+            prefs.favoriteNodes = current
         }
         return statusJson()
     }

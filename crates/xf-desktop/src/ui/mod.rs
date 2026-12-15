@@ -156,6 +156,11 @@ pub struct XfApp {
     pub snapshot: Option<Snapshot>,
 
     pub node_query: String,
+    /// 节点列表排序/筛选状态（只在本次运行内保留）。
+    pub node_sort_latency: bool,
+    pub node_only_available: bool,
+    /// 收藏的节点名，固定排在节点列表最前，落盘到 data/favorites.json。
+    pub favorite_nodes: Vec<String>,
 
     pub sub_url: String,
     pub sub_message: Option<(String, bool)>,
@@ -210,6 +215,7 @@ impl XfApp {
         tray: Option<Tray>,
         store: crate::store::DataStore,
     ) -> Self {
+        let favorite_nodes = store.load_favorites();
         let mut app = Self {
             engine,
             runtime,
@@ -228,6 +234,9 @@ impl XfApp {
             page: Page::Home,
             snapshot: None,
             node_query: String::new(),
+            node_sort_latency: false,
+            node_only_available: false,
+            favorite_nodes,
             sub_url: String::new(),
             sub_message: None,
             subs: Vec::new(),
@@ -256,6 +265,18 @@ impl XfApp {
     pub fn reload_subs(&mut self) {
         self.subs = self.store.load_subscriptions();
         self.subs_loaded = true;
+    }
+
+    /// 收藏/取消收藏节点：直接写 favorites.json，不触碰内核与连接。
+    pub fn toggle_favorite(&mut self, name: &str) {
+        if let Some(position) = self.favorite_nodes.iter().position(|item| item == name) {
+            self.favorite_nodes.remove(position);
+        } else {
+            self.favorite_nodes.push(name.to_string());
+        }
+        if let Err(error) = self.store.save_favorites(&self.favorite_nodes) {
+            self.toast(format!("收藏保存失败: {error}"), true);
+        }
     }
 
     pub fn install_fonts(&self, ctx: &egui::Context) {

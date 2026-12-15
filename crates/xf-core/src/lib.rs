@@ -9,6 +9,7 @@ pub mod config;
 pub mod format;
 pub mod latency;
 pub mod logging;
+pub mod nodes;
 pub mod protocols;
 pub mod session;
 pub mod settings;

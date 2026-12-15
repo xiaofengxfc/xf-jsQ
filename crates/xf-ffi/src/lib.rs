@@ -163,6 +163,39 @@ pub fn subscription_quota_lines(
     xf_core::format::quota_lines(&quota)
 }
 
+/// 节点排序入参：字段与两端节点列表行一一对应。
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct NodeOrderItem {
+    pub name: String,
+    pub kind: String,
+    pub server: String,
+    pub latency: Option<f64>,
+}
+
+/// 节点列表筛选与排序：返回原数组下标，规则与桌面端共用 `xf_core::nodes::order_nodes`。
+#[uniffi::export]
+pub fn order_nodes(
+    query: String,
+    only_available: bool,
+    sort_latency: bool,
+    favorites: Vec<String>,
+    items: Vec<NodeOrderItem>,
+) -> Vec<u32> {
+    let mapped: Vec<xf_core::nodes::NodeSortItem> = items
+        .into_iter()
+        .map(|item| xf_core::nodes::NodeSortItem {
+            name: item.name,
+            kind: item.kind,
+            server: item.server,
+            latency: item.latency,
+        })
+        .collect();
+    xf_core::nodes::order_nodes(&mapped, &query, only_available, sort_latency, &favorites)
+        .into_iter()
+        .map(|index| index as u32)
+        .collect()
+}
+
 /// 代理清洗结果。`proxy_json` 是清洗后的代理对象；不合法时 `ok=false`。
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct SanitizeOutcome {
@@ -382,6 +415,40 @@ mod tests {
         assert!(parsed.ok);
         assert_eq!(parsed.info, vec!["剩余流量：1 GB"]);
         assert_eq!(parsed.nodes.len(), 1);
+    }
+
+    #[test]
+    fn node_order_pins_favorites_and_filters() {
+        let items = vec![
+            NodeOrderItem {
+                name: "A".to_string(),
+                kind: "ss".to_string(),
+                server: "1".to_string(),
+                latency: Some(80.0),
+            },
+            NodeOrderItem {
+                name: "B".to_string(),
+                kind: "vless".to_string(),
+                server: "2".to_string(),
+                latency: Some(30.0),
+            },
+            NodeOrderItem {
+                name: "C".to_string(),
+                kind: "ss".to_string(),
+                server: "3".to_string(),
+                latency: None,
+            },
+        ];
+        let order = order_nodes(
+            String::new(),
+            false,
+            true,
+            vec!["A".to_string()],
+            items.clone(),
+        );
+        assert_eq!(order, vec![0, 1, 2]);
+        let available = order_nodes(String::new(), true, false, Vec::new(), items);
+        assert_eq!(available, vec![0, 1]);
     }
 
     #[test]

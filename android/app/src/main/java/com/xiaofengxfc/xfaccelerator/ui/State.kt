@@ -61,6 +61,7 @@ data class StatusSnapshot(
     val mixedPort: Int,
     val download: Long,
     val upload: Long,
+    val favorites: List<String>,
     val coreVersion: String,
     val logs: List<LogRow>,
 )
@@ -99,6 +100,16 @@ private fun parseNodes(array: JSONArray?): List<NodeItem> {
                 tested = item.optBoolean("tested", false),
             ),
         )
+    }
+    return out
+}
+
+private fun parseFavorites(array: JSONArray?): List<String> {
+    if (array == null) return emptyList()
+    val out = ArrayList<String>(array.length())
+    for (index in 0 until array.length()) {
+        val name = array.optString(index).trim()
+        if (name.isNotEmpty() && !out.contains(name)) out.add(name)
     }
     return out
 }
@@ -157,6 +168,7 @@ fun readStatus(): StatusSnapshot {
         mixedPort = settings?.optInt("mixedPort", 7890) ?: 7890,
         download = status.optJSONObject("stats")?.optLong("download", 0L) ?: 0L,
         upload = status.optJSONObject("stats")?.optLong("upload", 0L) ?: 0L,
+        favorites = parseFavorites(status.optJSONArray("favorites")),
         coreVersion = core?.optString("version").orEmpty(),
         logs = parseLogs(status.optJSONArray("logs")),
     )
@@ -392,6 +404,15 @@ class XfUiState(
             result
                 .onFailure { message = "测速失败：${it.message}" }
                 .onSuccess { message = "测速完成" }
+            refreshSnapshot()
+        }
+    }
+
+    fun toggleFavorite(name: String) {
+        scope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) { AppController.toggleFavorite(name) }
+            }.onFailure { message = "收藏失败：${it.message}" }
             refreshSnapshot()
         }
     }

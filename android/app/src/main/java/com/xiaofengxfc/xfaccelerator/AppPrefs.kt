@@ -55,6 +55,23 @@ class AppPrefs(context: Context) {
         get() = prefs.getString("customRules", "") ?: ""
         set(value) = prefs.edit().putString("customRules", value).apply()
 
+    /** 收藏的节点名：与订阅/选路设置分开存，改收藏不触碰内核与连接。 */
+    var favoriteNodes: List<String>
+        get() = try {
+            val array = org.json.JSONArray(prefs.getString("favoriteNodes", "[]") ?: "[]")
+            val out = ArrayList<String>(array.length())
+            for (index in 0 until array.length()) {
+                val name = array.optString(index).trim()
+                if (name.isNotEmpty() && !out.contains(name)) out.add(name)
+            }
+            out
+        } catch (_: Exception) {
+            emptyList()
+        }
+        set(value) = prefs.edit()
+            .putString("favoriteNodes", org.json.JSONArray(value.distinct()).toString())
+            .apply()
+
     var downloadedApkPath: String
         get() = prefs.getString("downloadedApkPath", "") ?: ""
         set(value) = prefs.edit().putString("downloadedApkPath", value).apply()

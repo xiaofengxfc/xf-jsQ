@@ -15,16 +15,26 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
         return;
     };
     let busy = app.op_busy.load(std::sync::atomic::Ordering::SeqCst);
-    let keyword = app.node_query.trim().to_lowercase();
-    let rows: Vec<&super::NodeRow> = snapshot
+    let items: Vec<xf_core::nodes::NodeSortItem> = snapshot
         .nodes
         .iter()
-        .filter(|row| {
-            keyword.is_empty()
-                || row.name.to_lowercase().contains(&keyword)
-                || row.kind.to_lowercase().contains(&keyword)
-                || row.server.to_lowercase().contains(&keyword)
+        .map(|row| xf_core::nodes::NodeSortItem {
+            name: row.name.clone(),
+            kind: row.kind.clone(),
+            server: row.server.clone(),
+            latency: row.latency,
         })
+        .collect();
+    let order = xf_core::nodes::order_nodes(
+        &items,
+        &app.node_query,
+        app.node_only_available,
+        app.node_sort_latency,
+        &app.favorite_nodes,
+    );
+    let rows: Vec<&super::NodeRow> = order
+        .into_iter()
+        .filter_map(|index| snapshot.nodes.get(index))
         .collect();
 
     card(ui, 16.0, |ui| {
@@ -77,6 +87,14 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                 },
             );
         });
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            toggle_chip(ui, "延迟优先", &mut app.node_sort_latency);
+            ui.add_space(6.0);
+            toggle_chip(ui, "仅显示可用", &mut app.node_only_available);
+            ui.add_space(8.0);
+            hint(ui, "搜索匹配名称 / 类型 / 地址；收藏的节点固定在最前");
+        });
         if !snapshot.connected {
             ui.add_space(6.0);
             hint(
@@ -121,6 +139,8 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                         .as_deref()
                         .map(|name| name == row.name)
                         .unwrap_or(false);
+                    let favorite = app.favorite_nodes.iter().any(|name| name == &row.name);
+                    let mut star_clicked = false;
                     let response = egui::Frame::none()
                         .fill(if current {
                             PRIMARY_SOFT
@@ -181,12 +201,28 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                                         } else {
                                             pill(ui, "设为偏好", MUTED, SURFACE_SOFT);
                                         }
+                                        ui.add_space(4.0);
+                                        let star = ghost_button(
+                                            ui,
+                                            if favorite { "★" } else { "☆" },
+                                            true,
+                                        )
+                                        .on_hover_text(if favorite {
+                                            "取消收藏"
+                                        } else {
+                                            "收藏节点（固定在最前）"
+                                        });
+                                        if star.clicked() {
+                                            star_clicked = true;
+                                        }
                                     },
                                 );
                             });
                         })
                         .response;
-                    if response
+                    if star_clicked {
+                        app.toggle_favorite(&row.name);
+                    } else if response
                         .interact(egui::Sense::click())
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .clicked()

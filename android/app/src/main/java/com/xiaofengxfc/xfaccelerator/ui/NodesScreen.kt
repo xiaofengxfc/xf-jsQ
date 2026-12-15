@@ -29,14 +29,21 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.xiaofengxfc.xfaccelerator.XfCore
+import uniffi.xf_ffi.NodeOrderItem
 
 @Composable
 fun NodesScreen(state: XfUiState) {
     val snapshot = state.snapshot
     var query by remember { mutableStateOf("") }
-    val keyword = query.trim().lowercase()
-    val nodes = snapshot?.nodes.orEmpty().filter {
-        keyword.isEmpty() || it.name.lowercase().contains(keyword)
+    var sortLatency by remember { mutableStateOf(false) }
+    var onlyAvailable by remember { mutableStateOf(false) }
+    val allNodes = snapshot?.nodes.orEmpty()
+    val favorites = snapshot?.favorites.orEmpty()
+    val nodes = remember(allNodes, query, sortLatency, onlyAvailable, favorites) {
+        val items = allNodes.map { NodeOrderItem(it.name, it.type, it.server, it.latency?.toDouble()) }
+        XfCore.orderNodeIndices(query, onlyAvailable, sortLatency, favorites, items)
+            .mapNotNull { allNodes.getOrNull(it) }
     }
     val testing = snapshot?.testRunning == true
 
@@ -58,15 +65,20 @@ fun NodesScreen(state: XfUiState) {
                 OutlinedTextField(
                     value = query,
                     onValueChange = { query = it },
-                    placeholder = { Text("搜索节点") },
+                    placeholder = { Text("搜索节点 / 类型 / 地址") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterPill("延迟优先", sortLatency) { sortLatency = !sortLatency }
+                    FilterPill("仅显示可用", onlyAvailable) { onlyAvailable = !onlyAvailable }
+                }
                 Spacer(Modifier.height(10.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Hint(
-                        "${snapshot?.nodes?.size ?: 0} 个节点 · " +
-                            "${snapshot?.nodes?.count { it.latency != null } ?: 0} 个可用",
+                        "${nodes.size} / ${allNodes.size} 个节点 · " +
+                            "${allNodes.count { it.latency != null }} 个可用",
                     )
                     Spacer(Modifier.weight(1f))
                     OutlinedButton(
@@ -106,6 +118,7 @@ fun NodesScreen(state: XfUiState) {
 
         items(nodes, key = { it.name }) { node ->
             val current = snapshot?.selected == node.name
+            val favorite = favorites.contains(node.name)
             Surface(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -148,12 +161,38 @@ fun NodesScreen(state: XfUiState) {
                         Spacer(Modifier.width(8.dp))
                         Pill("当前", PrimaryDark, PrimarySoft)
                     }
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        if (favorite) "★" else "☆",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = if (favorite) Warn else TextMuted,
+                        modifier = Modifier
+                            .clickable { state.toggleFavorite(node.name) }
+                            .padding(4.dp),
+                    )
                 }
             }
         }
 
         if (nodes.isEmpty()) {
-            item { EmptyState("没有匹配的节点", "换个关键词，或先在设置页导入订阅") }
+            item { EmptyState("没有匹配的节点", "换个关键词，或先取消筛选；也可以先在设置页导入订阅") }
         }
+    }
+}
+
+@Composable
+private fun FilterPill(text: String, active: Boolean, onClick: () -> Unit) {
+    Surface(
+        modifier = Modifier.clickable(onClick = onClick),
+        color = if (active) PrimarySoft else SurfaceSoft,
+        shape = RoundedCornerShape(999.dp),
+        border = BorderStroke(1.dp, if (active) Primary else Border),
+    ) {
+        Text(
+            text,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+            style = MaterialTheme.typography.labelMedium,
+            color = if (active) PrimaryDark else TextMuted,
+        )
     }
 }

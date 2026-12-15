@@ -8,6 +8,7 @@ import uniffi.xf_ffi.buildMihomoConfig
 import uniffi.xf_ffi.coreVersion
 import uniffi.xf_ffi.latencyStats
 import uniffi.xf_ffi.normalizeCustomRules
+import uniffi.xf_ffi.orderNodes as ffiOrderNodes
 import uniffi.xf_ffi.parseSubscriptionText
 import uniffi.xf_ffi.parseSubscriptionUserinfo
 import uniffi.xf_ffi.subscriptionQuotaLines
@@ -51,6 +52,15 @@ object XfCore {
         quota.expireAt,
         quota.info,
     )
+
+    /** 节点列表筛选与排序：与桌面端共用 xf_core::nodes::order_nodes，返回原列表下标。 */
+    fun orderNodeIndices(
+        query: String,
+        onlyAvailable: Boolean,
+        sortLatency: Boolean,
+        favorites: List<String>,
+        items: List<uniffi.xf_ffi.NodeOrderItem>,
+    ): List<Int> = ffiOrderNodes(query, onlyAvailable, sortLatency, favorites, items).map { it.toInt() }
 
     /** 校验并规范自定义规则：空行与注释跳过，第一条不合法的规则返回错误。 */
     fun normalizeRules(lines: List<String>): CustomRulesOutcome = normalizeCustomRules(lines)
