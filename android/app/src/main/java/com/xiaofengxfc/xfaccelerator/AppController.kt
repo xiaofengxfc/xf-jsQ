@@ -235,6 +235,15 @@ object AppController {
                     .put("count", entry.nodes.count { !isInfoEntry(it.name) })
                     .put("format", entry.format)
                     .put("importedAt", entry.importedAt)
+                    .put(
+                        "quota",
+                        JSONObject()
+                            .put("upload", entry.quota.upload)
+                            .put("download", entry.quota.download)
+                            .put("total", entry.quota.total)
+                            .put("expireAt", entry.quota.expireAt)
+                            .put("info", JSONArray(entry.quota.info))
+                    )
             )
         }
         return array
@@ -418,7 +427,8 @@ object AppController {
                 name = if (index >= 0) subscriptions[index].name else "订阅 " + id,
                 nodes = result.nodes,
                 format = result.format,
-                importedAt = result.importedAt
+                importedAt = result.importedAt,
+                quota = result.quota
             )
             // 与 subscriptionsJson 的快照互斥，避免请求线程读到半更新的列表。
             synchronized(subscriptions) {

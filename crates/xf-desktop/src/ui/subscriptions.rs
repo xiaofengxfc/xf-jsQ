@@ -5,6 +5,16 @@ use crate::theme::*;
 use eframe::egui;
 use egui::{Color32, RichText};
 
+struct SubscriptionRow {
+    id: u32,
+    name: String,
+    url: String,
+    format: String,
+    imported_at: String,
+    count: usize,
+    quota_lines: Vec<String>,
+}
+
 pub fn show(app: &mut XfApp, ui: &mut egui::Ui) {
     if !app.subs_loaded {
         app.reload_subs();
@@ -76,21 +86,29 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui) {
             );
             return;
         }
-        let entries: Vec<(u32, String, String, String, String, usize)> = app
+        let entries: Vec<SubscriptionRow> = app
             .subs
             .iter()
-            .map(|entry| {
-                (
-                    entry.id,
-                    entry.name.clone(),
-                    entry.url.clone(),
-                    entry.format.clone(),
-                    entry.imported_at.clone(),
-                    entry.nodes.len(),
-                )
+            .map(|entry| SubscriptionRow {
+                id: entry.id,
+                name: entry.name.clone(),
+                url: entry.url.clone(),
+                format: entry.format.clone(),
+                imported_at: entry.imported_at.clone(),
+                count: entry.nodes.len(),
+                quota_lines: xf_core::format::quota_lines(&entry.quota),
             })
             .collect();
-        for (id, name, url, format, imported_at, count) in entries {
+        for SubscriptionRow {
+            id,
+            name,
+            url,
+            format,
+            imported_at,
+            count,
+            quota_lines,
+        } in entries
+        {
             egui::Frame::none()
                 .fill(SURFACE_SOFT)
                 .rounding(egui::Rounding::same(12.0))
@@ -115,6 +133,9 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui) {
                             });
                             ui.add_space(3.0);
                             ui.label(RichText::new(truncate(&url, 64)).size(11.5).color(FAINT));
+                            for line in &quota_lines {
+                                ui.label(RichText::new(line.clone()).size(12.0).color(MUTED));
+                            }
                             if !imported_at.is_empty() {
                                 ui.label(
                                     RichText::new(format!("导入于 {imported_at}"))

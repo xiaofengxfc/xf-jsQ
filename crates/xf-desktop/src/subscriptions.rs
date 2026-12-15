@@ -88,6 +88,7 @@ fn persist(
         format: subscription.format.as_str().to_string(),
         imported_at: subscription.imported_at.clone(),
         nodes: subscription.nodes,
+        quota: subscription.quota,
     };
     match entries.iter_mut().find(|slot| slot.id == id) {
         Some(slot) => *slot = entry.clone(),

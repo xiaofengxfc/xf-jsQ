@@ -13,6 +13,7 @@ import androidx.core.content.ContextCompat
 import com.xiaofengxfc.xfaccelerator.AppController
 import com.xiaofengxfc.xfaccelerator.MihomoConfig
 import com.xiaofengxfc.xfaccelerator.MihomoVpnService
+import com.xiaofengxfc.xfaccelerator.SubscriptionQuota
 import com.xiaofengxfc.xfaccelerator.XfCore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -71,6 +72,7 @@ data class SubItem(
     val count: Int,
     val format: String,
     val importedAt: String,
+    val quotaLines: List<String>,
 )
 
 private fun JSONObject.textOrNull(key: String): String? {
@@ -165,6 +167,22 @@ fun readSubscriptions(): List<SubItem> {
     val out = ArrayList<SubItem>(array.length())
     for (index in 0 until array.length()) {
         val item = array.optJSONObject(index) ?: continue
+        val quotaObject = item.optJSONObject("quota")
+        val infoArray = quotaObject?.optJSONArray("info")
+        val info = ArrayList<String>()
+        if (infoArray != null) {
+            for (infoIndex in 0 until infoArray.length()) {
+                val line = infoArray.optString(infoIndex).trim()
+                if (line.isNotEmpty()) info.add(line)
+            }
+        }
+        val quota = SubscriptionQuota(
+            upload = quotaObject?.optLong("upload", 0L) ?: 0L,
+            download = quotaObject?.optLong("download", 0L) ?: 0L,
+            total = quotaObject?.optLong("total", 0L) ?: 0L,
+            expireAt = quotaObject?.optLong("expireAt", 0L) ?: 0L,
+            info = info,
+        )
         out.add(
             SubItem(
                 id = item.optInt("id"),
@@ -173,6 +191,7 @@ fun readSubscriptions(): List<SubItem> {
                 count = item.optInt("count"),
                 format = item.optString("format"),
                 importedAt = item.optString("importedAt"),
+                quotaLines = XfCore.quotaLines(quota),
             ),
         )
     }

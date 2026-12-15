@@ -32,6 +32,18 @@ pub struct SubscriptionOutcome {
     pub nodes: Vec<NodeRecord>,
     /// 被跳过的坏节点条数（保留给界面提示，不中断导入）。
     pub skipped: u32,
+    /// 节点列表里的信息条目原文（剩余流量/套餐到期等），订阅列表兜底显示用。
+    pub info: Vec<String>,
+}
+
+/// 订阅流量/到期信息（Android 侧转成 Kotlin 数据类展示）。
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct QuotaRecord {
+    pub upload: i64,
+    pub download: i64,
+    pub total: i64,
+    pub expire_at: i64,
+    pub info: Vec<String>,
 }
 
 /// 生成内核配置的入参。节点按 `proxy_json` 传，和订阅解析的输出格式一致。
@@ -94,6 +106,7 @@ pub fn parse_subscription_text(content: String, source: String) -> SubscriptionO
             error: String::new(),
             format: parsed.format.as_str().to_string(),
             skipped: parsed.errors.len() as u32,
+            info: parsed.quota.info.clone(),
             nodes: parsed
                 .nodes
                 .into_iter()
@@ -113,8 +126,41 @@ pub fn parse_subscription_text(content: String, source: String) -> SubscriptionO
             format: String::new(),
             nodes: Vec::new(),
             skipped: 0,
+            info: Vec::new(),
         },
     }
+}
+
+/// 解析订阅响应头 `subscription-userinfo`（upload/download/total/expire）。
+#[uniffi::export]
+pub fn parse_subscription_userinfo(header: String) -> QuotaRecord {
+    let quota = xf_core::subscription::parse_userinfo_header(&header);
+    QuotaRecord {
+        upload: quota.upload.min(i64::MAX as u64) as i64,
+        download: quota.download.min(i64::MAX as u64) as i64,
+        total: quota.total.min(i64::MAX as u64) as i64,
+        expire_at: quota.expire_at.min(i64::MAX as u64) as i64,
+        info: Vec::new(),
+    }
+}
+
+/// 订阅配额在列表里的展示行：与桌面端共用 `xf_core::format::quota_lines`。
+#[uniffi::export]
+pub fn subscription_quota_lines(
+    upload: i64,
+    download: i64,
+    total: i64,
+    expire_at: i64,
+    info: Vec<String>,
+) -> Vec<String> {
+    let quota = xf_core::subscription::SubscriptionQuota {
+        upload: upload.max(0) as u64,
+        download: download.max(0) as u64,
+        total: total.max(0) as u64,
+        expire_at: expire_at.max(0) as u64,
+        info,
+    };
+    xf_core::format::quota_lines(&quota)
 }
 
 /// 代理清洗结果。`proxy_json` 是清洗后的代理对象；不合法时 `ok=false`。
@@ -314,6 +360,28 @@ mod tests {
         assert!(!bad.ok);
         assert!(bad.error.contains("MATCH,GAME"), "{}", bad.error);
         assert!(bad.rules.is_empty());
+    }
+
+    #[test]
+    fn quota_header_and_lines_are_shared_with_desktop() {
+        let record = parse_subscription_userinfo(
+            "upload=100; download=300; total=1000; expire=1800000000".to_string(),
+        );
+        assert_eq!(record.upload, 100);
+        assert_eq!(record.download, 300);
+        assert_eq!(record.total, 1000);
+        assert_eq!(record.expire_at, 1_800_000_000);
+        let lines =
+            subscription_quota_lines(record.upload, record.download, record.total, 0, Vec::new());
+        assert_eq!(lines, vec!["已用 400 B / 总量 1000 B（剩余 600 B）"]);
+
+        let parsed = parse_subscription_text(
+            "proxies:\n  - name: \"剩余流量：1 GB\"\n    type: ss\n    server: 1.1.1.1\n    port: 443\n    cipher: aes-128-gcm\n    password: p\n  - name: A\n    type: ss\n    server: 2.2.2.2\n    port: 443\n    cipher: aes-128-gcm\n    password: p\n".to_string(),
+            String::new(),
+        );
+        assert!(parsed.ok);
+        assert_eq!(parsed.info, vec!["剩余流量：1 GB"]);
+        assert_eq!(parsed.nodes.len(), 1);
     }
 
     #[test]

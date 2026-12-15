@@ -2371,6 +2371,7 @@ mod tests {
                 format: "clash".to_string(),
                 imported_at: "2026-12-08T00:00:00.000Z".to_string(),
                 nodes,
+                quota: Default::default(),
             }])
             .expect("应能写入订阅");
         Engine::new(store)

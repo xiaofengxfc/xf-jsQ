@@ -3,6 +3,65 @@
 //! 两端（桌面 egui、Android Compose）显示同一批数值，格式化只在这里做一次：
 //! 各自写一份会让"同一份测速数据在两台设备上显示成不同的样子"。
 
+use crate::subscription::SubscriptionQuota;
+
+/// 流量字节数：`968.02 GB` / `12.5 MB` / `0 B`。
+pub fn format_traffic(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    const TB: f64 = GB * 1024.0;
+    let value = bytes as f64;
+    if value >= TB {
+        format!("{:.2} TB", value / TB)
+    } else if value >= GB {
+        format!("{:.2} GB", value / GB)
+    } else if value >= MB {
+        format!("{:.1} MB", value / MB)
+    } else if value >= KB {
+        format!("{:.0} KB", value / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// 订阅配额在列表里的展示行（两端共用同一份文案）。
+///
+/// 流量优先用响应头里的用量/总量；没有就用信息条目原文里的「流量」行兜底。
+/// 到期时间优先用响应头里的 Unix 秒（按本地时区显示），否则用信息条目原文。
+pub fn quota_lines(quota: &SubscriptionQuota) -> Vec<String> {
+    let mut lines = Vec::new();
+    if quota.total > 0 {
+        lines.push(format!(
+            "已用 {} / 总量 {}（剩余 {}）",
+            format_traffic(quota.used()),
+            format_traffic(quota.total),
+            format_traffic(quota.remaining().unwrap_or(0))
+        ));
+    } else if quota.used() > 0 {
+        lines.push(format!("已用 {}", format_traffic(quota.used())));
+    } else if let Some(text) = quota.info.iter().find(|line| line.contains("流量")) {
+        lines.push(text.clone());
+    }
+    if quota.expire_at > 0 {
+        if let Some(stamp) =
+            chrono::DateTime::<chrono::Utc>::from_timestamp(quota.expire_at as i64, 0)
+        {
+            lines.push(format!(
+                "到期 {}",
+                stamp.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M")
+            ));
+        }
+    } else if let Some(text) = quota
+        .info
+        .iter()
+        .find(|line| line.contains("到期") || line.contains("expire") || line.contains("重置"))
+    {
+        lines.push(text.clone());
+    }
+    lines
+}
+
 /// 延迟：`63 ms`。没有样本时是 `--`。
 pub fn format_latency(value: Option<f64>) -> String {
     match value {
@@ -116,6 +175,44 @@ mod tests {
         assert_eq!(accel_uptime(true, 1_000, 9_000), 8_000);
         assert_eq!(total_accel_ms(50_000, false, 1_000, 9_000), 50_000);
         assert_eq!(total_accel_ms(50_000, true, 1_000, 9_000), 58_000);
+    }
+
+    #[test]
+    fn traffic_units_and_quota_lines_cover_header_and_fallback() {
+        assert_eq!(format_traffic(0), "0 B");
+        assert_eq!(format_traffic(1536), "2 KB");
+        assert_eq!(format_traffic(5 * 1024 * 1024), "5.0 MB");
+        assert_eq!(format_traffic(1024 * 1024 * 1024), "1.00 GB");
+
+        let quota = SubscriptionQuota {
+            upload: 100,
+            download: 300,
+            total: 1000,
+            expire_at: 0,
+            info: vec![],
+        };
+        assert_eq!(
+            quota_lines(&quota),
+            vec!["已用 400 B / 总量 1000 B（剩余 600 B）"]
+        );
+
+        let fallback = SubscriptionQuota {
+            info: vec![
+                "剩余流量：968.02 GB".to_string(),
+                "套餐到期：长期有效".to_string(),
+            ],
+            ..SubscriptionQuota::default()
+        };
+        let lines = quota_lines(&fallback);
+        assert_eq!(lines, vec!["剩余流量：968.02 GB", "套餐到期：长期有效"]);
+
+        let dated = SubscriptionQuota {
+            expire_at: 1_800_000_000,
+            ..SubscriptionQuota::default()
+        };
+        let lines = quota_lines(&dated);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].starts_with("到期 20"), "{:?}", lines);
     }
 
     #[test]

@@ -55,6 +55,15 @@ fun isInfoEntry(name: String): Boolean {
         .any { lower.startsWith(it) }
 }
 
+/** 订阅流量与到期信息：响应头数值 + 节点信息条目原文兜底。 */
+data class SubscriptionQuota(
+    val upload: Long = 0L,
+    val download: Long = 0L,
+    val total: Long = 0L,
+    val expireAt: Long = 0L,
+    val info: List<String> = emptyList(),
+)
+
 data class SubscriptionMeta(
     val url: String = "",
     val importedAt: String = "",
@@ -67,7 +76,8 @@ data class SubscriptionResult(
     val errors: List<String>,
     val format: String,
     val source: String,
-    val importedAt: String
+    val importedAt: String,
+    val quota: SubscriptionQuota = SubscriptionQuota()
 )
 
 /** 一条订阅：链接、名称、节点和导入时间。 */
@@ -77,7 +87,8 @@ data class SubscriptionEntry(
     val name: String,
     val nodes: List<ProxyNode>,
     val format: String,
-    val importedAt: String
+    val importedAt: String,
+    val quota: SubscriptionQuota = SubscriptionQuota()
 )
 
 object NodeStore {
@@ -102,6 +113,24 @@ object NodeStore {
         return nodes
     }
 
+    private fun parseQuota(item: JSONObject?, fallbackInfo: List<String>): SubscriptionQuota {
+        val infoArray = item?.optJSONArray("info")
+        val info = ArrayList<String>()
+        if (infoArray != null) {
+            for (index in 0 until infoArray.length()) {
+                val line = infoArray.optString(index).trim()
+                if (line.isNotEmpty()) info.add(line)
+            }
+        }
+        return SubscriptionQuota(
+            upload = item?.optLong("upload", 0L) ?: 0L,
+            download = item?.optLong("download", 0L) ?: 0L,
+            total = item?.optLong("total", 0L) ?: 0L,
+            expireAt = item?.optLong("expireAt", 0L) ?: 0L,
+            info = if (info.isNotEmpty()) info else fallbackInfo
+        )
+    }
+
     /** 读取订阅列表；老版本只存了单个节点的数组，这里迁移成"订阅 1"。 */
     fun loadSubscriptions(context: Context): List<SubscriptionEntry> {
         return try {
@@ -111,14 +140,21 @@ object NodeStore {
                 val out = ArrayList<SubscriptionEntry>(subs.length())
                 for (i in 0 until subs.length()) {
                     val item = subs.getJSONObject(i)
+                    val rawNodes = readNodes(item.optJSONArray("nodes") ?: JSONArray())
+                    // 信息条目不是线路：从节点里拿掉，同时保留原文给订阅列表兜底显示。
+                    val info = rawNodes.filter { isInfoEntry(it.name) }
+                        .map { it.name.trim() }
+                        .distinct()
+                        .take(6)
                     out.add(
                         SubscriptionEntry(
                             id = item.optInt("id", i + 1),
                             url = item.optString("url"),
                             name = item.optString("name", "订阅 " + (i + 1)),
-                            nodes = readNodes(item.optJSONArray("nodes") ?: JSONArray()),
+                            nodes = rawNodes.filter { !isInfoEntry(it.name) },
                             format = item.optString("format"),
-                            importedAt = item.optString("importedAt")
+                            importedAt = item.optString("importedAt"),
+                            quota = parseQuota(item.optJSONObject("quota"), info)
                         )
                     )
                 }
@@ -127,14 +163,20 @@ object NodeStore {
                 val legacy = root.optJSONArray("nodes") ?: return emptyList()
                 if (legacy.length() == 0) return emptyList()
                 val sub = root.optJSONObject("subscription")
+                val rawNodes = readNodes(legacy)
+                val info = rawNodes.filter { isInfoEntry(it.name) }
+                    .map { it.name.trim() }
+                    .distinct()
+                    .take(6)
                 listOf(
                     SubscriptionEntry(
                         id = 1,
                         url = sub?.optString("url") ?: "",
                         name = "订阅 1",
-                        nodes = readNodes(legacy),
+                        nodes = rawNodes.filter { !isInfoEntry(it.name) },
                         format = sub?.optString("format") ?: "",
-                        importedAt = sub?.optString("importedAt") ?: ""
+                        importedAt = sub?.optString("importedAt") ?: "",
+                        quota = SubscriptionQuota(info = info)
                     )
                 )
             }
@@ -166,6 +208,15 @@ object NodeStore {
                     .put("name", entry.name)
                     .put("format", entry.format)
                     .put("importedAt", entry.importedAt)
+                    .put(
+                        "quota",
+                        JSONObject()
+                            .put("upload", entry.quota.upload)
+                            .put("download", entry.quota.download)
+                            .put("total", entry.quota.total)
+                            .put("expireAt", entry.quota.expireAt)
+                            .put("info", JSONArray(entry.quota.info))
+                    )
                     .put("nodes", array)
             )
         }

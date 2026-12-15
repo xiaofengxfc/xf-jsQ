@@ -86,6 +86,52 @@ async fn subscription_fetches_and_parses() {
 }
 
 #[tokio::test]
+async fn subscription_reads_userinfo_header_and_info_entries() {
+    let body = concat!(
+        "proxies:\n",
+        "  - name: \"剩余流量：900 GB\"\n    type: trojan\n    server: 1.1.1.1\n    port: 443\n    password: pass\n    sni: example.com\n",
+        "  - name: \"套餐到期：长期有效\"\n    type: trojan\n    server: 2.2.2.2\n    port: 443\n    password: pass\n    sni: example.com\n",
+        "  - name: \"A\"\n    type: trojan\n    server: 3.3.3.3\n    port: 443\n    password: pass\n    sni: example.com\n",
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").expect("应能绑定 mock 端口");
+    let port = listener.local_addr().expect("本地地址").port();
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut reader = BufReader::new(stream.try_clone().expect("克隆连接"));
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                    break;
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nSubscription-Userinfo: upload=100; download=400; total=100000000000; expire=1800000000\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.write_all(body.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    let subscription = fetch(
+        &format!("http://127.0.0.1:{port}/sub"),
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("应拉取成功");
+    assert_eq!(subscription.nodes.len(), 1);
+    assert_eq!(subscription.nodes[0].name, "A");
+    assert_eq!(subscription.quota.upload, 100);
+    assert_eq!(subscription.quota.download, 400);
+    assert_eq!(subscription.quota.total, 100_000_000_000);
+    assert_eq!(subscription.quota.expire_at, 1_800_000_000);
+    assert_eq!(
+        subscription.quota.info,
+        vec!["剩余流量：900 GB", "套餐到期：长期有效"]
+    );
+}
+
+#[tokio::test]
 async fn subscription_errors_are_readable() {
     let (base, _rx) = start_mock(vec![]);
     let error = fetch(&format!("{base}/missing"), Duration::from_secs(5))

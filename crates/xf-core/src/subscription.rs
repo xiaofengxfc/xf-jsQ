@@ -26,6 +26,93 @@ impl SubscriptionFormat {
     }
 }
 
+/// 订阅流量与到期信息。
+///
+/// 来源有两处：HTTP 响应头 `subscription-userinfo`（准确，含已用/总量/到期），
+/// 以及机场混在节点列表里的信息条目（「剩余流量：968.02 GB」这类原文，作兜底）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SubscriptionQuota {
+    /// 上传字节数（响应头）。
+    pub upload: u64,
+    /// 下载字节数（响应头）。
+    pub download: u64,
+    /// 总流量字节数；0 表示未知。
+    pub total: u64,
+    /// 到期时间 Unix 秒；0 表示未知。
+    pub expire_at: u64,
+    /// 信息条目原文，响应头缺字段时兜底显示。
+    pub info: Vec<String>,
+}
+
+impl SubscriptionQuota {
+    pub fn used(&self) -> u64 {
+        self.upload.saturating_add(self.download)
+    }
+
+    pub fn remaining(&self) -> Option<u64> {
+        (self.total > 0).then(|| self.total.saturating_sub(self.used()))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.upload == 0
+            && self.download == 0
+            && self.total == 0
+            && self.expire_at == 0
+            && self.info.is_empty()
+    }
+}
+
+/// 解析 `subscription-userinfo: upload=1; download=2; total=3; expire=1700000000`。
+///
+/// 键大小写不敏感、未知键忽略；`expire` 若是毫秒（> 1e11）换算成秒
+/// —— 个别机场写成毫秒，不换算会显示成几万年以后。
+pub fn parse_userinfo_header(header: &str) -> SubscriptionQuota {
+    let mut quota = SubscriptionQuota::default();
+    for part in header.split(';') {
+        let Some((key, value)) = part.trim().split_once('=') else {
+            continue;
+        };
+        let key = key.trim().to_ascii_lowercase();
+        let Ok(number) = value.trim().trim_matches('"').parse::<u64>() else {
+            continue;
+        };
+        match key.as_str() {
+            "upload" => quota.upload = number,
+            "download" => quota.download = number,
+            "total" => quota.total = number,
+            "expire" => {
+                quota.expire_at = if number > 100_000_000_000 {
+                    number / 1000
+                } else {
+                    number
+                }
+            }
+            _ => {}
+        }
+    }
+    quota
+}
+
+/// 从节点名里收出信息条目原文：去重、最多 6 条，只留用户能直接看懂的摘要。
+pub fn info_entries(names: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for name in names {
+        let text = name.trim();
+        if text.is_empty() || !is_info_entry(text) {
+            continue;
+        }
+        if seen.insert(text.to_string()) {
+            out.push(text.to_string());
+        }
+        if out.len() >= 6 {
+            break;
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubscriptionError {
     pub line: String,
@@ -39,6 +126,8 @@ pub struct Subscription {
     pub format: SubscriptionFormat,
     pub source: String,
     pub imported_at: String,
+    /// 流量/到期信息：节点里的信息条目原文先收集，响应头（xf-net）拿到后再覆盖数值。
+    pub quota: SubscriptionQuota,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,7 +242,14 @@ pub fn parse_subscription(
     }
 
     // 机场把「剩余流量 / 套餐到期」这类信息写成假节点，它们能测通、还可能比真线路快，
-    // 留着会被测速当成线路、被自动选路挑中。导入时就丢掉，两端共用这一处判定。
+    // 留着会被测速当成线路、被自动选路挑中。导入时就丢掉，两端共用这一处判定；
+    // 丢掉前把原文收进 quota，订阅列表仍能把它们显示给用户。
+    let info = info_entries(
+        &nodes
+            .iter()
+            .map(|node| node.name.clone())
+            .collect::<Vec<_>>(),
+    );
     nodes.retain(|node| !is_info_entry(&node.name));
 
     if nodes.is_empty() {
@@ -203,6 +299,10 @@ pub fn parse_subscription(
         format,
         source: source_url.to_string(),
         imported_at: iso_from_ms(now_ms),
+        quota: SubscriptionQuota {
+            info,
+            ..SubscriptionQuota::default()
+        },
     })
 }
 
@@ -299,4 +399,53 @@ fn split_key_value(line: &str) -> Option<(String, Value)> {
         Value::String(raw.to_string())
     };
     Some((key, parsed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn userinfo_header_parses_and_tolerates_noise() {
+        let quota =
+            parse_userinfo_header(" upload=100; download=200; total=1000; expire=1800000000 ");
+        assert_eq!(quota.upload, 100);
+        assert_eq!(quota.download, 200);
+        assert_eq!(quota.total, 1000);
+        assert_eq!(quota.expire_at, 1_800_000_000);
+        assert_eq!(quota.used(), 300);
+        assert_eq!(quota.remaining(), Some(700));
+        assert!(quota.info.is_empty());
+
+        // 毫秒级 expire 换算成秒；未知键、坏值不影响其它字段
+        let ms = parse_userinfo_header("UPLOAD=1; foo=bar; expire=1800000000000; total=abc");
+        assert_eq!(ms.upload, 1);
+        assert_eq!(ms.expire_at, 1_800_000_000);
+        assert_eq!(ms.total, 0);
+        assert!(parse_userinfo_header("").is_empty());
+    }
+
+    #[test]
+    fn info_entries_are_kept_as_quota_text_and_not_as_nodes() {
+        let text = concat!(
+            "proxies:\n",
+            "  - name: \"剩余流量：968.02 GB\"\n    type: ss\n    server: 1.1.1.1\n    port: 443\n    cipher: aes-128-gcm\n    password: p\n",
+            "  - name: \"套餐到期：2027-01-01\"\n    type: ss\n    server: 2.2.2.2\n    port: 443\n    cipher: aes-128-gcm\n    password: p\n",
+            "  - name: \"香港 01\"\n    type: ss\n    server: 3.3.3.3\n    port: 443\n    cipher: aes-128-gcm\n    password: p\n",
+        );
+        let parsed = parse_subscription(text, "", 0).expect("应解析成功");
+        assert_eq!(parsed.nodes.len(), 1);
+        assert_eq!(parsed.nodes[0].name, "香港 01");
+        assert_eq!(
+            parsed.quota.info,
+            vec!["剩余流量：968.02 GB", "套餐到期：2027-01-01"]
+        );
+
+        let names = vec![
+            "剩余流量：1 GB".to_string(),
+            "剩余流量：1 GB".to_string(),
+            "日本大流量落地".to_string(),
+        ];
+        assert_eq!(info_entries(&names), vec!["剩余流量：1 GB"]);
+    }
 }

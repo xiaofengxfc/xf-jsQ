@@ -6,6 +6,7 @@
 use std::path::{Path, PathBuf};
 use xf_core::protocols::{proxy_from_clash, ProxyNode};
 use xf_core::settings::Settings;
+use xf_core::subscription::SubscriptionQuota;
 
 pub const APP_DIR_NAME: &str = "xf-accelerator";
 pub const DATA_DIR_ENV: &str = "XF_DATA_DIR";
@@ -186,6 +187,7 @@ impl DataStore {
         };
         let mut out = Vec::new();
         for (index, item) in entries_of(&document).into_iter().enumerate() {
+            let mut info_names: Vec<String> = Vec::new();
             let nodes: Vec<ProxyNode> = item
                 .get("nodes")
                 .and_then(|value| value.as_array())
@@ -196,12 +198,25 @@ impl DataStore {
                 .filter_map(|(position, entry)| match entry.get("proxy") {
                     Some(serde_json::Value::Object(proxy)) => {
                         let node = proxy_from_clash(proxy, position);
-                        // 信息条目不算线路：订阅页的节点数要和节点页显示的一致。
-                        (!xf_core::protocols::is_info_entry(&node.name)).then_some(node)
+                        // 信息条目不算线路：订阅页的节点数要和节点页显示的一致；
+                        // 同时把原文留下来，旧订阅没有 quota 字段时仍能显示流量/到期。
+                        if xf_core::protocols::is_info_entry(&node.name) {
+                            info_names.push(node.name.clone());
+                            None
+                        } else {
+                            Some(node)
+                        }
                     }
                     _ => None,
                 })
                 .collect();
+            let mut quota: SubscriptionQuota = item
+                .get("quota")
+                .and_then(|value| serde_json::from_value(value.clone()).ok())
+                .unwrap_or_default();
+            if quota.info.is_empty() {
+                quota.info = xf_core::subscription::info_entries(&info_names);
+            }
             out.push(SubscriptionEntry {
                 id: item
                     .get("id")
@@ -222,6 +237,7 @@ impl DataStore {
                 format: text_of(item.get("format")),
                 imported_at: text_of(item.get("importedAt")),
                 nodes,
+                quota,
             });
         }
         out
@@ -257,6 +273,7 @@ impl DataStore {
                 "importedAt": entry.imported_at,
                 "count": entry.nodes.len(),
                 "nodes": nodes,
+                "quota": &entry.quota,
             }));
         }
         let latest = entries
@@ -347,6 +364,8 @@ pub struct SubscriptionEntry {
     /// ISO 时间字符串，与旧版一致，直接显示即可。
     pub imported_at: String,
     pub nodes: Vec<ProxyNode>,
+    /// 流量/到期信息：响应头数值 + 节点信息条目原文。
+    pub quota: SubscriptionQuota,
 }
 
 fn host_name(url: &str) -> Option<String> {
@@ -441,6 +460,13 @@ mod tests {
             format: "clash".into(),
             imported_at: "2026-12-08T00:00:00.000Z".into(),
             nodes: vec![xf_core::protocols::proxy_from_clash(&proxy, 0)],
+            quota: xf_core::subscription::SubscriptionQuota {
+                upload: 100,
+                download: 200,
+                total: 1000,
+                expire_at: 1_800_000_000,
+                info: vec!["剩余流量：700 B".into()],
+            },
         };
         store
             .save_subscriptions(std::slice::from_ref(&entry))
@@ -454,6 +480,11 @@ mod tests {
         assert_eq!(loaded[0].nodes.len(), 1);
         assert_eq!(loaded[0].nodes[0].name, "香港 01");
         assert_eq!(loaded[0].nodes[0].port, 8388);
+        assert_eq!(loaded[0].quota.upload, 100);
+        assert_eq!(loaded[0].quota.download, 200);
+        assert_eq!(loaded[0].quota.total, 1000);
+        assert_eq!(loaded[0].quota.expire_at, 1_800_000_000);
+        assert_eq!(loaded[0].quota.info, vec!["剩余流量：700 B"]);
 
         let nodes = store.load_nodes();
         assert_eq!(nodes.len(), 1);
@@ -471,7 +502,10 @@ mod tests {
             "subscriptions": [{
                 "id": 1,
                 "url": "https://misub.example.xyz/profiles/jk",
-                "nodes": [{"proxy": {"name": "n1", "type": "ss", "server": "1.1.1.1", "port": 1}}],
+                "nodes": [
+                    {"proxy": {"name": "n1", "type": "ss", "server": "1.1.1.1", "port": 1}},
+                    {"proxy": {"name": "剩余流量：1 GB", "type": "ss", "server": "2.2.2.2", "port": 1}},
+                ],
             }],
         });
         std::fs::write(
@@ -482,6 +516,8 @@ mod tests {
         let loaded = store.load_subscriptions();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].name, "misub.example.xyz");
+        assert_eq!(loaded[0].nodes.len(), 1);
+        assert_eq!(loaded[0].quota.info, vec!["剩余流量：1 GB"]);
         std::fs::remove_dir_all(store.user_dir()).ok();
     }
 

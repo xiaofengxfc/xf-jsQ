@@ -39,6 +39,7 @@ object SubscriptionParser {
             format = outcome.format,
             source = sourceUrl,
             importedAt = isoNowUtc(),
+            quota = SubscriptionQuota(info = outcome.info)
         )
     }
 
@@ -86,9 +87,26 @@ object SubscriptionParser {
                 val connection = open(target, port, token)
                 try {
                     val content = readBody(connection)
-                    return parse(content, target).let {
-                        SubscriptionResult(it.nodes, it.errors, it.format, target, it.importedAt)
+                    // 响应头里的流量/到期最准，响应读完连接就关了，先取出来。
+                    val userinfo = connection.getHeaderField("subscription-userinfo")
+                    val parsed = parse(content, target)
+                    val quota = if (!userinfo.isNullOrBlank()) {
+                        val record = XfCore.parseUserinfo(userinfo)
+                        if (record.upload > 0 || record.download > 0 || record.total > 0 || record.expireAt > 0) {
+                            SubscriptionQuota(
+                                upload = record.upload,
+                                download = record.download,
+                                total = record.total,
+                                expireAt = record.expireAt,
+                                info = parsed.quota.info
+                            )
+                        } else {
+                            parsed.quota
+                        }
+                    } else {
+                        parsed.quota
                     }
+                    return SubscriptionResult(parsed.nodes, parsed.errors, parsed.format, target, parsed.importedAt, quota)
                 } finally {
                     connection.disconnect()
                 }

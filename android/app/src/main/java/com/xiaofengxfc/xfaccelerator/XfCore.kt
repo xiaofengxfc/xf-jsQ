@@ -1,6 +1,7 @@
 package com.xiaofengxfc.xfaccelerator
 
 import uniffi.xf_ffi.CustomRulesOutcome
+import uniffi.xf_ffi.QuotaRecord
 import uniffi.xf_ffi.RuleTestOutcome
 import uniffi.xf_ffi.SubscriptionOutcome
 import uniffi.xf_ffi.buildMihomoConfig
@@ -8,6 +9,8 @@ import uniffi.xf_ffi.coreVersion
 import uniffi.xf_ffi.latencyStats
 import uniffi.xf_ffi.normalizeCustomRules
 import uniffi.xf_ffi.parseSubscriptionText
+import uniffi.xf_ffi.parseSubscriptionUserinfo
+import uniffi.xf_ffi.subscriptionQuotaLines
 import uniffi.xf_ffi.testProxyRule
 
 /**
@@ -36,6 +39,18 @@ object XfCore {
      * 参数直接透传，字段含义见 Rust 侧 `ConfigRequest`。
      */
     fun buildConfig(request: uniffi.xf_ffi.ConfigRequest) = buildMihomoConfig(request)
+
+    /** 解析订阅响应头 subscription-userinfo（upload/download/total/expire）。 */
+    fun parseUserinfo(header: String): QuotaRecord = parseSubscriptionUserinfo(header)
+
+    /** 订阅配额展示行：与桌面端共用 xf_core::format::quota_lines。 */
+    fun quotaLines(quota: SubscriptionQuota): List<String> = subscriptionQuotaLines(
+        quota.upload,
+        quota.download,
+        quota.total,
+        quota.expireAt,
+        quota.info,
+    )
 
     /** 校验并规范自定义规则：空行与注释跳过，第一条不合法的规则返回错误。 */
     fun normalizeRules(lines: List<String>): CustomRulesOutcome = normalizeCustomRules(lines)
