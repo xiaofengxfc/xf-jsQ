@@ -9,8 +9,10 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -133,13 +135,19 @@ fun HomeScreen(state: XfUiState) {
                 Spacer(Modifier.height(4.dp))
                 Hint("点一下模式就会开始代理；已连接时点另一个模式会切换并重建连接。")
                 Spacer(Modifier.height(12.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                // 两张卡按最高的一张拉齐：说明一行两行不同，卡片也不该一高一低。
+                Row(
+                    modifier = Modifier.height(IntrinsicSize.Min),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
                     ModeOption(
                         title = "全局代理",
                         detail = "境外全走节点，国内视频与下载直连",
                         active = connected && scope == "global",
                         enabled = !busy,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight(),
                         onClick = { state.connect("global") },
                     )
                     ModeOption(
@@ -147,7 +155,9 @@ fun HomeScreen(state: XfUiState) {
                         detail = "国内站点直连，其余走节点",
                         active = connected && scope == "rule",
                         enabled = !busy,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight(),
                         onClick = { state.connect("rule") },
                     )
                 }
@@ -248,6 +258,9 @@ private fun ModeOption(
                     style = MaterialTheme.typography.titleMedium,
                     color = if (active) PrimaryDark else TextMain,
                     fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
                 )
                 if (active) {
                     Spacer(Modifier.width(6.dp))

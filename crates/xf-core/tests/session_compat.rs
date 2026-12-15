@@ -3,12 +3,12 @@
 
 use xf_core::latency::BACKUP_TEST_URLS;
 use xf_core::session::{
-    auto_round_plan, core_exit_action, fastest_node, full_test_not_before, health_gap_is_wake,
-    merge_latency, merge_probe_failure, network_busy, pick_recovery_node, pick_switch_target,
-    probe_urls, should_run_full_test, test_order, worth_switching, AutoRound, CoreExitAction,
-    DeadNodes, HealthCounter, NodeLatency, RecoverAction, RecoverReason, RecoveryState,
-    SwitchGuard, SwitchHold, FULL_TEST_FLOOR_MS, NETWORK_BUSY_BYTES_PER_SEC, SWITCH_BACKOFF_MS,
-    SWITCH_CONFIRM_GAP_MS, SWITCH_COOLDOWN_MS,
+    auto_round_plan, core_exit_action, decisive_lead, fastest_node, full_test_not_before,
+    health_gap_is_wake, merge_latency, merge_probe_failure, network_busy, pick_recovery_node,
+    pick_switch_target, probe_urls, should_run_full_test, test_order, worth_switching, AutoRound,
+    CoreExitAction, DeadNodes, HealthCounter, NodeLatency, RecoverAction, RecoverReason,
+    RecoveryState, SwitchGuard, SwitchHold, FULL_TEST_FLOOR_MS, NETWORK_BUSY_BYTES_PER_SEC,
+    SWITCH_BACKOFF_MS, SWITCH_COOLDOWN_MS,
 };
 
 const MINUTE: i64 = 60_000;
@@ -373,25 +373,17 @@ fn a_clearly_faster_line_needs_a_second_round_before_it_steals_the_line() {
     let mut guard = SwitchGuard::default();
     // 第一轮测速发现快得多：先记下来，不换（一轮的输赢常常只是抖动）。
     assert_eq!(
-        guard.decide(Some(("A", Some(200.0))), ("B", 60.0), MINUTE),
+        guard.decide(Some(("A", Some(200.0))), ("B", 60.0), MINUTE, 1),
         Err(SwitchHold::Unconfirmed)
     );
-    // 还没隔开确认间隔（同一轮测速里的首批/补测/收尾）：仍然不算第二轮。
+    // 同一轮测速里的多批选路（首批/补测/收尾）仍是同一个轮次，不算第二轮。
     assert_eq!(
-        guard.decide(
-            Some(("A", Some(200.0))),
-            ("B", 60.0),
-            MINUTE + SWITCH_CONFIRM_GAP_MS - 1
-        ),
+        guard.decide(Some(("A", Some(200.0))), ("B", 60.0), MINUTE + 1, 1),
         Err(SwitchHold::Unconfirmed)
     );
-    // 隔开一轮再确认：这才允许换线。
+    // 换一个探测轮次确认：这才允许换线，不用等固定的时间间隔。
     assert_eq!(
-        guard.decide(
-            Some(("A", Some(200.0))),
-            ("B", 60.0),
-            MINUTE + SWITCH_CONFIRM_GAP_MS
-        ),
+        guard.decide(Some(("A", Some(200.0))), ("B", 60.0), MINUTE + 8_000, 2),
         Ok(())
     );
 }
@@ -403,15 +395,11 @@ fn the_confirmation_survives_the_fastest_line_changing_its_name() {
     // 否则永远凑不满两轮，自动选路一次也不会换到更快的线路上。
     let mut guard = SwitchGuard::default();
     assert_eq!(
-        guard.decide(Some(("A", Some(200.0))), ("B", 62.0), MINUTE),
+        guard.decide(Some(("A", Some(200.0))), ("B", 62.0), MINUTE, 1),
         Err(SwitchHold::Unconfirmed)
     );
     assert_eq!(
-        guard.decide(
-            Some(("A", Some(200.0))),
-            ("C", 60.0),
-            MINUTE + SWITCH_CONFIRM_GAP_MS
-        ),
+        guard.decide(Some(("A", Some(200.0))), ("C", 60.0), MINUTE + 8_000, 2),
         Ok(()),
         "最快的那条换了个名字，但当前线路确实一直输，该换就换"
     );
@@ -421,26 +409,24 @@ fn the_confirmation_survives_the_fastest_line_changing_its_name() {
 fn a_switch_resets_the_confirmation_and_starts_a_cooldown() {
     let mut guard = SwitchGuard::default();
     let start = MINUTE;
-    let confirm_at = start + SWITCH_CONFIRM_GAP_MS;
     assert_eq!(
-        guard.decide(Some(("A", Some(200.0))), ("B", 60.0), start),
+        guard.decide(Some(("A", Some(200.0))), ("B", 60.0), start, 1),
         Err(SwitchHold::Unconfirmed)
     );
+    let confirm_at = start + 8_000;
     assert_eq!(
-        guard.decide(Some(("A", Some(200.0))), ("B", 60.0), confirm_at),
+        guard.decide(Some(("A", Some(200.0))), ("B", 60.0), confirm_at, 2),
         Ok(())
     );
     guard.record_switch(Some("A"), confirm_at);
     // 刚换到 B，又出现一条明显更快的 C：冷却期内不换，先把连接跑稳。
-    let again = confirm_at + 10_000;
     assert_eq!(
-        guard.decide(Some(("B", Some(200.0))), ("C", 60.0), again),
+        guard.decide(Some(("B", Some(200.0))), ("C", 60.0), confirm_at + 1_000, 3),
         Err(SwitchHold::Unconfirmed),
         "换线后候选要重新确认"
     );
-    let later = again + SWITCH_CONFIRM_GAP_MS;
     assert_eq!(
-        guard.decide(Some(("B", Some(200.0))), ("C", 60.0), later),
+        guard.decide(Some(("B", Some(200.0))), ("C", 60.0), confirm_at + 2_000, 4),
         Err(SwitchHold::CoolingDown),
         "冷却期内即便确认了也不换"
     );
@@ -448,7 +434,8 @@ fn a_switch_resets_the_confirmation_and_starts_a_cooldown() {
         guard.decide(
             Some(("B", Some(200.0))),
             ("C", 60.0),
-            confirm_at + SWITCH_COOLDOWN_MS
+            confirm_at + SWITCH_COOLDOWN_MS,
+            5
         ),
         Ok(()),
         "冷却结束后才允许再换"
@@ -461,7 +448,7 @@ fn bouncing_back_to_a_line_we_just_left_needs_a_bigger_gain() {
     guard.record_switch(Some("B"), MINUTE);
     // 当前 100ms、候选 B 75ms：平时（快 25ms、快 25%）够门槛。
     assert_eq!(
-        guard.decide(Some(("A", Some(100.0))), ("B", 75.0), MINUTE + 1000),
+        guard.decide(Some(("A", Some(100.0))), ("B", 75.0), MINUTE + 1000, 1),
         Err(SwitchHold::NotWorth),
         "刚被换走的线路十分钟内回头要 1.5 倍门槛"
     );
@@ -470,7 +457,8 @@ fn bouncing_back_to_a_line_we_just_left_needs_a_bigger_gain() {
         guard.decide(
             Some(("A", Some(100.0))),
             ("B", 75.0),
-            MINUTE + SWITCH_BACKOFF_MS + 1
+            MINUTE + SWITCH_BACKOFF_MS + 1,
+            1
         ),
         Err(SwitchHold::Unconfirmed)
     );
@@ -482,11 +470,11 @@ fn a_dead_current_line_may_be_rescued_without_waiting_for_the_cooldown() {
     guard.record_switch(Some("A"), MINUTE);
     // 刚换到的线路没有测出延迟：这是"救"，不是"优化"，冷却不该把人困在死线路上。
     assert_eq!(
-        guard.decide(Some(("B", None)), ("C", 80.0), MINUTE + 1000),
+        guard.decide(Some(("B", None)), ("C", 80.0), MINUTE + 1000, 1),
         Ok(())
     );
     // 连当前线路是谁都不知道时同样直接采用实测最快的。
-    assert_eq!(guard.decide(None, ("C", 80.0), MINUTE + 1000), Ok(()));
+    assert_eq!(guard.decide(None, ("C", 80.0), MINUTE + 1000, 1), Ok(()));
 }
 
 #[test]
@@ -495,20 +483,25 @@ fn a_new_connection_forgets_the_previous_cooldown() {
     guard.record_switch(Some("A"), MINUTE);
     guard.reset();
     // 新连接：候选照样要重新确认，但不会再被上一条连接的冷却挡住。
-    // 这里故意用 30 秒/75 秒这种"从零起算还没满 90 秒"的时刻验证没有幽灵冷却。
     let first = 30_000;
     assert_eq!(
-        guard.decide(Some(("A", Some(200.0))), ("B", 60.0), first),
+        guard.decide(Some(("A", Some(200.0))), ("B", 60.0), first, 1),
         Err(SwitchHold::Unconfirmed),
         "新连接拿到的是确认计数，没有冷却"
     );
     assert_eq!(
-        guard.decide(
-            Some(("A", Some(200.0))),
-            ("B", 60.0),
-            first + SWITCH_CONFIRM_GAP_MS
-        ),
+        guard.decide(Some(("A", Some(200.0))), ("B", 60.0), first + 8_000, 2),
         Ok(()),
         "确认够了就该切，不能被一次并不存在的冷却拦下"
     );
+}
+
+#[test]
+fn a_decisive_lead_asks_for_an_early_confirmation_probe() {
+    // 200 → 60ms：快 140ms、快 70%，值得马上补一次确认探测。
+    assert!(decisive_lead(Some(200.0), 60.0));
+    // 100 → 75ms：快 25ms、快 25%，够换线门槛但还不够"明显"，按正常轮次确认。
+    assert!(!decisive_lead(Some(100.0), 75.0));
+    // 没有当前线路/没有可用对照时不抢跑。
+    assert!(!decisive_lead(None, 60.0));
 }

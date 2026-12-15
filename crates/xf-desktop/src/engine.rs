@@ -13,9 +13,9 @@ use xf_core::config::{build_config, build_rules, render_yaml, ConfigSettings, Tu
 use xf_core::latency::BACKUP_TEST_URLS;
 use xf_core::protocols::ProxyNode;
 use xf_core::session::{
-    auto_round_plan, core_exit_action, merge_latency, merge_probe_failure, network_busy,
-    pick_switch_target, plan_test_batch, probe_urls, test_order, worth_switching, AutoRound,
-    CoreExitAction, DeadNodes, HealthCounter, NodeLatency, RecoverAction, RecoverReason,
+    auto_round_plan, core_exit_action, decisive_lead, merge_latency, merge_probe_failure,
+    network_busy, pick_switch_target, plan_test_batch, probe_urls, test_order, worth_switching,
+    AutoRound, CoreExitAction, DeadNodes, HealthCounter, NodeLatency, RecoverAction, RecoverReason,
     RecoveryState, SwitchGuard, SwitchHold, NODE_FAILURE_THRESHOLD,
 };
 use xf_core::settings::Settings;
@@ -310,8 +310,12 @@ pub struct Engine {
     /// 未连接时测速用的临时内核：轮次跨好几拍，进程得存在引擎里，不能放在调用栈上。
     temp_core: Option<CoreProcess>,
     /// 自动换线的稳定策略：冷却、连续确认、回头门槛。
-    /// 换线会把正在跑的连接重来一遍，判定统一走它，不在这里各写一套。
+    /// 换线只把新连接交给新线路，判定统一走它，不在这里各写一套。
     switch_guard: SwitchGuard,
+    /// 当前探测轮次：同一轮测速里的多次选路共用一个编号，不能互相当成确认。
+    selection_round: u64,
+    /// 明显更快的候选出现后，提前补一次确认探测的时刻。
+    quick_confirm_at: Option<i64>,
     /// 上一次「暂缓换线」的日志内容：同一原因只记一次，别每分钟刷一行。
     last_switch_hold: Option<String>,
 }
@@ -321,6 +325,10 @@ pub struct Engine {
 /// 采样一次要等 700ms 的窗口，而常驻循环是每秒一拍：不撤退的话，用户在看视频/
 /// 下载的时候每一拍都要先等这 700ms 才轮到心跳和界面，且结果永远是同一个"忙"。
 const AUTO_BUSY_RETREAT_MS: i64 = 30_000;
+
+/// 明显更快的候选第一次出现后，隔这么久补一次确认探测。
+/// 只测当前线路与最优候选，不提高后台全表测速频率。
+const QUICK_CONFIRM_DELAY_MS: i64 = 8_000;
 
 /// 按连接目标算出内核配置参数。
 ///
@@ -553,6 +561,8 @@ impl Engine {
             test_batch_cursor: 0,
             temp_core: None,
             switch_guard: SwitchGuard::default(),
+            selection_round: 0,
+            quick_confirm_at: None,
             last_switch_hold: None,
         };
         engine.push_log(
@@ -936,6 +946,8 @@ impl Engine {
         self.retry_at = 0;
         // 新连接从头算起：上一条连接的换线冷却、候选确认都不该带过来。
         self.switch_guard.reset();
+        self.selection_round = 0;
+        self.quick_confirm_at = None;
         self.last_switch_hold = None;
         self.shared.end_test();
         self.shared.clear_traffic();
@@ -1101,6 +1113,10 @@ impl Engine {
         let total = ordered.len();
         self.shared.begin_test(total);
         self.round = Some(TestRound::new(ordered, quick, intent));
+        // 新的一轮探测：同一个 `selection_round` 里的多次选路只算一次确认，
+        // 上一轮挂起的快速确认探测也被这一轮取代。
+        self.selection_round = self.selection_round.wrapping_add(1);
+        self.quick_confirm_at = None;
         self.last_full_test_at = now_ms();
         // 新一轮真的起来了：上一次「测速起不来」的重试时刻不再需要。
         self.full_test_retry_at = 0;
@@ -1199,7 +1215,7 @@ impl Engine {
                 ),
             );
         }
-        // 后面补测的节点里如果明显更快才换：只快几毫秒不值得把正在跑的连接重置一遍。
+        // 后面补测的节点里如果明显更快才换：只快几毫秒不值得让新连接换出口。
         if round.intent.selects() {
             if let Err(error) = self.pick_after_test(round.intent).await {
                 self.push_log("warn", &format!("自动选路失败: {error}"));
@@ -1425,7 +1441,7 @@ impl Engine {
             return Ok(None);
         };
         // 已经是这条线路就不用再发一次切换指令：每五分钟一轮的后台测速都切一次
-        // 会让内核反复断开正在跑的连接。
+        // 会让新连接反复换出口。
         if Some(name.as_str()) == self.selected.as_deref() {
             if !note.is_empty() {
                 let ms = self.latency_of(&name).unwrap_or(0.0);
@@ -1483,17 +1499,28 @@ impl Engine {
             return self.select_fastest(respect_pin, "自动选路", None).await;
         }
         let now = now_ms();
+        let round = self.selection_round;
         let verdict = self.switch_guard.decide(
             current.as_deref().map(|name| (name, current_score)),
             (&best, best_score),
             now,
+            round,
         );
         if let Err(hold) = verdict {
+            // 明显更快却还在第一轮确认：不等下一轮后台测速，几秒后补一次确认探测。
+            // 同一次信号只挂一次，避免同一轮里的多次选路不停把确认时间往后推。
+            if hold == SwitchHold::Unconfirmed
+                && decisive_lead(current_score, best_score)
+                && self.quick_confirm_at.is_none()
+            {
+                self.quick_confirm_at = Some(now + QUICK_CONFIRM_DELAY_MS);
+            }
             self.log_switch_hold(hold, &best, best_ms);
             return Ok(current);
         }
         self.apply_selection(&best).await?;
         self.switch_guard.record_switch(current.as_deref(), now);
+        self.quick_confirm_at = None;
         self.last_switch_hold = None;
         let from = current.unwrap_or_else(|| "初始".to_string());
         self.push_log(
@@ -1559,6 +1586,7 @@ impl Engine {
         }
         self.selected = Some(name.to_string());
         self.settings.selected_node = name.to_string();
+        self.quick_confirm_at = None;
         let _ = self.store.save_settings(&self.settings);
         self.shared.publish_node(self.selected.as_deref());
         Ok(())
@@ -1757,6 +1785,16 @@ impl Engine {
         if testing {
             return "test";
         }
+        // 明显更快的候选已经等了几秒：马上补一次「当前线路 + 候选」的对照探测。
+        // 只走节点选择接口换线，不重载配置、不碰隧道，已建立的连接继续跑。
+        if self.quick_confirm_at.is_some_and(|at| now >= at) {
+            self.quick_confirm_at = None;
+            self.probe_current().await;
+            if let Err(error) = self.auto_pick_if_worth(true).await {
+                self.push_log("warn", &format!("自动选路失败: {error}"));
+            }
+            return "confirm";
+        }
         let interval_ms = (self.settings.full_test_interval as i64) * 1000;
         let not_before = self
             .connected_at
@@ -1893,6 +1931,9 @@ impl Engine {
             }
         }
         let targets = probe_urls(&self.settings.test_url, &BACKUP_TEST_URLS);
+        // 这一拍就是新一轮探测：确认按轮次计数，提前确认探测也算新的一轮。
+        self.selection_round = self.selection_round.wrapping_add(1);
+        self.quick_confirm_at = None;
         // 探测要能被「停止加速」打断：三条候选最长各要串三个目标，不响应取消的话
         // 断开任务得等信息探完才拿得到引擎锁，用户看到的是"点了停止没反应"。
         let results = measure_batch(
@@ -1988,6 +2029,7 @@ impl Engine {
         self.shared.publish_node(self.selected.as_deref());
         // 救援换线同样是"换线"：冷却与回头门槛从这里重新算，别马上又跳回去。
         self.switch_guard.record_switch(from.as_deref(), now_ms());
+        self.quick_confirm_at = None;
         self.last_switch_hold = None;
         self.push_log("switch", &format!("当前线路不可用，已切换到 {name}"));
         true
@@ -2097,6 +2139,8 @@ impl Engine {
         self.full_test_retry_at = 0;
         self.auto_busy_retreat_at = 0;
         self.switch_guard.reset();
+        self.selection_round = 0;
+        self.quick_confirm_at = None;
         self.last_switch_hold = None;
         self.shared.end_test();
         self.shared.clear_traffic();
@@ -2531,7 +2575,7 @@ mod tests {
         );
     }
 
-    /// 补测之后只快一点点不换线：换一次等于把正在跑的连接重来一遍。
+    /// 补测之后只快一点点不换线：不值得让新连接为几毫秒换一次出口。
     #[tokio::test]
     async fn a_marginally_faster_node_does_not_steal_the_line() {
         let mut engine = engine_with_nodes(&["香港 01", "日本 02"]);
@@ -2589,7 +2633,49 @@ mod tests {
         );
     }
 
-    /// 已经连着时，自动测速发现更快的线路也不能立刻切：换线会把正在跑的连接重来一遍。
+    /// 明显更快的候选出现后要挂一次提前确认；普通领先仍按正常探测节奏走。
+    #[tokio::test]
+    async fn a_decisive_lead_schedules_an_early_confirmation_probe() {
+        let mut engine = engine_with_nodes(&["香港 01", "日本 02"]);
+        engine.latencies = vec![latency("香港 01", 200.0), latency("日本 02", 60.0)];
+        engine.selected = Some("香港 01".to_string());
+        engine.connected = true;
+        engine.selection_round = 1;
+
+        let kept = engine
+            .auto_pick_if_worth(false)
+            .await
+            .expect("第一轮不该真的去切");
+        assert_eq!(kept.as_deref(), Some("香港 01"));
+        let first = engine
+            .quick_confirm_at
+            .expect("明显更快的候选要安排提前确认");
+        // 同一轮里的再次判定不能把确认时刻一直往后推。
+        let kept = engine.auto_pick_if_worth(false).await.expect("同轮判定");
+        assert_eq!(kept.as_deref(), Some("香港 01"));
+        assert_eq!(
+            engine.quick_confirm_at,
+            Some(first),
+            "同一轮多次选路不该重排确认探测"
+        );
+
+        let mut ordinary = engine_with_nodes(&["香港 01", "日本 02"]);
+        ordinary.latencies = vec![latency("香港 01", 100.0), latency("日本 02", 75.0)];
+        ordinary.selected = Some("香港 01".to_string());
+        ordinary.connected = true;
+        ordinary.selection_round = 1;
+        let kept = ordinary
+            .auto_pick_if_worth(false)
+            .await
+            .expect("普通领先只记候选");
+        assert_eq!(kept.as_deref(), Some("香港 01"));
+        assert_eq!(
+            ordinary.quick_confirm_at, None,
+            "普通领先等下一轮自然探测确认，不额外插探测"
+        );
+    }
+
+    /// 已经连着时，自动测速发现更快的线路也不能立刻切：需要两轮确认。
     /// 这里 connected=true 且没有内核客户端——真的去发切换指令就会报「内核未启动」。
     #[tokio::test]
     async fn a_connected_line_waits_for_the_candidate_to_be_confirmed() {

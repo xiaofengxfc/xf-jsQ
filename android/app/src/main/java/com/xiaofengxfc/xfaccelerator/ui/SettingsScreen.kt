@@ -12,12 +12,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -27,6 +26,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.xiaofengxfc.xfaccelerator.UpdateManager
@@ -64,12 +64,10 @@ fun SettingsScreen(state: XfUiState) {
                 Spacer(Modifier.height(4.dp))
                 Hint("粘贴机场订阅链接即可；Clash YAML 与 Base64 节点列表都认。")
                 Spacer(Modifier.height(10.dp))
-                OutlinedTextField(
+                XfTextField(
                     value = url,
                     onValueChange = { url = it },
-                    placeholder = { Text("订阅链接 https://…") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
+                    placeholder = "订阅链接 https://…",
                 )
                 Spacer(Modifier.height(10.dp))
                 Button(
@@ -160,49 +158,54 @@ fun SettingsScreen(state: XfUiState) {
             SectionCard {
                 SectionTitle("选路偏好")
                 Spacer(Modifier.height(12.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text("自动选路", style = MaterialTheme.typography.titleMedium)
-                        Hint("关闭后固定使用当前选择的线路")
-                    }
-                    Switch(checked = autoSelect, onCheckedChange = { autoSelect = it })
-                }
+                SettingSwitchRow(
+                    title = "自动选路",
+                    hint = "关闭后固定使用当前选择的线路",
+                    checked = autoSelect,
+                    onCheckedChange = { autoSelect = it },
+                )
                 Spacer(Modifier.height(12.dp))
-                OutlinedTextField(
+                XfTextField(
                     value = interval,
                     onValueChange = { value -> interval = value.filter { it.isDigit() }.take(4) },
-                    placeholder = { Text("后台探活间隔（秒）") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
+                    label = "后台探活间隔",
+                    suffix = "秒",
+                    placeholder = "60",
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                 )
                 Spacer(Modifier.height(10.dp))
-                OutlinedTextField(
+                XfTextField(
                     value = testUrl,
                     onValueChange = { testUrl = it },
-                    placeholder = { Text("测速地址") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
+                    label = "测速地址",
+                    placeholder = "https://www.gstatic.com/generate_204",
                 )
                 Spacer(Modifier.height(12.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text("严格全局", style = MaterialTheme.typography.titleMedium)
-                        Hint("全局代理下连国内大流量也交给节点；规则代理不受影响")
-                    }
-                    Switch(checked = strictGlobal, onCheckedChange = { strictGlobal = it })
-                }
+                SettingSwitchRow(
+                    title = "严格全局",
+                    hint = "全局代理下连国内大流量也交给节点；规则代理不受影响",
+                    checked = strictGlobal,
+                    onCheckedChange = { strictGlobal = it },
+                )
                 Spacer(Modifier.height(12.dp))
                 Text("自定义规则", style = MaterialTheme.typography.titleMedium)
                 Spacer(Modifier.height(4.dp))
-                Hint("每行一条：类型,值,目标（DIRECT 直连 / GAME 走节点），例如 DOMAIN-SUFFIX,example.com,DIRECT；支持 DOMAIN / DOMAIN-SUFFIX / DOMAIN-KEYWORD / IP-CIDR / IP-CIDR6 / PROCESS-NAME / GEOSITE / GEOIP")
-                Spacer(Modifier.height(6.dp))
-                OutlinedTextField(
+                Hint("每行一条：类型,值,目标（DIRECT 直连 / GAME 走节点）。规则按输入顺序生效。")
+                Spacer(Modifier.height(4.dp))
+                Hint(
+                    "支持 DOMAIN / DOMAIN-SUFFIX / DOMAIN-KEYWORD / IP-CIDR / IP-CIDR6 / " +
+                        "PROCESS-NAME / GEOSITE / GEOIP",
+                    color = TextFaint,
+                )
+                Spacer(Modifier.height(8.dp))
+                XfTextField(
                     value = customRules,
                     onValueChange = { customRules = it },
-                    placeholder = { Text("DOMAIN-SUFFIX,example.com,DIRECT") },
-                    minLines = 3,
+                    placeholder = "DOMAIN-SUFFIX,example.com,DIRECT",
+                    singleLine = false,
+                    minLines = 4,
                     maxLines = 8,
-                    modifier = Modifier.fillMaxWidth(),
+                    monospace = true,
                 )
                 Spacer(Modifier.height(12.dp))
                 Button(
@@ -228,12 +231,10 @@ fun SettingsScreen(state: XfUiState) {
                 Spacer(Modifier.height(4.dp))
                 Hint("按已保存的设置与当前模式判断一个域名/IP 会命中哪条规则（未连接时按全局代理；GeoSite/GeoIP 需内核数据库，只作提示）。")
                 Spacer(Modifier.height(10.dp))
-                OutlinedTextField(
+                XfTextField(
                     value = ruleTestInput,
                     onValueChange = { ruleTestInput = it },
-                    placeholder = { Text("例如 github.com 或 1.1.1.1") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
+                    placeholder = "例如 github.com 或 1.1.1.1",
                 )
                 Spacer(Modifier.height(8.dp))
                 OutlinedButton(

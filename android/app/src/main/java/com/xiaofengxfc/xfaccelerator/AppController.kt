@@ -60,6 +60,9 @@ object AppController {
     /** 选线互斥：测速线程谁先空出来谁选，同一时刻只能有一个在切线路。 */
     private val selectLock = Any()
 
+    /** 探测互斥：后台轻量轮与提前确认探测不能同时跑，别互相覆盖同一批延迟。 */
+    private val probeLock = Any()
+
     /** 测速互斥：静默轮与手动轮不能同时跑（两套线程池会互相覆盖延迟与进度）。 */
     private val testStartLock = Any()
 
@@ -135,6 +138,14 @@ object AppController {
 
     /** 自动换线的稳定策略：连续确认、冷却、回头门槛（见 [SwitchGuard]）。 */
     private val switchGuard = SwitchGuard()
+
+    /** 当前探测轮次：同一轮测速里的多次选路共用一个编号，不能互相当成确认。 */
+    private val selectionRound = java.util.concurrent.atomic.AtomicLong(0)
+
+    /** 明显更快的候选第一次出现后，隔这么久补一次确认探测。 */
+    private val quickConfirmToken = java.util.concurrent.atomic.AtomicLong(0)
+    @Volatile private var quickConfirmPending = false
+    private const val QUICK_CONFIRM_DELAY_MS = 8_000L
 
     /** 上一次「暂缓换线」的日志内容：同一原因只记一次，别每轮刷一行。 */
     @Volatile private var lastSwitchHold: String? = null
@@ -522,6 +533,9 @@ object AppController {
             if (quiet) return statusJson()
             throw IllegalStateException("测速正在进行，请稍后")
         }
+        // 新一轮测速开始：上一轮挂起的快速确认由这几拍探测取代。
+        cancelQuickConfirm()
+        selectionRound.incrementAndGet()
         if (!quiet) setBusy("test")
         lastError = null
         val startedAt = System.currentTimeMillis()
@@ -619,8 +633,22 @@ object AppController {
         }
         // 未连接时也走同一套稳定策略：影子采样每轮都会刷新候选，只比幅度的话
         // 几条相差不多的线路会一分钟换一个偏好（日志里就是来回跳）。
-        val hold = switchGuard.decide(selected, currentScore, best, bestScore, System.currentTimeMillis())
+        val hold = switchGuard.decide(
+            selected,
+            currentScore,
+            best,
+            bestScore,
+            System.currentTimeMillis(),
+            selectionRound.get(),
+        )
         if (hold != null) {
+            // 明显更快却还差一轮确认：不等下一次后台测速，几秒后马上补一次对照探测。
+            if (hold == SwitchGuard.Hold.UNCONFIRMED &&
+                connected &&
+                SwitchGuard.isDecisiveLead(currentScore, bestScore)
+            ) {
+                scheduleQuickConfirm()
+            }
             logSwitchHold(hold, best, bestLatency.avg)
             return
         }
@@ -661,9 +689,10 @@ object AppController {
         }
         selected = name
         prefs.selectedNode = name
-        // 换过线就进入冷却：刚换完立刻又换，等于把连接连着重置两次。
+        // 换过线就进入冷却：刚换完立刻又换，等于连着换两次出口。
         // 用切换前那条线路记冷却（手动点自动选择时状态已被清空，不能拿它当"来源"）。
         switchGuard.recordSwitch(center ?: from, System.currentTimeMillis())
+        cancelQuickConfirm()
         lastSwitchHold = null
         val previous = from ?: "初始"
         val detail = if (previous == name) "继续用 $name" else "$previous → $name"
@@ -691,6 +720,52 @@ object AppController {
         return list.sortedWith(knownFirst)
     }
 
+    private fun cancelQuickConfirm() {
+        quickConfirmToken.incrementAndGet()
+        quickConfirmPending = false
+    }
+
+    /**
+     * 明显更快的候选出现后，几秒后补一次「当前线路 + 候选」的对照探测。
+     * 只探两三条线路，不提高后台全表测速频率；期间若在测速/连接就等它结束。
+     */
+    private fun scheduleQuickConfirm() {
+        synchronized(selectLock) {
+            if (quickConfirmPending) return
+            quickConfirmPending = true
+            val token = quickConfirmToken.incrementAndGet()
+            Thread {
+                try {
+                    Thread.sleep(QUICK_CONFIRM_DELAY_MS)
+                    var waited = 0L
+                    while (token == quickConfirmToken.get() && connected &&
+                        (testing || busy != null) && waited < 60_000L
+                    ) {
+                        Thread.sleep(1_000L)
+                        waited += 1_000L
+                    }
+                    if (token != quickConfirmToken.get() || !connected || testing || busy != null) {
+                        return@Thread
+                    }
+                    var ready = false
+                    synchronized(selectLock) {
+                        if (token == quickConfirmToken.get() && connected && !testing && busy == null) {
+                            // 先清 pending 再探测：这次探测里若又出现新的明显候选，还能再挂下一次。
+                            quickConfirmPending = false
+                            ready = true
+                        }
+                    }
+                    if (ready) probeCurrentNode(fromQuick = true, token = token)
+                } catch (_: InterruptedException) {
+                } finally {
+                    synchronized(selectLock) {
+                        if (token == quickConfirmToken.get()) quickConfirmPending = false
+                    }
+                }
+            }.apply { isDaemon = true; name = "xf-quick-confirm" }.start()
+        }
+    }
+
     /**
      * 轻量轮：当前线路 + 两条最优候选，同一批并发探测。
      *
@@ -698,32 +773,40 @@ object AppController {
      * 延迟，"当前 vs 候选"根本不在同一时刻。三条一起提交，耗时等于最慢的那一条，
      * 结果落在同一个时间点上。当前线路连续探测失败的重建交给心跳。
      */
-    private fun probeCurrentNode() {
-        val candidates = nodes
-        val name = selected?.takeIf { current -> candidates.any { it.name == current } }
-            ?: bestNode(candidates)
-            ?: candidates.firstOrNull()?.name
-            ?: return
-        val results = probeNodes((listOf(name) + candidateNames(2)).distinct())
-        val delay = results[name]
-        if (delay == null) {
-            // 探测失败不改旧数据，下一轮再试。
-            return
-        }
-        latencies[name] = Latency.merge(latencies[name], delay)
-        testedNodes.add(name)
-        lastTestAt = System.currentTimeMillis()
-        for ((other, value) in results) {
-            if (other == name) continue
-            if (value == null) {
-                // 候选一次没测通不改旧数据：连续确认交给整轮测速里的 failStreak 结算。
-                failStreaks[other] = (failStreaks[other] ?: 0) + 1
-            } else {
-                latencies[other] = Latency.merge(latencies[other], value)
-                testedNodes.add(other)
+    private fun probeCurrentNode(fromQuick: Boolean = false, token: Long? = null) {
+        if (!fromQuick) cancelQuickConfirm()
+        synchronized(probeLock) {
+            if (fromQuick && (token == null || token != quickConfirmToken.get() || !connected)) {
+                return
             }
+            val candidates = nodes
+            val name = selected?.takeIf { current -> candidates.any { it.name == current } }
+                ?: bestNode(candidates)
+                ?: candidates.firstOrNull()?.name
+                ?: return
+            // 这一拍是一个新的探测轮次：确认按轮次计数，不受后台测速间隔限制。
+            selectionRound.incrementAndGet()
+            val results = probeNodes((listOf(name) + candidateNames(2)).distinct())
+            val delay = results[name]
+            if (delay == null) {
+                // 探测失败不改旧数据，下一轮再试。
+                return
+            }
+            latencies[name] = Latency.merge(latencies[name], delay)
+            testedNodes.add(name)
+            lastTestAt = System.currentTimeMillis()
+            for ((other, value) in results) {
+                if (other == name) continue
+                if (value == null) {
+                    // 候选一次没测通不改旧数据：连续确认交给整轮测速里的 failStreak 结算。
+                    failStreaks[other] = (failStreaks[other] ?: 0) + 1
+                } else {
+                    latencies[other] = Latency.merge(latencies[other], value)
+                    testedNodes.add(other)
+                }
+            }
+            synchronized(selectLock) { applyAutoSelection() }
         }
-        applyAutoSelection()
     }
 
     /**
@@ -795,8 +878,6 @@ object AppController {
         if (autoLoop?.isAlive == true && autoLoopSeconds == seconds) return
         stopAutoLoop()
         autoLoopSeconds = seconds
-        // 确认门槛跟着间隔走：间隔调到 30 秒时，还要求隔 45 秒才算两轮就永远凑不满。
-        switchGuard.setConfirmGap(seconds * 1000L)
         autoLoop = Thread {
             try {
                 while (!Thread.currentThread().isInterrupted) {
@@ -919,6 +1000,8 @@ object AppController {
             connecting = false
             // 新连接从头算起：上一条连接的换线冷却、候选确认都不该带过来。
             switchGuard.reset()
+            selectionRound.set(0)
+            cancelQuickConfirm()
             lastSwitchHold = null
             prefs.selectedNode = selected ?: ""
             if (selected != null) {
@@ -1094,6 +1177,8 @@ object AppController {
             healthFailures = 0
             nodeFailures = 0
             switchGuard.reset()
+            selectionRound.set(0)
+            cancelQuickConfirm()
             lastSwitchHold = null
             stopHealthLoop()
             unwatchNetwork()
@@ -1194,6 +1279,7 @@ object AppController {
             prefs.selectedNode = next.key
             // 救援换线同样是"换线"：冷却与回头门槛从这里重新算，别马上又跳回去。
             switchGuard.recordSwitch(from, System.currentTimeMillis())
+            cancelQuickConfirm()
             lastSwitchHold = null
             log("当前线路不可用，已切换到 " + next.key + "（" + next.value.avg + "ms）", "switch")
             syncNotificationNode()
@@ -1346,6 +1432,7 @@ object AppController {
             val bestAvg = best?.let { latencies[it]?.avg }
             // 用户手动动作：自动选路的候选从这里重新算。
             switchGuard.noteSelected(null, System.currentTimeMillis())
+            cancelQuickConfirm()
             lastSwitchHold = null
             if (best != null && bestAvg != null) {
                 switchTo(best, bestAvg, note = "已切换为自动选择", from = previous)
@@ -1366,6 +1453,7 @@ object AppController {
             if (connected) MihomoManager.select("GAME", node.name)
             // 用户自己挑的线路：自动选路的冷却与候选都从这里重新算。
             switchGuard.noteSelected(node.name, System.currentTimeMillis())
+            cancelQuickConfirm()
             lastSwitchHold = null
             log("已选择线路: " + node.name)
         }

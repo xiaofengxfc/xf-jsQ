@@ -13,14 +13,20 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -70,6 +76,98 @@ fun Pill(text: String, fg: Color, bg: Color, modifier: Modifier = Modifier) {
             style = MaterialTheme.typography.labelSmall,
             color = fg,
             maxLines = 1,
+        )
+    }
+}
+
+/**
+ * 统一输入框：12dp 圆角、浅灰描边、主色聚焦；标签常驻，值填上后仍看得出这一栏是什么。
+ * 规则这类结构化文本用等宽字体，和界面其他单行输入框区分开。
+ */
+@Composable
+fun XfTextField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    modifier: Modifier = Modifier,
+    placeholder: String = "",
+    label: String? = null,
+    suffix: String? = null,
+    singleLine: Boolean = true,
+    minLines: Int = 1,
+    maxLines: Int = if (singleLine) 1 else 8,
+    keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
+    monospace: Boolean = false,
+) {
+    val textStyle = MaterialTheme.typography.bodyMedium.let {
+        if (monospace) it.copy(fontFamily = FontFamily.Monospace) else it
+    }
+    OutlinedTextField(
+        value = value,
+        onValueChange = onValueChange,
+        modifier = modifier.fillMaxWidth(),
+        textStyle = textStyle,
+        label = label?.let { { Text(it) } },
+        placeholder = if (placeholder.isEmpty()) {
+            null
+        } else {
+            { Text(placeholder, style = textStyle, color = TextFaint) }
+        },
+        suffix = suffix?.let { { Text(it, color = TextMuted) } },
+        singleLine = singleLine,
+        minLines = if (singleLine) 1 else minLines,
+        maxLines = if (singleLine) 1 else maxLines,
+        keyboardOptions = keyboardOptions,
+        shape = RoundedCornerShape(12.dp),
+        colors = OutlinedTextFieldDefaults.colors(
+            focusedBorderColor = Primary,
+            unfocusedBorderColor = Border,
+            disabledBorderColor = Border,
+            focusedContainerColor = Surface,
+            unfocusedContainerColor = Surface,
+            cursorColor = Primary,
+            focusedLabelColor = PrimaryDark,
+            unfocusedLabelColor = TextMuted,
+        ),
+    )
+}
+
+/** 带开关的设置行：标题与说明靠左、开关固定靠右，说明换行时不挤动开关。 */
+@Composable
+fun SettingSwitchRow(
+    title: String,
+    hint: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium,
+                color = TextMain,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Hint(hint)
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = Color.White,
+                checkedTrackColor = Primary,
+                checkedBorderColor = Primary,
+                uncheckedThumbColor = Color.White,
+                uncheckedTrackColor = Color(0xFFD3DBE7),
+                uncheckedBorderColor = Color(0xFFB8C4D6),
+            ),
         )
     }
 }

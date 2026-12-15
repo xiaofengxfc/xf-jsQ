@@ -499,15 +499,16 @@ pub fn pick_switch_target(
 }
 
 /// 自动选路的换线门槛：新线路要比当前快 20% 且至少快 20ms 才值得换。
-/// 只快一点点就换线没有意义——换一次等于把当前连接全部重来。
+/// 只快一点点就换线没有意义——新开的连接还是会换到另一条出口。
 pub const SWITCH_MIN_GAIN_MS: f64 = 20.0;
 pub const SWITCH_MIN_GAIN_RATIO: f64 = 0.2;
+/// 明显领先的门槛：超过这个幅度就不等下一轮自然测速，马上补一次确认探测。
+/// 仍然要两次探测都成立才换，避免一次抖动把线路切走。
+pub const SWITCH_DECISIVE_GAIN_MS: f64 = 50.0;
+pub const SWITCH_DECISIVE_GAIN_RATIO: f64 = 0.45;
 /// 两次自动换线之间的最小间隔：刚换过又换（尤其是噪声驱动的来回跳）比不换更糟。
-pub const SWITCH_COOLDOWN_MS: i64 = 90_000;
-/// 同一个候选线路两次确认之间至少隔这么久。一轮测速里首批选路、补测重选、轮次结束
-/// 都会调一次选路；不拉开间隔的话，同一次抖动会被当成"连续两轮确认"。
-pub const SWITCH_CONFIRM_GAP_MS: i64 = 45_000;
-/// "当前线路被明显更快的线路压过"要确认的轮数：单轮测速的偶发抢先不算数。
+pub const SWITCH_COOLDOWN_MS: i64 = 30_000;
+/// "当前线路被明显更快的线路压过"要确认的轮数。
 pub const SWITCH_CONFIRM_ROUNDS: u32 = 2;
 /// 刚被换走的线路在这段时间内回头要更难：A→B→A 来回跳，每次都是一次重连。
 pub const SWITCH_BACKOFF_MS: i64 = 600_000;
@@ -539,13 +540,18 @@ impl SwitchHold {
 struct SwitchCandidate {
     name: String,
     rounds: u32,
-    last_at: i64,
+    last_round: u64,
 }
 
 /// 自动换线的稳定策略：领先门槛、连续确认、换线冷却、回头门槛。
 ///
 /// 这些都是"该不该切"的判定，和具体内核/IO 无关，放在这里两端（桌面、Android）
-/// 能照着同一套规则实现。换线会把正在跑的连接重来一遍，宁可晚一轮也不能抖。
+/// 能照着同一套规则实现。换线只影响之后新建的连接，不该为了几毫秒反复跳；
+/// 但也别让明显更快的线路等太久。
+///
+/// 确认按“探测轮次”计数，而不是按时间间隔猜：同一轮测速里首批选路、补测和收尾
+/// 可能多次调用判定，传入同一个 `round` 就只算一轮。调用方补一次确认探测时换一个
+/// `round`，两轮确认就能很快完成，不再被后台测速间隔卡住。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SwitchGuard {
     last_switch_at: i64,
@@ -581,7 +587,7 @@ impl SwitchGuard {
         self.prune(now);
     }
 
-    /// 值不值得从 `current` 换到 `best`。
+    /// 值不值得从 `current` 换到 `best`；`round` 是这一次探测的轮次编号。
     ///
     /// `current` 是当前线路与它实测到的平均延迟。当前线路没有可用数据时，
     /// 换线属于"救"而不是"优化"，不受冷却与确认限制（不然死线路上会一直等着）。
@@ -590,6 +596,7 @@ impl SwitchGuard {
         current: Option<(&str, Option<f64>)>,
         best: (&str, f64),
         now: i64,
+        round: u64,
     ) -> Result<(), SwitchHold> {
         let Some((current_name, current_avg)) = current else {
             // 还没有当前线路：直接采用实测最快的一条。
@@ -618,7 +625,7 @@ impl SwitchGuard {
             self.candidate = None;
             return Err(SwitchHold::NotWorth);
         }
-        if self.candidate_rounds(best.0, now) < SWITCH_CONFIRM_ROUNDS {
+        if self.candidate_rounds(best.0, round) < SWITCH_CONFIRM_ROUNDS {
             return Err(SwitchHold::Unconfirmed);
         }
         if self.last_switch_at > 0 && now - self.last_switch_at < SWITCH_COOLDOWN_MS {
@@ -627,19 +634,20 @@ impl SwitchGuard {
         Ok(())
     }
 
-    /// 记一轮"当前线路被明显更快的线路压过"，返回已经连续确认了多少轮。
+    /// 记一轮"当前线路被明显更快的线路压过"，返回已经确认了多少轮。
     ///
     /// 确认的是"当前线路确实该换"，不是"某一个节点名连续赢两轮"。两条只差几毫秒的
     /// 候选每隔一轮轮流当第一时，按名字清零等于永远凑不满两轮——用户看到的是
     /// 「明明有快一倍的节点，自动选路一次也没换过去」。换线目标始终是当轮最快的那条，
     /// 所以候选改名不影响这条证据；防止来回横跳仍然靠冷却与回头门槛。
-    fn candidate_rounds(&mut self, name: &str, now: i64) -> u32 {
+    ///
+    /// 同一轮里多次判定（首批、补测、收尾）用同一个 `round`，不会重复计数。
+    fn candidate_rounds(&mut self, name: &str, round: u64) -> u32 {
         match &mut self.candidate {
             Some(candidate) => {
-                // 同一次测速里的多次选路（首批、补测、轮次结束）不算两轮。
-                if now - candidate.last_at >= SWITCH_CONFIRM_GAP_MS {
+                if candidate.last_round != round {
                     candidate.rounds += 1;
-                    candidate.last_at = now;
+                    candidate.last_round = round;
                 }
                 candidate.name = name.to_string();
                 candidate.rounds
@@ -648,7 +656,7 @@ impl SwitchGuard {
                 self.candidate = Some(SwitchCandidate {
                     name: name.to_string(),
                     rounds: 1,
-                    last_at: now,
+                    last_round: round,
                 });
                 1
             }
@@ -666,10 +674,20 @@ impl SwitchGuard {
     }
 }
 
+/// 新线路是否已经明显快过当前线路：这种候选值得马上补一次确认探测，
+/// 不必等下一轮后台测速。判定仍按综合分（与 `fastest_node` 排序口径一致）。
+pub fn decisive_lead(current: Option<f64>, best: f64) -> bool {
+    let Some(current) = current else {
+        return false;
+    };
+    let gain = current - best;
+    gain >= SWITCH_DECISIVE_GAIN_MS && gain >= current * SWITCH_DECISIVE_GAIN_RATIO
+}
+
 /// 测速补测完了以后，值不值得换到这条更快的线路上。
 ///
 /// 一批一批测速时，"首批最快"和"全表最快"常常只差几毫秒：那种情况下换线
-/// 只会把正在跑的连接重置一遍，用户看到的是"刚连上又断"。
+/// 只会让新开的连接换到另一条出口，用户看到的是"刚连上又断"。
 pub fn worth_switching(current: Option<f64>, best: f64) -> bool {
     let Some(current) = current else {
         return true;
