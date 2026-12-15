@@ -4764,6 +4764,7 @@ version = "0.8.9"
 dependencies = [
  "eframe",
  "png 0.18.1",
+ "raw-window-handle 0.6.2",
  "serde_json",
  "tokio",
  "tray-icon",

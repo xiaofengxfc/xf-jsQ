@@ -15,3 +15,4 @@ pub mod processes;
 pub mod proxy;
 pub mod screen;
 pub mod single_instance;
+pub mod window;

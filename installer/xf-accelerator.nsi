@@ -42,8 +42,9 @@ SetCompressor /SOLID lzma
 !define MUI_UNICON "${ROOT}\build\icon.ico"
 ; 安装完直接给一个「启动 XF Accelerator」的勾选项：以前装完什么提示都没有，
 ; 用户只能自己去桌面找快捷方式。
-!define MUI_FINISHPAGE_RUN "$INSTDIR\${APP_EXE}"
+!define MUI_FINISHPAGE_RUN
 !define MUI_FINISHPAGE_RUN_TEXT "启动 ${APP_NAME}"
+!define MUI_FINISHPAGE_RUN_FUNCTION "LaunchApp"
 
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
@@ -140,6 +141,14 @@ Section "Uninstall"
   ; 想清干净就用「静默卸载」加 /CLEANDATA：
   ;   uninstall.exe /S /CLEANDATA
 SectionEnd
+
+; 用 ShellExecute 而不是 Exec（CreateProcess）启动主程序：
+; 用户给 exe 勾了「以管理员身份运行」兼容性标记、或程序清单要求提权时，
+; CreateProcess 会直接失败（错误 740），安装完成点「启动」什么都不会打开；
+; ShellExecute 会走系统的 UAC 提权流程。
+Function LaunchApp
+  ExecShell "open" "$INSTDIR\${APP_EXE}"
+FunctionEnd
 
 Function .onInit
   ${GetParameters} $R0

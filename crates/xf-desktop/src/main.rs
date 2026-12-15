@@ -301,6 +301,17 @@ async fn main() {
     run_headless(options).await;
 }
 
+fn main_window_handle(context: &eframe::CreationContext<'_>) -> isize {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let Ok(handle) = context.window_handle() else {
+        return 0;
+    };
+    match handle.as_raw() {
+        RawWindowHandle::Win32(win) => win.hwnd.get(),
+        _ => 0,
+    }
+}
+
 fn run_ui(options: Options) {
     // 两个实例会抢同一组本地端口，表现是"连上了却打不开网页"。
     // 自检截图只是渲染，不建连，所以不受单实例限制——否则本机开着客户端就没法截图。
@@ -345,10 +356,13 @@ fn run_ui(options: Options) {
     let shared = engine.shared.clone();
     let engine = Arc::new(tokio::sync::Mutex::new(engine));
     // 托盘必须在主线程（winit 的消息循环）上创建。
-    let tray = if options.capture.is_some() {
-        None
+    let (tray, tray_commands) = if options.capture.is_some() {
+        (None, None)
     } else {
-        tray::Tray::new()
+        match tray::Tray::new() {
+            Some((tray, receiver)) => (Some(tray), Some(receiver)),
+            None => (None, None),
+        }
     };
     if options.capture.is_none() && tray.is_none() {
         eprintln!("托盘创建失败，窗口关闭将直接退出");
@@ -392,6 +406,18 @@ fn run_ui(options: Options) {
         "XF Accelerator",
         native_options,
         Box::new(move |context| {
+            // 托盘命令走独立线程：窗口收进托盘后界面帧会停，但菜单仍要能用。
+            let tray_host = tray_commands.map(|receiver| {
+                let host = tray::TrayHost::new(
+                    engine.clone(),
+                    runtime.clone(),
+                    shared.clone(),
+                    ui_store.clone(),
+                    context.egui_ctx.clone(),
+                    main_window_handle(context),
+                );
+                (host, receiver)
+            });
             let mut app = ui::XfApp::new(
                 engine,
                 runtime,
@@ -403,6 +429,9 @@ fn run_ui(options: Options) {
             app.install_fonts(&context.egui_ctx);
             if let Some(dir) = capture_dir.clone() {
                 app.start_capture(dir);
+            }
+            if let Some((host, receiver)) = tray_host {
+                host.spawn(receiver);
             }
             Box::new(app) as Box<dyn eframe::App>
         }),
