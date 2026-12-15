@@ -219,6 +219,70 @@ pub fn build_mihomo_config(request: ConfigRequest) -> ConfigOutcome {
     }
 }
 
+/// 自定义规则校验结果：`rules` 是规范化后的规则（空行与注释已去掉、去重、类型与大写目标已统一）。
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct CustomRulesOutcome {
+    pub ok: bool,
+    pub error: String,
+    pub rules: Vec<String>,
+}
+
+/// 校验并规范一组自定义规则。第一条不合法的规则就返回错误，界面直接展示给用户。
+#[uniffi::export]
+pub fn normalize_custom_rules(raw: Vec<String>) -> CustomRulesOutcome {
+    match xf_core::config::normalize_custom_rules(&raw) {
+        Ok(rules) => CustomRulesOutcome {
+            ok: true,
+            error: String::new(),
+            rules,
+        },
+        Err(error) => CustomRulesOutcome {
+            ok: false,
+            error,
+            rules: Vec::new(),
+        },
+    }
+}
+
+/// 规则测试结果：按与内核配置相同的规则表离线判定一条输入。
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct RuleTestOutcome {
+    pub ok: bool,
+    pub error: String,
+    pub rules_count: u32,
+    pub result: String,
+}
+
+/// 按当前模式与参数生成规则表，离线判定一个域名/IP 的走向。
+#[uniffi::export]
+pub fn test_proxy_rule(
+    input: String,
+    rule_mode: bool,
+    strict_global: bool,
+    custom_rules: Vec<String>,
+    geoip_available: bool,
+    geosite_available: bool,
+) -> RuleTestOutcome {
+    let settings = xf_core::config::ConfigSettings {
+        split_china: rule_mode,
+        strict_global: !rule_mode && strict_global,
+        custom_rules,
+        platform: xf_core::config::PlatformOptions {
+            geoip_available,
+            geosite_available,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let rules = xf_core::config::build_rules(&settings);
+    RuleTestOutcome {
+        ok: true,
+        error: String::new(),
+        rules_count: rules.len() as u32,
+        result: xf_core::config::explain_rule(&rules, &input),
+    }
+}
+
 /// 一组延迟样本 → 综合分。规则与桌面端同源，改一处两端一起变。
 #[uniffi::export]
 pub fn latency_stats(values: Vec<u32>, failures: u32, samples: u32) -> LatencyStat {
@@ -228,5 +292,63 @@ pub fn latency_stats(values: Vec<u32>, failures: u32, samples: u32) -> LatencySt
         jitter: stats.jitter,
         loss: stats.loss,
         score: stats.score,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_rules_are_validated_and_normalized() {
+        let raw = vec![
+            "  domain-suffix , example.com , direct  ".to_string(),
+            "# 注释".to_string(),
+            String::new(),
+        ];
+        let ok = normalize_custom_rules(raw);
+        assert!(ok.ok, "{}", ok.error);
+        assert_eq!(ok.rules, vec!["DOMAIN-SUFFIX,example.com,DIRECT"]);
+
+        let bad = normalize_custom_rules(vec!["MATCH,GAME".to_string()]);
+        assert!(!bad.ok);
+        assert!(bad.error.contains("MATCH,GAME"), "{}", bad.error);
+        assert!(bad.rules.is_empty());
+    }
+
+    #[test]
+    fn rule_test_follows_mode_and_custom_rules() {
+        let rule = test_proxy_rule(
+            "www.example.cn".to_string(),
+            true,
+            false,
+            Vec::new(),
+            false,
+            false,
+        );
+        assert!(rule.ok);
+        assert!(rule.rules_count > 10);
+        assert!(rule.result.contains("DOMAIN-SUFFIX,cn,DIRECT"));
+
+        let custom = test_proxy_rule(
+            "intranet.test".to_string(),
+            false,
+            false,
+            vec!["DOMAIN,intranet.test,DIRECT".to_string()],
+            false,
+            false,
+        );
+        assert!(custom.result.contains("DOMAIN,intranet.test,DIRECT"));
+        assert!(custom.result.contains("直连"));
+
+        let strict = test_proxy_rule(
+            "www.bilibili.com".to_string(),
+            false,
+            true,
+            Vec::new(),
+            false,
+            false,
+        );
+        assert!(strict.result.contains("MATCH,GAME"), "{}", strict.result);
     }
 }

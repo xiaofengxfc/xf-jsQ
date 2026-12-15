@@ -11,7 +11,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import com.xiaofengxfc.xfaccelerator.AppController
+import com.xiaofengxfc.xfaccelerator.MihomoConfig
 import com.xiaofengxfc.xfaccelerator.MihomoVpnService
+import com.xiaofengxfc.xfaccelerator.XfCore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -189,6 +191,9 @@ class XfUiState(
     var message by mutableStateOf<String?>(null)
         private set
     var busyLabel by mutableStateOf<String?>(null)
+        private set
+    /** 规则测试结果：按已保存的设置离线判定，不建连也能用。 */
+    var ruleTestResult by mutableStateOf<String?>(null)
         private set
 
     /// 上下行速率（字节/秒）：用两次轮询的累计字节差算，和电脑端首页同一个口径。
@@ -445,16 +450,65 @@ class XfUiState(
         customRules: String = "",
     ) {
         scope.launch {
+            // 规则先过核心校验：不合法的那一行直接报错，不能静默丢掉让用户以为生效了。
+            val checked = runCatching {
+                withContext(Dispatchers.IO) { XfCore.normalizeRules(customRules.lines()) }
+            }.getOrNull()
+            if (checked == null) {
+                message = "保存失败：规则校验不可用"
+                return@launch
+            }
+            if (!checked.ok) {
+                message = checked.error
+                return@launch
+            }
             val patch = JSONObject()
                 .put("autoSelect", autoSelect)
                 .put("autoInterval", interval)
                 .put("testUrl", testUrl.trim())
                 .put("strictGlobal", strictGlobal)
-                .put("customRules", customRules.trim())
+                .put("customRules", checked.rules.joinToString("\n"))
             runCatching { withContext(Dispatchers.IO) { AppController.updateSettings(patch) } }
                 .onFailure { message = "保存失败：${it.message}" }
                 .onSuccess { message = "设置已保存" }
             refreshSnapshot()
+        }
+    }
+
+    /** 规则测试：按当前已保存的设置与模式，离线判断一个域名/IP 的走向。 */
+    fun testRule(input: String, ruleMode: Boolean) {
+        val target = input.trim()
+        if (target.isEmpty()) {
+            ruleTestResult = "请输入域名或 IP"
+            return
+        }
+        val current = snapshot
+        val strictGlobal = current?.strictGlobal ?: false
+        val savedRules = current?.customRules.orEmpty().lines()
+        scope.launch {
+            val outcome = runCatching {
+                withContext(Dispatchers.IO) {
+                    XfCore.testRule(
+                        input = target,
+                        ruleMode = ruleMode,
+                        strictGlobal = strictGlobal,
+                        customRules = savedRules,
+                        geoipAvailable = MihomoConfig.geoipReady(),
+                        geositeAvailable = MihomoConfig.geositeReady(),
+                    )
+                }
+            }
+            ruleTestResult = outcome.fold(
+                onSuccess = { result ->
+                    if (!result.ok) {
+                        result.error
+                    } else {
+                        val mode = if (ruleMode) "规则代理" else "全局代理"
+                        "按当前${mode}规则（${result.rulesCount} 条）：${result.result}"
+                    }
+                },
+                onFailure = { "规则测试失败：${it.message}" },
+            )
         }
     }
 

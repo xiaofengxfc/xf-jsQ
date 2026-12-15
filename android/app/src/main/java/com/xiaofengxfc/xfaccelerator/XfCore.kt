@@ -1,10 +1,14 @@
 package com.xiaofengxfc.xfaccelerator
 
+import uniffi.xf_ffi.CustomRulesOutcome
+import uniffi.xf_ffi.RuleTestOutcome
 import uniffi.xf_ffi.SubscriptionOutcome
 import uniffi.xf_ffi.buildMihomoConfig
 import uniffi.xf_ffi.coreVersion
 import uniffi.xf_ffi.latencyStats
+import uniffi.xf_ffi.normalizeCustomRules
 import uniffi.xf_ffi.parseSubscriptionText
+import uniffi.xf_ffi.testProxyRule
 
 /**
  * Rust 核心的 Kotlin 入口。
@@ -32,6 +36,26 @@ object XfCore {
      * 参数直接透传，字段含义见 Rust 侧 `ConfigRequest`。
      */
     fun buildConfig(request: uniffi.xf_ffi.ConfigRequest) = buildMihomoConfig(request)
+
+    /** 校验并规范自定义规则：空行与注释跳过，第一条不合法的规则返回错误。 */
+    fun normalizeRules(lines: List<String>): CustomRulesOutcome = normalizeCustomRules(lines)
+
+    /** 规则测试：与内核配置同一套规则表，离线判断一个域名/IP 的走向。 */
+    fun testRule(
+        input: String,
+        ruleMode: Boolean,
+        strictGlobal: Boolean,
+        customRules: List<String>,
+        geoipAvailable: Boolean,
+        geositeAvailable: Boolean,
+    ): RuleTestOutcome = testProxyRule(
+        input,
+        ruleMode,
+        strictGlobal,
+        customRules,
+        geoipAvailable,
+        geositeAvailable,
+    )
 
     /**
      * 节点代理对象：Rust 侧的 JSON 文本 → 纯 Kotlin 集合。

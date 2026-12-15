@@ -40,6 +40,7 @@ fun SettingsScreen(state: XfUiState) {
     var testUrl by remember(snapshot?.testUrl) { mutableStateOf(snapshot?.testUrl.orEmpty()) }
     var strictGlobal by remember(snapshot?.strictGlobal) { mutableStateOf(snapshot?.strictGlobal ?: false) }
     var customRules by remember(snapshot?.customRules) { mutableStateOf(snapshot?.customRules.orEmpty()) }
+    var ruleTestInput by remember { mutableStateOf("") }
 
     LaunchedEffect(Unit) { state.refreshSubscriptions() }
 
@@ -185,7 +186,7 @@ fun SettingsScreen(state: XfUiState) {
                 Spacer(Modifier.height(12.dp))
                 Text("自定义规则", style = MaterialTheme.typography.titleMedium)
                 Spacer(Modifier.height(4.dp))
-                Hint("每行一条：类型,值,目标（DIRECT 直连 / GAME 走节点），例如 DOMAIN-SUFFIX,example.com,DIRECT")
+                Hint("每行一条：类型,值,目标（DIRECT 直连 / GAME 走节点），例如 DOMAIN-SUFFIX,example.com,DIRECT；支持 DOMAIN / DOMAIN-SUFFIX / DOMAIN-KEYWORD / IP-CIDR / IP-CIDR6 / PROCESS-NAME / GEOSITE / GEOIP")
                 Spacer(Modifier.height(6.dp))
                 OutlinedTextField(
                     value = customRules,
@@ -209,6 +210,37 @@ fun SettingsScreen(state: XfUiState) {
                     },
                     shape = RoundedCornerShape(12.dp),
                 ) { Text("保存") }
+            }
+        }
+
+        // ---------------------------------------------------------- 规则测试
+        item {
+            SectionCard {
+                SectionTitle("规则测试")
+                Spacer(Modifier.height(4.dp))
+                Hint("按已保存的设置与当前模式判断一个域名/IP 会命中哪条规则（未连接时按全局代理；GeoSite/GeoIP 需内核数据库，只作提示）。")
+                Spacer(Modifier.height(10.dp))
+                OutlinedTextField(
+                    value = ruleTestInput,
+                    onValueChange = { ruleTestInput = it },
+                    placeholder = { Text("例如 github.com 或 1.1.1.1") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = { state.testRule(ruleTestInput, snapshot?.scope == "rule") },
+                    enabled = ruleTestInput.isNotBlank(),
+                    shape = RoundedCornerShape(10.dp),
+                ) { Text("测试") }
+                state.ruleTestResult?.let { result ->
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        result,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextMain,
+                    )
+                }
             }
         }
 
