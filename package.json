@@ -5,87 +5,19 @@
   "type": "module",
   "description": "基于 mihomo 内核的节点代理客户端：全局/规则代理、订阅导入、自动测速选优",
   "author": "xiaofengxfc",
-  "main": "electron/main.mjs",
   "scripts": {
-    "start": "node src/index.js",
-    "start:electron": "electron .",
-    "test": "node --test test/*.test.js",
+    "test": "cargo test --workspace",
     "test:android": "node scripts/test-android.mjs",
     "check": "node scripts/check-code.mjs",
     "verify": "npm run check && npm test",
     "fetch-core": "node scripts/fetch-core.js",
     "fetch-geoip": "node scripts/fetch-geoip.mjs",
     "fetch-geosite": "node scripts/fetch-geosite.mjs",
-    "dist:win": "electron-builder --win nsis",
-    "dist:dir": "electron-builder --win dir",
     "fetch-android-core": "node scripts/fetch-android-core.mjs",
-    "build:catalog": "node scripts/build-catalog.mjs",
-    "dist:android": "node scripts/build-android.mjs",
-    "dist:all": "npm run dist:win && npm run dist:android"
-  },
-  "build": {
-    "appId": "com.xiaofengxfc.xfaccelerator",
-    "productName": "XF Accelerator",
-    "copyright": "Copyright © 2026 xiaofengxfc",
-    "directories": {
-      "output": "dist",
-      "buildResources": "build"
-    },
-    "asar": false,
-    "files": [
-      "electron/**/*",
-      "src/**/*",
-      "shared/**/*",
-      "public/**/*",
-      "package.json"
-    ],
-    "extraResources": [
-      {
-        "from": "core",
-        "to": "core",
-        "filter": [
-          "mihomo.exe",
-          "wintun.dll"
-        ]
-      }
-    ],
-    "win": {
-      "target": [
-        {
-          "target": "nsis",
-          "arch": [
-            "x64"
-          ]
-        }
-      ],
-      "icon": "build/icon.ico"
-    },
-    "nsis": {
-      "oneClick": true,
-      "perMachine": false,
-      "allowElevation": true,
-      "runAfterFinish": true,
-      "createDesktopShortcut": "always",
-      "createStartMenuShortcut": true,
-      "artifactName": "XF-Accelerator-Setup-${version}.${ext}"
-    },
-    "publish": [
-      {
-        "provider": "github",
-        "owner": "xiaofengxfc",
-        "repo": "xf-jsQ"
-      }
-    ]
-  },
-  "dependencies": {
-    "electron-updater": "^6.8.11",
-    "yaml": "^2.9.1"
+    "build-android-ffi": "node scripts/build-android-ffi.mjs",
+    "dist:android": "node scripts/build-android.mjs"
   },
   "engines": {
     "node": ">=20"
-  },
-  "devDependencies": {
-    "electron": "^45.5.0",
-    "electron-builder": "^26.18.0"
   }
 }

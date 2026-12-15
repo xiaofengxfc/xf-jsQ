@@ -1,5 +1,5 @@
 import path from "node:path";
-import { ensureCore, ensureGeoData, ensureWintun, PROJECT_ROOT } from "../src/core.js";
+import { ensureCore, ensureGeoData, ensureWintun, PROJECT_ROOT } from "./core-download.mjs";
 import { ensureGeosite } from "./fetch-geosite.mjs";
 
 try {

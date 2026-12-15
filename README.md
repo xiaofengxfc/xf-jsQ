@@ -2,7 +2,7 @@
 
 基于 **mihomo（Clash.Meta）内核** 的节点代理客户端：Windows 原生桌面端（Rust + egui）与 Android 原生客户端（Kotlin + Compose + VpnService）。两端共用一套 Rust 核心（`xf-core`）：协议解析、订阅、配置生成、测速打分与配置规则只有一份实现，Android 通过 UniFFI 绑定调用。
 
-> 0.8.8 起已移除游戏加速功能，客户端只保留「全局代理 / 规则代理」两种范围。早期基于 Electron + 网页的旧客户端代码（`src/`、`public/`、`electron/`、`shared/`、`test/`）仍留在仓库里供过渡期兼容，不再属于当前产品。
+> 0.8.8 起已移除游戏加速功能，客户端只保留「全局代理 / 规则代理」两种范围；早期的 Electron + 网页旧客户端代码已从仓库删除。
 
 ## 功能
 

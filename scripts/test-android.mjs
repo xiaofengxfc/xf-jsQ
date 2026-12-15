@@ -17,10 +17,15 @@ import { fileURLToPath } from "node:url";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const androidDir = path.join(root, "android");
 
+function javaBinary(home) {
+  return path.join(home, "bin", process.platform === "win32" ? "java.exe" : "java");
+}
+
 function javaHome() {
-  if (process.env.JAVA_HOME && existsSync(path.join(process.env.JAVA_HOME, "bin", "java.exe"))) {
+  if (process.env.JAVA_HOME && existsSync(javaBinary(process.env.JAVA_HOME))) {
     return process.env.JAVA_HOME;
   }
+  if (process.platform !== "win32") return null;
   const candidates = [
     "D:\\android-tools",
     "C:\\Program Files\\Eclipse Adoptium",
@@ -34,7 +39,7 @@ function javaHome() {
       // Android Studio 自带的 JBR 目录名固定，其它按 jdk* / jbr 找。
       const targets = [dir, path.join(dir, "jbr")];
       for (const target of targets) {
-        if (existsSync(path.join(target, "bin", "java.exe"))) return target;
+        if (existsSync(javaBinary(target))) return target;
       }
     }
   }

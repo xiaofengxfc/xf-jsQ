@@ -6,7 +6,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 
 const ROOT = path.join(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1")), "..");
-const DIRS = ["src", "shared", "electron", "scripts", "test"];
+const DIRS = ["scripts"];
 const problems = [];
 
 function filesUnder(dir) {

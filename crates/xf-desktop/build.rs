@@ -7,6 +7,7 @@
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=../../build/icon.ico");
+    println!("cargo:rerun-if-changed=../../build/icon-192.png");
 
     if std::env::var_os("CARGO_CFG_WINDOWS").is_none() {
         return;

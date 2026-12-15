@@ -9,12 +9,12 @@
 //   node scripts/fetch-geoip.mjs --android
 //   node scripts/fetch-geoip.mjs <目标路径> --force
 //
-// 镜像列表与校验（体积 + 尾部 MMDB 标记）和运行时下载共用一份，见 src/core.js。
+// 镜像列表与校验（体积 + 尾部 MMDB 标记）见 scripts/core-download.mjs。
 // 这份库 8MB 上下、隔段时间就更新，所以不入库：由打包流水线每次重新取。
 
 import fs from "node:fs";
 import path from "node:path";
-import { ensureGeoData, PROJECT_ROOT } from "../src/core.js";
+import { ensureGeoData, PROJECT_ROOT } from "./core-download.mjs";
 
 const args = process.argv.slice(2);
 const force = args.includes("--force");

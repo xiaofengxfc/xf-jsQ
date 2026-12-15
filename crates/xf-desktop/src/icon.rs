@@ -1,6 +1,6 @@
-//! 应用图标：`public/icon-192.png` 在编译期嵌进 exe。
+//! 应用图标：`build/icon-192.png` 在编译期嵌进 exe。
 //!
-//! 窗口图标与托盘图标都从这里取。以前托盘是按 exe 路径去读 `public/icon-192.png`，
+//! 窗口图标与托盘图标都从这里取。以前托盘是按 exe 路径去读图标文件，
 //! 装机目录里少了这一层就退回一块纯色方块，看起来就是"没有图标"；
 //! 嵌进 exe 之后，图标不再依赖安装包里的文件布局。
 
@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 
 use png::ColorType;
 
-const ICON_PNG: &[u8] = include_bytes!("../../../public/icon-192.png");
+const ICON_PNG: &[u8] = include_bytes!("../../../build/icon-192.png");
 
 struct Bitmap {
     width: u32,
@@ -82,7 +82,7 @@ mod tests {
     /// 而这正是打包后用户看到的问题。
     #[test]
     fn embedded_icon_decodes() {
-        let bitmap = bitmap().expect("public/icon-192.png 应能解码");
+        let bitmap = bitmap().expect("build/icon-192.png 应能解码");
         assert_eq!(bitmap.width, bitmap.height, "图标应当是正方形");
         assert_eq!(
             bitmap.rgba.len() as u32,

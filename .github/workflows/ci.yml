@@ -11,26 +11,6 @@ permissions:
   contents: read
 
 jobs:
-  # 旧技术栈在 Rust 版本真正顶替之前必须继续可用，过渡期两边一起跑门禁。
-  legacy-js:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: npm
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Run unit tests
-        run: npm test
-
-      - name: Check code hygiene
-        run: npm run check
-
   rust:
     runs-on: windows-latest
     steps:
@@ -47,3 +27,47 @@ jobs:
 
       - name: Test
         run: cargo test --workspace
+
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Android SDK packages
+        run: |
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -maxdepth 3 -type f -name sdkmanager | head -n 1)"
+          if [ -z "$SDKMANAGER" ]; then
+            echo "::error::sdkmanager not found under $SDK_ROOT/cmdline-tools"
+            exit 1
+          fi
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" "ndk;29.0.14206865" "cmake;3.22.1" "build-tools;35.0.0" "platforms;android-35" "platform-tools"
+
+      # 绑定文件不入库：先宿主编译 xf-ffi 并生成 Kotlin 绑定，再跑 JVM 单测。
+      - name: Generate Kotlin bindings from Rust core
+        run: |
+          cargo build -p xf-ffi
+          cargo run --quiet -p xf-ffi --bin uniffi-bindgen -- generate \
+            --library target/debug/libxf_ffi.so \
+            --language kotlin \
+            --no-format \
+            --out-dir android/app/src/main/java
+
+      - name: Run Android JVM unit tests
+        run: |
+          chmod +x android/gradlew
+          node scripts/test-android.mjs
