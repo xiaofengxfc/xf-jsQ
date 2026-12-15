@@ -1,9 +1,13 @@
 ﻿# 电脑端（xf-desktop）真实连接自检：不依赖界面的点击，直接跑内核链路。
 #
-# 做三件事：
-#   1) 用全局代理跑一次真实连接，断言生成的 config.yaml 里没有国内直连规则；
-#   2) 用规则代理再跑一次，断言至少有 GEOIP,CN,DIRECT；
-#   3) 两次都把系统代理原样还原（读注册表 ProxyEnable / ProxyServer 前后对比）。
+# 做五件事：
+#   1) 用全局代理跑一次真实连接，断言生成的 config.yaml 里没有国内直连规则
+#      （设置里打开了「全局也直连国内」时反过来断言有 GEOIP,CN）；
+#   2) 用规则代理再跑一次，断言既有域名清单也有 GEOIP,CN,DIRECT——库随安装包内置，
+#      所以这条不再"看运气"；
+#   3) 断言内置库真的被复制进了数据目录；
+#   4) 两次都把系统代理原样还原（读注册表 ProxyEnable / ProxyServer 前后对比）；
+#   5) 内核进程不残留。
 #
 # 用法：powershell -ExecutionPolicy Bypass -File scripts/verify-desktop-modes.ps1
 # 说明：数据目录用 %APPDATA%\xf-accelerator\data 的副本，绝不写用户真实配置。
@@ -43,7 +47,7 @@ function Check($name, $condition, $detail) {
   }
 }
 
-function Run-Mode([string]$label, [string]$flag, [string]$expectRule, [string]$expectNoRule) {
+function Run-Mode([string]$label, [string]$flag, [string[]]$expectRule, [string[]]$expectNoRule) {
   $configPath = Join-Path $dataDir 'config.yaml'
   Remove-Item $configPath -ErrorAction SilentlyContinue
   $env:XF_DATA_DIR = $dataDir
@@ -62,10 +66,14 @@ function Run-Mode([string]$label, [string]$flag, [string]$expectRule, [string]$e
   $config = if (Test-Path $configPath) { Get-Content $configPath -Raw } else { '' }
   Check "$label 生成了 config.yaml" ($config.Length -gt 0) "文件缺失或为空"
   if ($expectRule) {
-    Check "$label 含 $expectRule" ($config -match [regex]::Escape($expectRule)) "规则里没有 $expectRule"
+    foreach ($rule in $expectRule) {
+      Check "$label 含 $rule" ($config -match [regex]::Escape($rule)) "规则里没有 $rule"
+    }
   }
   if ($expectNoRule) {
-    Check "$label 不含 $expectNoRule" (-not ($config -match [regex]::Escape($expectNoRule))) "规则里不应出现 $expectNoRule"
+    foreach ($rule in $expectNoRule) {
+      Check "$label 不含 $rule" (-not ($config -match [regex]::Escape($rule))) "规则里不应出现 $rule"
+    }
   }
   Check "$label 兜底规则正确" ($config -match 'MATCH,GAME') "缺少 MATCH,GAME"
 }
@@ -73,8 +81,24 @@ function Run-Mode([string]$label, [string]$flag, [string]$expectRule, [string]$e
 $before = Read-Proxy
 Write-Output ("系统代理（测试前）: Enable=$($before.Enable) Server=$($before.Server)")
 
-Run-Mode '全局代理' '--global' '' 'GEOIP,CN'
-Run-Mode '规则代理' '--rule' 'DOMAIN-SUFFIX,cn,DIRECT' 'GEOIP,CN'
+# 全局代理要不要有 GEOIP,CN 取决于设置里的「全局也直连国内」，
+# 硬写"一定没有"会在用户打开过这个开关的机器上误报。
+$settingsFile = Join-Path $dataDir 'settings.json'
+$splitChina = $false
+if (Test-Path $settingsFile) {
+  $splitChina = (Get-Content $settingsFile -Raw | ConvertFrom-Json).splitChina -eq $true
+}
+if ($splitChina) {
+  Run-Mode '全局代理' '--global' @('GEOIP,CN') @()
+} else {
+  Run-Mode '全局代理' '--global' @() @('GEOIP,CN')
+}
+Run-Mode '规则代理' '--rule' @('DOMAIN-SUFFIX,cn,DIRECT', 'GEOIP,CN') @()
+
+# 内置库随安装包放在 core/ 里，启动时要被复制进数据目录。
+# 单独列一项是为了把原因说清楚：库没复制成功时，规则代理那条 GEOIP,CN 断言也会一起失败。
+Check '内置 GeoIP 库已复制到数据目录' (Test-Path (Join-Path $dataDir 'geoip.metadb')) `
+  "数据目录里没有 geoip.metadb：确认 core/geoip.metadb 存在（npm run fetch-geoip）"
 
 $after = Read-Proxy
 Write-Output ("系统代理（测试后）: Enable=$($after.Enable) Server=$($after.Server)")

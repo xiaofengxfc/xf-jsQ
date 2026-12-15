@@ -66,7 +66,7 @@ jobs:
             target
           key: rust-windows-${{ hashFiles('Cargo.lock') }}
 
-      - name: Download mihomo core
+      - name: Download mihomo core and GeoIP database
         run: npm run fetch-core
 
       - name: Build Rust desktop
@@ -140,6 +140,10 @@ jobs:
 
       - name: Download mihomo Android core
         run: npm run fetch-android-core
+
+      # 内置库进 APK 的 assets：缺了这份，手机上规则代理只能按域名分流。
+      - name: Download GeoIP database for the APK
+        run: npm run fetch-geoip -- --android
 
       # 绑定文件与 .so 是构建产物，不入库：这里按源码重新生成。
       - uses: dtolnay/rust-toolchain@stable

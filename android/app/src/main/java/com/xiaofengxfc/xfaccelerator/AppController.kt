@@ -870,14 +870,15 @@ object AppController {
                 bestNode() ?: remembered ?: nodes.firstOrNull()?.name
             }
             if (selected.isNullOrBlank()) throw IllegalStateException("没有可用节点，请先导入订阅")
-            // 规则代理的分流口径写进日志：域名清单总是生效，IP 级兜底要看有没有数据库。
+            // 规则代理的分流口径写进日志：域名清单总是生效，IP 级兜底看内置库在不在
+            // （库随 APK 内置，正常情况下一直是"有"）。
             // 用户拿日志对「为什么这条流量走了节点」时，这句话能省一轮排查。
             if (activeScope == "rule") {
                 log(
-                    if (MihomoConfig.geoipAvailable()) {
+                    if (MihomoConfig.geoipReady()) {
                         "规则代理: 国内域名清单 + GeoIP 库直连"
                     } else {
-                        "规则代理: 国内域名清单直连（没有可用的 GeoIP 数据库）"
+                        "规则代理: 国内域名清单直连（GeoIP 库不可用）"
                     }
                 )
             }

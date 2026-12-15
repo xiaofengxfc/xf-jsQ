@@ -6,6 +6,9 @@
 //!
 //! 下载策略是踩出来的：全部并发会让 4 个镜像互相抢带宽（实测 1.4 秒变 11 秒），
 //! 纯串行又会在被墙的镜像上白等几分钟。这里给每个镜像一个错开时间，谁先拿到有效文件用谁。
+//!
+//! 现在主要靠 `install_bundled`：库随安装包内置，启动时复制进数据目录，国内网络下
+//! 首次运行也有 IP 级分流，下载只在没有内置库时才需要。
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -60,6 +63,53 @@ pub fn file_looks_valid(path: &Path) -> bool {
     }
     tail.windows(MMDB_MARKER.len())
         .any(|window| window == MMDB_MARKER)
+}
+
+/// 内置那份是不是比现用的新。
+///
+/// 安装包解压出来的 mtime 随版本更新，靠它做"新版随包刷新库"；拿不到时间戳时按
+/// "以现用那份为准"处理——宁可用老库，也不要每次启动都重写 8MB。
+fn newer_than(candidate: &Path, current: &Path) -> bool {
+    fn stamp(path: &Path) -> Option<std::time::SystemTime> {
+        std::fs::metadata(path)
+            .and_then(|meta| meta.modified())
+            .ok()
+    }
+    match (stamp(candidate), stamp(current)) {
+        (Some(candidate), Some(current)) => candidate > current,
+        _ => false,
+    }
+}
+
+/// 把随包内置的数据库落到数据目录。
+///
+/// 内核只从 `-d` 目录读 `geoip.metadb`，装在安装目录里的那份它看不到，所以启动时要复制过去。
+/// 数据目录已有合法库且不比内置那份旧时不动它；首次启动、库损坏/残缺、或者新版安装包
+/// 带了更新的库时才写。返回是否真的写了文件；内置库本身不合法时报错，调用方照旧走
+/// "没有库就用域名清单"的降级路径。
+pub fn install_bundled(bundled: &Path, data_dir: &Path) -> Result<bool, String> {
+    if !file_looks_valid(bundled) {
+        return Err(format!("内置的 GeoIP 数据库不可用: {}", bundled.display()));
+    }
+    let target = data_dir.join(GEOIP_FILE);
+    if file_looks_valid(&target) && !newer_than(bundled, &target) {
+        return Ok(false);
+    }
+    std::fs::create_dir_all(data_dir).map_err(|error| format!("创建数据目录失败: {error}"))?;
+    // 和下载一样先写 `.part` 再改名：内核正读着旧库时直接覆盖会失败，写一半还会留下坏文件。
+    let part = data_dir.join(format!("{GEOIP_FILE}.part"));
+    std::fs::copy(bundled, &part).map_err(|error| {
+        let _ = std::fs::remove_file(&part);
+        format!("复制内置 GeoIP 数据库失败: {error}")
+    })?;
+    if std::fs::rename(&part, &target).is_err() {
+        let _ = std::fs::remove_file(&target);
+        std::fs::rename(&part, &target).map_err(|error| {
+            let _ = std::fs::remove_file(&part);
+            format!("替换 GeoIP 数据库失败: {error}")
+        })?;
+    }
+    Ok(true)
 }
 
 async fn fetch_one(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, String> {

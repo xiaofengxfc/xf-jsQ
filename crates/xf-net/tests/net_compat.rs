@@ -6,7 +6,10 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::sync::mpsc;
 use std::time::Duration;
-use xf_net::geoip::{bytes_look_valid, download_first, ensure, file_looks_valid, GEOIP_MIN_BYTES};
+use xf_net::geoip::{
+    bytes_look_valid, download_first, ensure, file_looks_valid, install_bundled, GEOIP_FILE,
+    GEOIP_MIN_BYTES,
+};
 use xf_net::subscription::fetch;
 
 /// 按路径分发的 mock 服务，返回 base URL 和"请求原文"接收端。
@@ -126,6 +129,100 @@ fn existing_files_are_checked_by_their_tail() {
     assert!(!file_looks_valid(&path));
     assert!(!file_looks_valid(&dir.join("missing.metadb")));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 每个用例一套独立的目录：并行跑时用同一路径会互相踩。
+fn bundle_case(name: &str) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let root =
+        std::env::temp_dir().join(format!("xf-geo-bundle-{name}-{}-{seq}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let core = root.join("core");
+    let data = root.join("data");
+    std::fs::create_dir_all(&core).expect("建内置目录");
+    (root, core.join(GEOIP_FILE), data)
+}
+
+/// 数据目录里没有库（首次启动）时，把随包内置那份复制过去。
+#[test]
+fn bundled_database_fills_an_empty_data_dir() {
+    let (root, bundled, data) = bundle_case("empty");
+    std::fs::write(&bundled, valid_geo_payload()).expect("写内置库");
+
+    assert!(install_bundled(&bundled, &data).expect("应复制成功"));
+    assert!(file_looks_valid(&data.join(GEOIP_FILE)));
+    // 半个库会让内核直接起不来，.part 不能留下。
+    assert!(!data.join(format!("{GEOIP_FILE}.part")).exists());
+    // 已经有了就不再重写：每次启动抄 8MB 没必要。
+    assert!(!install_bundled(&bundled, &data).expect("应跳过"));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 数据目录里是残库（下了一半/被写坏）时必须替换，否则内核加载失败连接直接卡死。
+#[test]
+fn bundled_database_replaces_a_broken_one() {
+    let (root, bundled, data) = bundle_case("broken");
+    std::fs::write(&bundled, valid_geo_payload()).expect("写内置库");
+    std::fs::create_dir_all(&data).expect("建数据目录");
+    std::fs::write(data.join(GEOIP_FILE), b"half").expect("写残库");
+
+    assert!(install_bundled(&bundled, &data).expect("应替换"));
+    assert!(file_looks_valid(&data.join(GEOIP_FILE)));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 新版安装包带了一份更新的库：覆盖旧库，用户不用重新下载。
+#[test]
+fn bundled_database_replaces_a_stale_one() {
+    let (root, bundled, data) = bundle_case("stale");
+    // 先落旧库，再落内置库：内置那份 mtime 更新，代表"安装包随版本刷新"。
+    std::fs::create_dir_all(&data).expect("建数据目录");
+    let mut old = valid_geo_payload();
+    old[0] = 0xAA;
+    std::fs::write(data.join(GEOIP_FILE), &old).expect("写旧库");
+    std::thread::sleep(Duration::from_millis(20));
+    let mut fresh = valid_geo_payload();
+    fresh[0] = 0xBB;
+    std::fs::write(&bundled, &fresh).expect("写内置库");
+
+    assert!(install_bundled(&bundled, &data).expect("应刷新"));
+    let installed = std::fs::read(data.join(GEOIP_FILE)).expect("读回");
+    assert_eq!(installed[0], 0xBB);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 现用的库比内置那份新（用户自己更新过）时不动它。
+#[test]
+fn a_newer_database_in_the_data_dir_is_kept() {
+    let (root, bundled, data) = bundle_case("newer");
+    let mut bundled_bytes = valid_geo_payload();
+    bundled_bytes[0] = 0xAA;
+    std::fs::write(&bundled, &bundled_bytes).expect("写内置库");
+    std::thread::sleep(Duration::from_millis(20));
+    std::fs::create_dir_all(&data).expect("建数据目录");
+    let mut current = valid_geo_payload();
+    current[0] = 0xBB;
+    std::fs::write(data.join(GEOIP_FILE), &current).expect("写现用库");
+
+    assert!(!install_bundled(&bundled, &data).expect("应保持不动"));
+    let installed = std::fs::read(data.join(GEOIP_FILE)).expect("读回");
+    assert_eq!(installed[0], 0xBB);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 内置库本身坏了（打包出问题）时报错，且不能碰数据目录里已经能用的那份。
+#[test]
+fn a_broken_bundled_database_is_reported() {
+    let (root, bundled, data) = bundle_case("broken-bundled");
+    std::fs::write(&bundled, b"not a database").expect("写坏内置库");
+    std::fs::create_dir_all(&data).expect("建数据目录");
+    std::fs::write(data.join(GEOIP_FILE), valid_geo_payload()).expect("写现用库");
+
+    let error = install_bundled(&bundled, &data).expect_err("坏内置库应报错");
+    assert!(error.contains("内置的 GeoIP 数据库不可用"), "{error}");
+    assert!(file_looks_valid(&data.join(GEOIP_FILE)), "现用的库不该被删");
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[tokio::test]

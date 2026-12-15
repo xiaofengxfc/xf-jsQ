@@ -127,7 +127,7 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                 "国内站点直连，其余走节点",
                 connected && rule_active,
                 !busy && node_count > 0,
-                "按域名清单分流：国内站点直连，其余走节点（有 GeoIP 库时按 IP 再兜一层）",
+                "按域名清单分流：国内站点直连，其余走节点；内置 GeoIP 库按 IP 再兜一层",
             );
             // 点模式卡就直接建连：这里才是界面唯一的「开始加速」入口。
             if global_card.clicked() && !busy && node_count > 0 && !global_active {

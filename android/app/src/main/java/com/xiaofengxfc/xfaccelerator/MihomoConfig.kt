@@ -1,8 +1,6 @@
 package com.xiaofengxfc.xfaccelerator
 
 import uniffi.xf_ffi.ConfigRequest
-import java.io.File
-import java.io.RandomAccessFile
 
 /**
  * 内核配置生成。
@@ -22,36 +20,13 @@ object MihomoConfig {
     /** 内核只在这条规则出现时才需要 GeoIP 数据库，所以它必须跟着数据库一起开关。 */
     private const val GEOIP_CN_DIRECT = "GEOIP,CN,DIRECT"
 
-    /** 数据目录里那份 MMDB 至少这么大才算下载完整（残缺的库会让内核起不来）。 */
-    private const val GEOIP_MIN_BYTES = 1_000_000L
-
-    /** MMDB 的元数据标记在文件尾部：用它确认下来的是数据库，而不是半截文件或错误页。 */
-    private const val MMDB_MARKER = "MaxMind.com"
-
     /**
-     * 有没有可用的 GeoIP 数据库。
+     * 有没有可用的 GeoIP 数据库：没有就从 APK 内置的那份复制到数据目录（见 [GeoIpBundle]）。
      *
      * 有库才能按 IP 判定「是不是国内」；没有库时内核会为了这条规则现场去下载 mmdb，
      * 国内网络下经常卡到 25 秒启动超时——所以宁可只用域名清单。
-     *
-     * 必须看文件尾部的 MMDB 标记：只看大小会把下了一半的残文件当成可用，
-     * 内核加载时判成 `MMDB invalid, remove and download`，连接直接卡死（真机踩过）。
      */
-    fun geoipAvailable(): Boolean {
-        val file = File(MihomoManager.dataDirPath(), "geoip.metadb")
-        if (!file.isFile || file.length() < GEOIP_MIN_BYTES) return false
-        return try {
-            RandomAccessFile(file, "r").use { handle ->
-                val tailLength = minOf(handle.length(), 512L)
-                val tail = ByteArray(tailLength.toInt())
-                handle.seek(handle.length() - tailLength)
-                handle.readFully(tail)
-                tail.toString(Charsets.ISO_8859_1).contains(MMDB_MARKER)
-            }
-        } catch (_: Exception) {
-            false
-        }
-    }
+    fun geoipReady(): Boolean = MihomoManager.ensureGeoIp()
 
     fun build(
         nodes: List<ProxyNode>,
@@ -65,7 +40,7 @@ object MihomoConfig {
         // - 规则代理：完整国内清单直连（splitChina=true），其余走节点。
         val extraDirectRules = ArrayList<String>()
         extraDirectRules.add(PLAY_CACHE_DIRECT)
-        if (ruleMode && geoipAvailable()) {
+        if (ruleMode && geoipReady()) {
             // 域名清单总有漏网的（IP 直连、换过域名的 CDN），有库时再按 IP 兜一层。
             extraDirectRules.add(GEOIP_CN_DIRECT)
         }

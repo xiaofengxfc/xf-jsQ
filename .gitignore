@@ -2,6 +2,9 @@ node_modules/
 core/*.zip
 core/*.exe
 core/*.dll
+# 随包内置的 GeoIP 库由 `npm run fetch-geoip` 取，不入库（8MB 二进制且常更新）
+core/geoip.metadb
+android/app/src/main/assets/geoip.metadb
 data/
 shots/
 *.log

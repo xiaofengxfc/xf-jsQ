@@ -155,8 +155,8 @@ Steam 平台本身作为"Steam 平台"条目，加速的是 Steam 客户端，�
 ## 目录
 
 ```
-core/                mihomo 内核与 wintun 驱动（gitignore）
-data/                运行时配置、节点缓存、日志、GeoIP（gitignore）
+core/                mihomo 内核、wintun 驱动与内置 GeoIP 库（gitignore）
+data/                运行时配置、节点缓存、日志、运行期 GeoIP 库（gitignore）
 public/index.html    游戏库主页
 public/settings.html 设置页（节点控制台）
 public/home.js       主页交互
@@ -182,6 +182,19 @@ src/server.js        REST API + 静态文件
 android/             Android 客户端（Kotlin + VpnService + mihomo 内核）
 test/                单元测试
 ```
+
+## GeoIP 库（随包内置）
+
+规则代理按「国内域名清单 + `GEOIP,CN,DIRECT`」分流，后者要一份 MMDB 才能用。这份库现在随安装包
+内置，不再指望首次启动时现场下载（国内网络下 GitHub / jsdelivr 经常连不上，而缺库时内核会为这条
+规则自己去下 mmdb，然后卡到启动超时）：
+
+- 打包：`npm run fetch-geoip`（Windows 用，落到 `core/geoip.metadb`）、`npm run fetch-geoip -- --android`
+  （手机端用，落到 `android/app/src/main/assets/geoip.metadb`）；`npm run fetch-core` 会顺带取 Windows 那份。
+- 运行时：电脑端启动时把 `core/geoip.metadb` 复制进 `%APPDATA%\xf-accelerator\data`（数据目录里已有
+  合法库、且不比它旧就跳过）；手机端把 APK assets 里那份复制进 `filesDir/mihomo/`，App 更新过才重抄。
+- 校验口径两端一致：体积 ≥1MB 且尾部 512 字节含 `MaxMind.com`；不合法就不落盘，规则退回只用域名清单。
+- 数据来源：MetaCubeX/meta-rules-dat 的 `geoip.metadb`（由 MaxMind GeoLite2 数据生成）。
 
 ## REST API
 

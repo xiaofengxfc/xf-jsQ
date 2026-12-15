@@ -35,7 +35,17 @@ object MihomoManager {
         appContext = context.applicationContext
         dataDir = File(appContext.filesDir, "mihomo").apply { mkdirs() }
         logFile = File(appContext.filesDir, "core.log")
+        // 内置 GeoIP 库先进数据目录（8MB 上下，别占主线程）；建连前 build() 还会再兜一次。
+        val dir = dataDirPath()
+        val app = appContext
+        Thread { runCatching { GeoIpBundle.ensureInstalled(app, dir) } }
+            .apply { isDaemon = true }
+            .start()
     }
+
+    /** 数据目录里那份 GeoIP 库能用吗：没有就从 APK 内置的那份复制过去。 */
+    fun ensureGeoIp(): Boolean =
+        GeoIpBundle.ensureInstalled(appContext, dataDirPath())
 
     fun newSecret(): String = UUID.randomUUID().toString().replace("-", "")
 

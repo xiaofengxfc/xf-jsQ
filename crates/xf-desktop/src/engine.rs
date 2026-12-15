@@ -558,6 +558,7 @@ impl Engine {
             ),
         );
         engine.refresh_network_label();
+        engine.install_bundled_geoip();
         engine
     }
 
@@ -576,11 +577,11 @@ impl Engine {
         }
     }
 
-    /// 找内核：`XF_CORE_DIR` → exe 旁边的 `core` / `resources/core` → 用户目录下的 `core`。
+    /// 找内核的候选目录：`XF_CORE_DIR` → exe 旁边的 `core` / `resources/core` → 用户目录下的 `core`。
     ///
     /// 发布包的内核跟着可执行文件走（旧版是 Electron 的 `resourcesPath/core`），
-    /// 用户目录那份只是开发时的便利位置。
-    pub fn core_exe(&self) -> Result<PathBuf, String> {
+    /// 用户目录那份只是开发时的便利位置。GeoIP 库也放在这些目录里，所以单独抽出来复用。
+    fn core_dirs(&self) -> Vec<PathBuf> {
         let mut candidates: Vec<PathBuf> = Vec::new();
         if let Ok(value) = std::env::var(xf_mihomo::core_path::CORE_DIR_ENV) {
             if !value.trim().is_empty() {
@@ -604,6 +605,11 @@ impl Engine {
             }
         }
         candidates.push(self.store.user_dir().join("core"));
+        candidates
+    }
+
+    pub fn core_exe(&self) -> Result<PathBuf, String> {
+        let candidates = self.core_dirs();
         for candidate in &candidates {
             if let Some(found) = xf_mihomo::core_path(candidate) {
                 return Ok(found);
@@ -617,6 +623,26 @@ impl Engine {
                 .collect::<Vec<_>>()
                 .join("、")
         ))
+    }
+
+    /// 内置 GeoIP 库随安装包放在内核目录里，但内核只从 `-d`（数据目录）读 `geoip.metadb`，
+    /// 所以启动时复制过去：首次安装、库残缺、或者新版安装包带了更新的库都会补上。
+    ///
+    /// 拿不到库不阻塞启动：规则生成会退回只按域名清单分流（见 `geoip_available`）。
+    fn install_bundled_geoip(&mut self) {
+        let bundled = self
+            .core_dirs()
+            .into_iter()
+            .map(|dir| dir.join(xf_net::geoip::GEOIP_FILE))
+            .find(|path| xf_net::geoip::file_looks_valid(path));
+        let Some(bundled) = bundled else {
+            return;
+        };
+        match xf_net::geoip::install_bundled(&bundled, self.store.data_dir()) {
+            Ok(true) => self.push_log("info", "内置 GeoIP 库已就位：规则代理按 IP 兜底国内直连"),
+            Ok(false) => {}
+            Err(error) => self.push_log("error", &format!("内置 GeoIP 库不可用: {error}")),
+        }
     }
 
     /// 建连或切换模式：已连接时先断开再按新目标重连。
@@ -669,7 +695,8 @@ impl Engine {
         self.stop_temp_core().await;
         let mut config_settings = settings_for_target(&self.settings, &target, &self.secret);
         // 有 GeoIP 数据库时再补一条 IP 级国内直连：域名清单总有漏网的（IP 直连、
-        // 换了域名的 CDN），按 IP 兜底能把它们也留在国内。没有数据库就只用域名清单——
+        // 换了域名的 CDN），按 IP 兜底能把它们也留在国内。库来自安装包（启动时由
+        // `install_bundled_geoip` 复制进数据目录），没有库就只用域名清单——
         // 缺库时那条规则会让内核当场去下载 mmdb，启动直接卡到超时。
         if target_splits_china(&target, &config_settings) && geoip_available(&self.store) {
             config_settings

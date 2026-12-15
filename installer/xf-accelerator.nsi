@@ -73,6 +73,10 @@ Section "主程序" SecMain
   ; 内核跟着可执行文件走（程序会找 <exe目录>\core）。
   SetOutPath "$INSTDIR\core"
   File "${ROOT}\core\mihomo.exe"
+  ; GeoIP 库随包内置：内核只从 `-d`（%APPDATA% 的数据目录）读 geoip.metadb，
+  ; 所以程序启动时会把它复制过去。没有这一份，全新安装的机器上规则代理只剩域名
+  ; 清单可分国内流量，IP 直连的目标全走境外节点。打包时缺文件就让 makensis 报错。
+  File "${ROOT}\core\geoip.metadb"
   ; TUN 模式必须有 wintun.dll，并且要和 mihomo.exe 放在同一目录。
   ; 这里不再用 /nonfatal：缺了这个 DLL 的安装包装完一开 TUN 就失败，
   ; 让打包当场报错，比把坏包发给用户强。
