@@ -77,7 +77,12 @@ function Run-Mode([string]$label, [string]$flag, [string[]]$expectRule, [string[
   Check "$label 兜底规则正确" ($config -match 'MATCH,GAME') "缺少 MATCH,GAME"
   # 新特性：TUN/系统代理配置都要带域名嗅探与 DNS 分流策略（国内与境外各走各的 DoH）。
   Check "$label 启用域名嗅探" (($config -match '(?m)^sniffer:') -and ($config -match '(?m)^\s+enable: true')) "缺少 sniffer.enable"
-  Check "$label DNS 分流策略" (($config -match '(?m)^\s+nameserver-policy:') -and ($config -match 'dns\.alidns\.com') -and ($config -match '#GAME')) "缺少 nameserver-policy 或国内/境外 DNS"
+  if ($flag -eq '--global') {
+    # 全局代理不做规则，也不做 DNS 分流：所有域名经节点解析。
+    Check "$label 全局代理不做 DNS 分流" (($config -match '#GAME') -and (-not ($config -match 'dns\.alidns\.com'))) "全局代理不应带国内 DNS 策略"
+  } else {
+    Check "$label DNS 分流策略" (($config -match '(?m)^\s+nameserver-policy:') -and ($config -match 'dns\.alidns\.com') -and ($config -match '#GAME')) "缺少 nameserver-policy 或国内/境外 DNS"
+  }
 }
 
 $before = Read-Proxy
