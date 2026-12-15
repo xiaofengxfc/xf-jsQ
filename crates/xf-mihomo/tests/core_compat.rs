@@ -137,6 +137,16 @@ async fn traffic_totals_feed_the_busy_check() {
 }
 
 #[tokio::test]
+async fn traffic_snapshot_includes_active_connections() {
+    let (port, _rx) = start_mock(vec![(
+        200,
+        r#"{"downloadTotal":1024,"uploadTotal":64,"connections":[{}, {}, {}]}"#.to_string(),
+    )]);
+    let (download, upload, connections) = client(port).traffic_snapshot().await.expect("应成功");
+    assert_eq!((download, upload, connections), (1024, 64, 3));
+}
+
+#[tokio::test]
 async fn ready_probe_gives_up_when_the_process_died() {
     let (port, _rx) = start_mock(Vec::new());
     let error = client(port)

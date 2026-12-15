@@ -178,7 +178,7 @@ fun HomeScreen(state: XfUiState) {
                         .height(1.dp)
                         .background(Border),
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     StatBlock(formatRate(state.downRate), "下行", Modifier.weight(1f))
                     Box(
                         Modifier
@@ -187,6 +187,13 @@ fun HomeScreen(state: XfUiState) {
                             .background(Border),
                     )
                     StatBlock(formatRate(state.upRate), "上行", Modifier.weight(1f))
+                    Box(
+                        Modifier
+                            .width(1.dp)
+                            .height(38.dp)
+                            .background(Border),
+                    )
+                    StatBlock((snapshot?.connections ?: 0).toString(), "活跃连接", Modifier.weight(1f))
                 }
             }
         }

@@ -84,6 +84,7 @@ pub struct Snapshot {
     pub net: String,
     pub down_bps: u64,
     pub up_bps: u64,
+    pub connections: u64,
     pub test_running: bool,
     pub tested: usize,
     pub total: usize,
@@ -792,6 +793,7 @@ impl XfApp {
             net: shared.net_label(),
             down_bps: shared.down_bps.load(Ordering::SeqCst),
             up_bps: shared.up_bps.load(Ordering::SeqCst),
+            connections: shared.connections.load(Ordering::SeqCst),
             test_running: shared.test_running.load(Ordering::SeqCst),
             tested: shared.tested.load(Ordering::SeqCst),
             total: shared.total.load(Ordering::SeqCst),
@@ -820,6 +822,7 @@ impl XfApp {
             snapshot.net = shared.net_label();
             snapshot.down_bps = shared.down_bps.load(Ordering::SeqCst);
             snapshot.up_bps = shared.up_bps.load(Ordering::SeqCst);
+            snapshot.connections = shared.connections.load(Ordering::SeqCst);
             snapshot.test_running = shared.test_running.load(Ordering::SeqCst);
             snapshot.tested = shared.tested.load(Ordering::SeqCst);
             snapshot.total = shared.total.load(Ordering::SeqCst);

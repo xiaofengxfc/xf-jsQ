@@ -199,8 +199,8 @@ impl CoreClient {
             .unwrap_or(0))
     }
 
-    /// 内核累计收发字节数：两次采样相减就是当前代理上的实际速率。
-    pub async fn traffic_totals(&self) -> Result<(u64, u64), CoreError> {
+    /// 一次 `/connections` 同时取累计流量与当前连接数：首页两个指标共用一份响应。
+    pub async fn traffic_snapshot(&self) -> Result<(u64, u64, u64), CoreError> {
         let payload = self
             .request(
                 reqwest::Method::GET,
@@ -217,6 +217,17 @@ impl CoreClient {
             .get("uploadTotal")
             .and_then(Value::as_u64)
             .unwrap_or(0);
+        let connections = payload
+            .get("connections")
+            .and_then(Value::as_array)
+            .map(|items| items.len() as u64)
+            .unwrap_or(0);
+        Ok((download, upload, connections))
+    }
+
+    /// 内核累计收发字节数：两次采样相减就是当前代理上的实际速率。
+    pub async fn traffic_totals(&self) -> Result<(u64, u64), CoreError> {
+        let (download, upload, _) = self.traffic_snapshot().await?;
         Ok((download, upload))
     }
 

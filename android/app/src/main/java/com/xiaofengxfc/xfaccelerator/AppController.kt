@@ -165,6 +165,7 @@ object AppController {
     private var lastTrafficAt = 0L
     private var downloadTotal = 0L
     private var uploadTotal = 0L
+    private var connectionCount = 0
 
     fun init(context: Context) {
         appContext = context.applicationContext
@@ -297,6 +298,7 @@ object AppController {
                 val payload = JSONObject(MihomoManager.request("/connections", timeoutMs = 900))
                 downloadTotal = payload.optLong("downloadTotal", downloadTotal)
                 uploadTotal = payload.optLong("uploadTotal", uploadTotal)
+                connectionCount = payload.optJSONArray("connections")?.length() ?: 0
             } catch (_: Exception) {}
         }
 
@@ -363,6 +365,7 @@ object AppController {
                 JSONObject()
                     .put("download", downloadTotal)
                     .put("upload", uploadTotal)
+                    .put("connections", if (connected) connectionCount else 0)
             )
             .put(
                 "core",

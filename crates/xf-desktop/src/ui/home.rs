@@ -52,9 +52,10 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                     ui.add_space(3.0);
                     ui.label(
                         RichText::new(format!(
-                            "出口节点 · {} · {}",
+                            "出口节点 · {} · {} · 活跃连接 {}",
                             xf_core::format::format_latency(latency),
-                            net
+                            net,
+                            snapshot.map(|item| item.connections).unwrap_or(0)
                         ))
                         .size(12.5)
                         .color(MUTED),

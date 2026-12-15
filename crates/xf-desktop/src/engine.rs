@@ -139,6 +139,8 @@ pub struct SharedStatus {
     pub alive: AtomicUsize,
     pub down_bps: AtomicU64,
     pub up_bps: AtomicU64,
+    /// 内核当前活跃连接数（首页状态卡展示）。
+    pub connections: AtomicU64,
     net: StdMutex<String>,
     /// 连接状态与当前线路。建连后往往立刻要测一轮速（几十秒），这段时间引擎锁
     /// 一直被占着，界面只能靠这里拿到"其实已经连上了"，否则会一直显示「未代理」。
@@ -241,6 +243,7 @@ impl SharedStatus {
     fn clear_traffic(&self) {
         self.down_bps.store(0, Ordering::SeqCst);
         self.up_bps.store(0, Ordering::SeqCst);
+        self.connections.store(0, Ordering::SeqCst);
     }
 }
 
@@ -1328,9 +1331,10 @@ impl Engine {
         let Some(client) = self.client.as_ref() else {
             return;
         };
-        let Ok((down, up)) = client.traffic_totals().await else {
+        let Ok((down, up, connections)) = client.traffic_snapshot().await else {
             return;
         };
+        self.shared.connections.store(connections, Ordering::SeqCst);
         if let Some((at, prev_down, prev_up)) = self.traffic_totals {
             let seconds = ((now - at).max(1) as f64) / 1000.0;
             let down_rate = (down.saturating_sub(prev_down) as f64 / seconds) as u64;
