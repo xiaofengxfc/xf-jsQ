@@ -1,7 +1,7 @@
 //! mihomo 内核配置生成。
 //!
-//! 连接目标只有一种：全局代理。除私网与离线探测域名外，全部流量走 GAME 分组；
-//! 国内大流量（视频/下载/商店 CDN）恒直连，打开 `split_china` 时按完整国内清单分流。
+//! 国内大流量（视频/下载/商店 CDN）默认直连；规则代理用 `split_china` 按完整国内
+//! 清单分流，全局代理下严格全局会连大流量也不直连。
 
 use crate::protocols::{sanitize_proxy, ProxyNode};
 use serde::{Deserialize, Serialize};
@@ -81,7 +81,7 @@ pub struct ConfigSettings {
     pub find_process_mode: String,
     pub tun_stack: String,
     pub tun_mtu: u32,
-    /// 要不要按国内清单分流（关掉时只直连视频/下载这类大流量）。
+    /// 要不要按完整国内清单分流（规则代理用；全局代理恒关闭，只直连大流量）。
     pub split_china: bool,
     /// 严格全局：除私网、离线探测与自定义规则外，所有流量都走节点（连国内大流量也不直连）。
     pub strict_global: bool,
@@ -123,7 +123,6 @@ impl ConfigSettings {
             } else {
                 DEFAULT_TUN_MTU
             },
-            split_china: settings.split_china,
             strict_global: settings.strict_global,
             custom_rules: settings.custom_rules.clone(),
             ..Self::default()
@@ -318,7 +317,7 @@ pub const CN_BULK_DIRECT_RULES: &[&str] = &[
     "DOMAIN-SUFFIX,ximalaya.com,DIRECT",
 ];
 
-/// 国内直连清单：规则代理（以及打开了「全局代理也直连国内」）按域名分流用。
+/// 国内直连清单：规则代理按域名分流用。
 ///
 /// 刻意不用 `GEOIP,CN,DIRECT` 打头：那条规则要求内核先拿到 GeoIP 数据库，
 /// 缺库时内核会现场去下载并卡住启动。需要 IP 级兜底时，由平台侧在有数据库的
@@ -680,7 +679,7 @@ pub fn build_rules(settings: &ConfigSettings) -> Vec<String> {
     // 单行写错的规则只跳过它自己，不连累整份配置。
     rules.extend(custom_rules_for(settings));
     // 国内大流量（视频/下载/商店 CDN）默认直连：绕境外纯属把节点带宽和用户时间
-    // 一起浪费掉。规则代理 / 打开 split_china 时用完整清单（大流量清单是它的子集）；
+    // 一起浪费掉。规则代理用完整清单（大流量清单是它的子集）；
     // 严格全局则连这些也不直连，只保留平台必需项。
     if !settings.strict_global {
         if settings.split_china {

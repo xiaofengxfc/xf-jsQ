@@ -251,11 +251,11 @@ fn a_broken_number_does_not_drop_the_subscription_url() {
 /// 某个字段类型不对（这里塞了个数组）时，只能丢那一个字段，别连带丢掉订阅地址。
 #[test]
 fn a_broken_field_keeps_the_other_settings() {
-    let text = r#"{"subscriptionUrl":"https://example.com/sub","selectedNode":"香港 01","splitChina":[1,2],"tunStack":{"a":1}}"#;
+    let text = r#"{"subscriptionUrl":"https://example.com/sub","selectedNode":"香港 01","autoSelect":[1,2],"tunStack":{"a":1}}"#;
     let settings = Settings::parse(text);
     assert_eq!(settings.subscription_url, "https://example.com/sub");
     assert_eq!(settings.selected_node, "香港 01");
-    assert!(!settings.split_china, "坏字段应回落默认");
+    assert!(settings.auto_select, "坏字段应回落默认");
     assert_eq!(settings.tun_stack, "mixed", "坏字段应回落默认");
 }
 

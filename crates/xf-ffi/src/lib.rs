@@ -52,7 +52,7 @@ pub struct ConfigRequest {
     pub nodes_json: Vec<String>,
     /// TUN 模式（需要 VpnService 授权）。
     pub tun: bool,
-    /// 国内直连（规则代理恒为 true；全局代理按设置决定是否完整分流）。
+    /// 是否按完整国内清单分流：规则代理传 true，全局代理传 false（只直连大流量）。
     pub split_china: bool,
     pub secret: String,
     pub mixed_port: u16,

@@ -27,7 +27,6 @@ pub struct Settings {
     pub switch_margin: u32,
     pub mixed_port: u32,
     pub control_port: u32,
-    pub split_china: bool,
     /// 严格全局：全局代理下连国内大流量也不直连（全部交给节点）。
     pub strict_global: bool,
     /// 用户自定义规则（`类型,值,目标`），两端同一份校验见 `config::normalize_custom_rules`。
@@ -56,9 +55,8 @@ impl Default for Settings {
             switch_margin: 20,
             mixed_port: 7890,
             control_port: 9090,
-            // 全局代理默认走「境外全走节点、国内只有大流量 CDN 直连」：
-            // 想连国内普通站点也直连的用户用规则代理，或在设置里打开「全局也直连国内」。
-            split_china: false,
+            // 全局代理固定「境外走节点、国内只直连大流量」：
+            // 国内站点直连由规则代理按完整清单负责。
             strict_global: false,
             custom_rules: Vec::new(),
             selected_node: String::new(),
@@ -144,6 +142,8 @@ impl Settings {
             self.tun_mtu = DEFAULT_TUN_MTU;
         }
         self.test_url = normalize_test_url(&self.test_url);
+        // 「全局直连国内」已移除：旧文件里的开关不再保留，也不再写回。
+        self.extra.remove("splitChina");
         self
     }
 

@@ -152,8 +152,6 @@ pub struct XfApp {
 
     pub port_input: String,
     pub tun_mode: bool,
-    /// 全局代理要不要也按国内清单分流（规则代理恒分流）。
-    pub split_china: bool,
     /// 严格全局：全局模式下连国内大流量也交给节点。
     pub strict_global: bool,
     /// 自定义规则多行文本（保存时逐行校验并规范）。
@@ -201,7 +199,6 @@ impl XfApp {
             store,
             port_input: u32::from(settings.mixed_port()).to_string(),
             tun_mode: settings.tun_enabled(),
-            split_china: settings.split_china,
             strict_global: settings.strict_global,
             custom_rules_input: settings.custom_rules.join("\n"),
             rule_test_input: String::new(),
@@ -582,7 +579,6 @@ impl XfApp {
         }
         let test_url = xf_core::settings::normalize_test_url(&self.test_url_input);
         let tun = self.tun_mode;
-        let split_china = self.split_china;
         let strict_global = self.strict_global;
         let custom_rules = match xf_core::config::normalize_custom_rules(
             &self
@@ -609,7 +605,6 @@ impl XfApp {
                     settings.mode = if tun { "tun" } else { "system" }.to_string();
                     settings.test_url = test_url;
                     settings.full_test_interval = interval;
-                    settings.split_china = split_china;
                     settings.strict_global = strict_global;
                     settings.custom_rules = saved_rules;
                 })
@@ -624,7 +619,6 @@ impl XfApp {
         self.settings.mixed_port = port;
         self.settings.mode = if tun { "tun" } else { "system" }.to_string();
         self.settings.full_test_interval = interval;
-        self.settings.split_china = split_china;
         self.settings.strict_global = strict_global;
         self.settings.custom_rules = custom_rules;
         self.custom_rules_input = self.settings.custom_rules.join("\n");

@@ -37,7 +37,6 @@ fn reads_legacy_file() {
     assert_eq!(settings.subscription_url, "https://example.com/sub");
     assert_eq!(settings.mode, "tun");
     assert!(settings.tun_enabled());
-    assert!(!settings.split_china);
     assert_eq!(settings.mixed_port(), 7890);
     assert_eq!(settings.control_port(), 9090);
     assert_eq!(settings.tun_mtu, 9000);
@@ -59,7 +58,6 @@ fn writes_the_same_key_names() {
         "switchMargin",
         "mixedPort",
         "controlPort",
-        "splitChina",
         "selectedNode",
         "pinnedNode",
         "tunStack",
@@ -161,6 +159,18 @@ fn strict_global_and_custom_rules_round_trip() {
     let broken = Settings::parse(r#"{"strictGlobal": true, "customRules": "oops"}"#);
     assert!(broken.custom_rules.is_empty());
     assert!(broken.strict_global);
+}
+
+#[test]
+fn removed_split_china_setting_is_ignored_and_dropped() {
+    let settings =
+        Settings::parse(r#"{"splitChina": true, "subscriptionUrl": "https://example.com/sub"}"#);
+    assert_eq!(settings.subscription_url, "https://example.com/sub");
+    let written = settings.to_json_value();
+    assert!(!written
+        .as_object()
+        .expect("对象")
+        .contains_key("splitChina"));
 }
 
 #[test]

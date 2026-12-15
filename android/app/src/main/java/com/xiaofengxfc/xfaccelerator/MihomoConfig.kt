@@ -44,8 +44,8 @@ object MihomoConfig {
         if (nodes.isEmpty()) throw IllegalStateException("没有可用节点，无法生成配置")
         // 域名清单在 xf-core 里（`CN_DIRECT_RULES` / `CN_BULK_DIRECT_RULES`），两端同一份：
         // - 全局代理：只有视频/下载这类大流量国内直连，其余走节点；
-        // - 规则代理：完整国内清单直连（splitChina=true），其余走节点；
-        // - 严格全局：连大流量也不直连（规则代理不受影响，由核心在 splitChina 下忽略）。
+        // - 规则代理：完整国内清单直连，其余走节点；
+        // - 严格全局：连大流量也不直连（规则代理不受影响）。
         val extraDirectRules = ArrayList<String>()
         extraDirectRules.add(PLAY_CACHE_DIRECT)
         val request = ConfigRequest(

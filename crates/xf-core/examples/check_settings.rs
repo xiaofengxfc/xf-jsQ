@@ -17,8 +17,8 @@ fn main() {
     println!("subscription={}", settings.subscription_url);
     println!("selectedNode={}", settings.selected_node);
     println!(
-        "splitChina={} samples={} tolerance={}",
-        settings.split_china, settings.samples, settings.tolerance
+        "samples={} tolerance={}",
+        settings.samples, settings.tolerance
     );
     println!("extra keys={:?}", settings.extra.keys().collect::<Vec<_>>());
     let round_trip = xf_core::settings::Settings::parse(&settings.to_json_pretty());

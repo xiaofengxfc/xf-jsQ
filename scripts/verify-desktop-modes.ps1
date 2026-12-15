@@ -1,8 +1,7 @@
-﻿# 电脑端（xf-desktop）真实连接自检：不依赖界面的点击，直接跑内核链路。
+# 电脑端（xf-desktop）真实连接自检：不依赖界面的点击，直接跑内核链路。
 #
 # 做五件事：
-#   1) 用全局代理跑一次真实连接，断言生成的 config.yaml 里没有国内直连规则
-#      （设置里打开了「全局也直连国内」时反过来断言有 GEOIP,CN）；
+#   1) 用全局代理跑一次真实连接，断言生成的 config.yaml 里没有 GEOIP,CN 国内直连规则；
 #   2) 用规则代理再跑一次，断言既有域名清单也有 GEOIP,CN,DIRECT——库随安装包内置，
 #      所以这条不再"看运气"；
 #   3) 断言内置库真的被复制进了数据目录；
@@ -84,17 +83,12 @@ function Run-Mode([string]$label, [string]$flag, [string[]]$expectRule, [string[
 $before = Read-Proxy
 Write-Output ("系统代理（测试前）: Enable=$($before.Enable) Server=$($before.Server)")
 
-# 全局代理要不要有 GEOIP,CN 取决于设置里的「全局也直连国内」与「严格全局」，
-# 硬写"一定没有"会在用户打开过开关的机器上误报。
+# 全局代理固定只直连国内大流量，不带 GEOIP,CN / 完整国内清单。
 # 同时在临时副本里注入一条已知自定义规则，验证它确实进了两种模式的规则表。
 $settingsFile = Join-Path $dataDir 'settings.json'
 $customRule = 'DOMAIN-SUFFIX,example.test,DIRECT'
-$splitChina = $false
-$strictGlobal = $false
 if (Test-Path $settingsFile) {
   $settingsObj = Get-Content $settingsFile -Raw | ConvertFrom-Json
-  $splitChina = $settingsObj.splitChina -eq $true
-  $strictGlobal = $settingsObj.strictGlobal -eq $true
 } else {
   $settingsObj = [pscustomobject]@{}
 }
@@ -105,11 +99,7 @@ if ($settingsObj.PSObject.Properties.Name -contains 'customRules') {
 }
 $settingsObj | ConvertTo-Json -Depth 20 | Set-Content -Path $settingsFile -Encoding UTF8
 
-if ($splitChina -and -not $strictGlobal) {
-  Run-Mode '全局代理' '--global' @('GEOSITE,cn', 'GEOIP,CN', $customRule) @()
-} else {
-  Run-Mode '全局代理' '--global' @($customRule) @('GEOIP,CN')
-}
+Run-Mode '全局代理' '--global' @($customRule) @('GEOIP,CN', 'GEOSITE,cn', 'DOMAIN-SUFFIX,cn,DIRECT')
 Run-Mode '规则代理' '--rule' @('DOMAIN-SUFFIX,cn,DIRECT', 'GEOSITE,cn', 'GEOIP,CN', $customRule) @()
 
 # 内置库随安装包放在 core/ 里，启动时要被复制进数据目录。

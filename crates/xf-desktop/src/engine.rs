@@ -342,9 +342,8 @@ fn settings_for_target(settings: &Settings, target: &AccelTarget, secret: &str) 
     match target {
         AccelTarget::Global => {
             // 全局代理：境外流量一条不漏走节点；国内大流量（视频/下载/商店 CDN）由
-            // 规则层固定直连。设置里打开「全局代理也直连国内站点」时按完整清单分流；
-            // 打开严格全局时连国内大流量也交给节点。
-            config.split_china = settings.split_china;
+            // 规则层固定直连。打开严格全局时连国内大流量也交给节点。
+            config.split_china = false;
             config.strict_global = settings.strict_global;
         }
         AccelTarget::Rule => {
@@ -777,13 +776,7 @@ impl Engine {
 
     /// 规则测试：按当前设置与目标生成规则表，离线判定一个域名/IP 会怎么走。
     pub fn test_rule(&self, input: &str) -> String {
-        let target = if self.connected {
-            self.target.clone()
-        } else if self.settings.split_china {
-            AccelTarget::Rule
-        } else {
-            AccelTarget::Global
-        };
+        let target = self.target.clone();
         let mut config = settings_for_target(&self.settings, &target, "");
         self.apply_geo_flags(&mut config);
         let rules = build_rules(&config);
@@ -2237,20 +2230,6 @@ mod tests {
         );
     }
 
-    /// 设置里打开「全局代理也直连国内站点」后，全局模式才按完整清单分流。
-    #[test]
-    fn global_target_splits_china_when_the_setting_is_on() {
-        let mut settings = base_settings();
-        settings.split_china = true;
-        let config = settings_for_target(&settings, &AccelTarget::Global, "s3cret");
-        let rules = build_rules(&config);
-        assert!(
-            rules.iter().any(|rule| rule == "DOMAIN-SUFFIX,cn,DIRECT"),
-            "打开开关后应直连国内站点: {rules:?}"
-        );
-        assert_eq!(rules.last().map(String::as_str), Some("MATCH,GAME"));
-    }
-
     /// 严格全局：全局模式下连国内大流量也交给节点；规则代理不受影响。
     #[test]
     fn strict_global_only_applies_to_the_global_target() {
@@ -2291,7 +2270,7 @@ mod tests {
     #[test]
     fn test_rule_explains_the_current_mode() {
         let mut engine = engine_with_nodes(&["香港 01"]);
-        engine.settings.split_china = true;
+        engine.target = AccelTarget::Rule;
         let result = engine.test_rule("www.example.cn");
         assert!(result.contains("规则代理"), "{result}");
         assert!(result.contains("DOMAIN-SUFFIX,cn,DIRECT"), "{result}");
