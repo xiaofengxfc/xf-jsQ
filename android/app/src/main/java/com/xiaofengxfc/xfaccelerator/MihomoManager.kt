@@ -56,6 +56,9 @@ object MihomoManager {
 
     fun newSecret(): String = UUID.randomUUID().toString().replace("-", "")
 
+    /** 当前内核连接的接口密钥：重建配置时要沿用，否则重载后控制接口会全部 401。 */
+    fun secret(): String = secret
+
     fun binaryPath(): File = File(appContext.applicationInfo.nativeLibraryDir, "libmihomo.so")
 
     /** 内核的数据目录：配置、core.log 与 geoip.metadb 都放在这里。 */
@@ -183,6 +186,25 @@ object MihomoManager {
         pid = 0
         running = false
         startedAt = 0L
+    }
+
+    /**
+     * 原地重载规则配置：同一内核、同一组端口，不断开 TUN 与现有连接。
+     * 失败只记日志并返回 false，调用方保留当前连接。
+     */
+    fun reloadConfig(config: String): Boolean {
+        if (!running) return false
+        val dir = dataDir ?: return false
+        return try {
+            val configFile = File(dir, "config.yaml")
+            configFile.writeText(config, Charsets.UTF_8)
+            val body = org.json.JSONObject().put("path", configFile.absolutePath).toString()
+            request("/configs?force=true", "PUT", body, 15000)
+            true
+        } catch (error: Exception) {
+            android.util.Log.w("XFMihomo", "热重载配置失败", error)
+            false
+        }
     }
 
     fun request(path: String, method: String = "GET", body: String? = null, timeoutMs: Int = 6000): String {

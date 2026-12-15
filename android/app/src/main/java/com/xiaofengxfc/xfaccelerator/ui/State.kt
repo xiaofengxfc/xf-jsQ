@@ -517,6 +517,16 @@ class XfUiState(
         }
     }
 
+    /** 开关切换即落盘：未点「保存」就离开页面或停止代理后，严格全局不会被还原成关闭。 */
+    fun setStrictGlobal(value: Boolean) {
+        scope.launch {
+            val patch = JSONObject().put("strictGlobal", value)
+            runCatching { withContext(Dispatchers.IO) { AppController.updateSettings(patch) } }
+                .onFailure { message = "保存失败：${it.message}" }
+            refreshSnapshot()
+        }
+    }
+
     /** 规则测试：按当前已保存的设置与模式，离线判断一个域名/IP 的走向。 */
     fun testRule(input: String, ruleMode: Boolean) {
         val target = input.trim()

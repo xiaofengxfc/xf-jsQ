@@ -1467,12 +1467,23 @@ object AppController {
     }
 
     fun updateSettings(body: JSONObject): JSONObject {
+        val previousStrict = prefs.strictGlobal
+        val previousRules = prefs.customRules
         if (body.has("autoSelect")) prefs.autoSelect = body.optBoolean("autoSelect", prefs.autoSelect)
         if (body.has("subscriptionUrl")) prefs.subscriptionUrl = body.optString("subscriptionUrl", prefs.subscriptionUrl)
         if (body.has("githubToken")) prefs.githubToken = body.optString("githubToken", prefs.githubToken)
         if (body.has("testUrl")) prefs.testUrl = body.optString("testUrl", prefs.testUrl)
         if (body.has("strictGlobal")) prefs.strictGlobal = body.optBoolean("strictGlobal", prefs.strictGlobal)
         if (body.has("customRules")) prefs.customRules = body.optString("customRules", prefs.customRules)
+        val strictChanged = previousStrict != prefs.strictGlobal
+        val rulesChanged = previousRules != prefs.customRules
+        // 已连接时原地热重载规则：严格全局/自定义规则只影响规则与 DNS，不需要断开连接，
+        // 改完设置代理也应保持连接。
+        if (connected && !connecting && !restarting && !recovering) {
+            if (rulesChanged || (strictChanged && activeScope == "global")) {
+                reloadRulesForSettings()
+            }
+        }
         if (body.has("autoInterval")) {
             prefs.autoInterval = maxOf(15, body.optInt("autoInterval", prefs.autoInterval))
             // 间隔改了就按新间隔重建循环（同一个值不会重复开线程）。
@@ -1482,6 +1493,32 @@ object AppController {
             if (prefs.autoSelect) startAutoLoop() else stopAutoLoop()
         }
         return statusJson()
+    }
+
+    /** 按当前设置重建规则并热重载内核；失败时保持现有连接，不影响代理。 */
+    private fun reloadRulesForSettings() {
+        val config = try {
+            MihomoConfig.build(
+                nodes,
+                0,
+                MihomoManager.secret(),
+                ruleMode = activeScope == "rule",
+                strictGlobal = prefs.strictGlobal,
+                customRules = customRulesList(),
+            )
+        } catch (error: Exception) {
+            log("应用新设置失败: " + (error.message ?: error.toString()), "error")
+            return
+        }
+        if (!MihomoManager.reloadConfig(config)) {
+            log("规则热更新失败，当前连接保持不变", "warn")
+            return
+        }
+        if (selected != null) runCatching { MihomoManager.select("GAME", selected!!) }
+        log(
+            if (activeScope == "rule") "规则代理设置已生效（连接保持）"
+            else "全局代理设置已生效（连接保持）"
+        )
     }
 
     fun toggleFavorite(name: String): JSONObject {

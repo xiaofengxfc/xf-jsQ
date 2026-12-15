@@ -204,8 +204,8 @@ class MihomoTileService : TileService() {
                 this,
                 Intent(this, MihomoVpnService::class.java)
                     .setAction(MihomoVpnService.ACTION_START)
-                    // 磁贴等同于代理页：一律全局代理。
-                    .putExtra(MihomoVpnService.EXTRA_SCOPE, "global")
+                    // 磁贴默认按规则代理启动。
+                    .putExtra(MihomoVpnService.EXTRA_SCOPE, "rule")
             )
             true
         } catch (error: Exception) {

@@ -185,7 +185,10 @@ fun SettingsScreen(state: XfUiState) {
                     title = "严格全局",
                     hint = "全局代理下连国内大流量也交给节点；规则代理不受影响",
                     checked = strictGlobal,
-                    onCheckedChange = { strictGlobal = it },
+                    onCheckedChange = {
+                        strictGlobal = it
+                        state.setStrictGlobal(it)
+                    },
                 )
                 Spacer(Modifier.height(12.dp))
                 Text("自定义规则", style = MaterialTheme.typography.titleMedium)

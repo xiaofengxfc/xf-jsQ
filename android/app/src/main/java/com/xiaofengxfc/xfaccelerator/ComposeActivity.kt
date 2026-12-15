@@ -153,10 +153,10 @@ private fun AppShell(activity: ComponentActivity, connectOnOpen: Boolean) {
     LaunchedEffect(Unit) {
         state.poll()
         state.refreshSubscriptions()
-        // 磁贴点按进来的情况：直接开始连接，不用用户再点一次。
+        // 磁贴点按进来的情况：按磁贴默认的规则代理开始连接，不用用户再点一次。
         if (connectOnOpen) {
             if (VpnService.prepare(activity) == null) {
-                state.connect("global")
+                state.connect("rule")
             } else {
                 state.showMessage("首次使用需要先授权 VPN")
             }
