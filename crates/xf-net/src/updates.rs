@@ -119,12 +119,29 @@ pub async fn download_to(
     target: &std::path::Path,
     expected_size: Option<u64>,
 ) -> Result<u64, String> {
+    download_to_with_progress(url, target, expected_size, |_, _| {}).await
+}
+
+/// 边下载边回报进度（已写字节数，总字节数）；电脑端更新弹窗靠它显示进度条。
+///
+/// 分块写盘，不再把整个安装包读进内存；任何失败都会清掉 `.part`，不留半截安装包。
+pub async fn download_to_with_progress<F>(
+    url: &str,
+    target: &std::path::Path,
+    expected_size: Option<u64>,
+    mut on_progress: F,
+) -> Result<u64, String>
+where
+    F: FnMut(u64, Option<u64>) + Send,
+{
+    use std::io::{BufWriter, Write};
+
     let client = reqwest::Client::builder()
         .user_agent(USER_AGENT)
         .timeout(Duration::from_secs(600))
         .build()
         .map_err(|error| format!("创建 HTTP 客户端失败: {error}"))?;
-    let response = client
+    let mut response = client
         .get(url)
         .send()
         .await
@@ -135,26 +152,53 @@ pub async fn download_to(
             response.status().as_u16()
         ));
     }
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|error| format!("读取更新包失败: {error}"))?;
-    if let Some(expected) = expected_size.filter(|value| *value > 0) {
-        if bytes.len() as u64 != expected {
-            return Err(format!(
-                "更新包长度不对（期望 {expected} 字节，实际 {} 字节），可能下载被截断",
-                bytes.len()
-            ));
-        }
-    }
+    let total = response
+        .content_length()
+        .filter(|value| *value > 0)
+        .or(expected_size.filter(|value| *value > 0));
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent).map_err(|error| format!("创建目录失败: {error}"))?;
     }
     let part = target.with_extension("part");
-    std::fs::write(&part, &bytes).map_err(|error| {
+    let mut file = match std::fs::File::create(&part) {
+        Ok(file) => BufWriter::new(file),
+        Err(error) => return Err(format!("写入更新包失败: {error}")),
+    };
+    on_progress(0, total);
+    let mut downloaded = 0_u64;
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if let Err(error) = file.write_all(&chunk) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&part);
+                    return Err(format!("写入更新包失败: {error}"));
+                }
+                downloaded += chunk.len() as u64;
+                on_progress(downloaded, total);
+            }
+            Ok(None) => break,
+            Err(error) => {
+                drop(file);
+                let _ = std::fs::remove_file(&part);
+                return Err(format!("读取更新包失败: {error}"));
+            }
+        }
+    }
+    if let Err(error) = file.flush() {
+        drop(file);
         let _ = std::fs::remove_file(&part);
-        format!("写入更新包失败: {error}")
-    })?;
+        return Err(format!("写入更新包失败: {error}"));
+    }
+    drop(file);
+    if let Some(expected) = expected_size.filter(|value| *value > 0) {
+        if downloaded != expected {
+            let _ = std::fs::remove_file(&part);
+            return Err(format!(
+                "更新包长度不对（期望 {expected} 字节，实际 {downloaded} 字节），可能下载被截断"
+            ));
+        }
+    }
     if std::fs::rename(&part, target).is_err() {
         let _ = std::fs::remove_file(target);
         std::fs::rename(&part, target).map_err(|error| {
@@ -162,7 +206,7 @@ pub async fn download_to(
             format!("替换更新包失败: {error}")
         })?;
     }
-    Ok(bytes.len() as u64)
+    Ok(downloaded)
 }
 
 /// 在产物里找安装包：优先级从高到低，找不到返回 None。

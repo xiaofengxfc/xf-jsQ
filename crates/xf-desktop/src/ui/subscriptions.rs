@@ -149,13 +149,13 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui) {
                                 app.remove_subscription(id, name.clone());
                             }
                             ui.add_space(6.0);
-                            if ghost_button(ui, "刷新", !busy).clicked() {
-                                app.refresh_subscription(id);
-                            }
-                            ui.add_space(6.0);
                             if ghost_button(ui, "改名", true).clicked() {
                                 app.sub_rename_id = Some(id);
                                 app.sub_rename_input = name.clone();
+                            }
+                            ui.add_space(6.0);
+                            if ghost_button(ui, "刷新", !busy).clicked() {
+                                app.refresh_subscription(id);
                             }
                         });
                     });

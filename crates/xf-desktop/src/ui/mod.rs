@@ -101,15 +101,33 @@ pub struct Toast {
     pub at: Instant,
 }
 
+/// 一次检查出来的可用更新（版本号、下载信息与已清洗的更新日志）。
+#[derive(Clone)]
+pub struct UpdateRelease {
+    pub version: String,
+    pub url: String,
+    pub file_name: String,
+    pub size: u64,
+    pub notes: Vec<String>,
+}
+
+#[derive(Clone)]
 pub enum UpdateState {
     Idle,
     Checking,
     Latest,
-    Available {
+    Available(UpdateRelease),
+    Downloading {
+        release: UpdateRelease,
+        downloaded: u64,
+        total: u64,
+    },
+    Downloaded {
+        release: UpdateRelease,
+        path: PathBuf,
+    },
+    Installing {
         version: String,
-        url: String,
-        size: u64,
-        notes: Vec<String>,
     },
     Failed(String),
 }
@@ -160,12 +178,17 @@ pub struct XfApp {
     pub rule_test_input: String,
     pub rule_test_result: Option<String>,
     pub test_url_input: String,
-    pub auto_interval_input: String,
 
     pub log_source: LogSource,
     pub log_only_errors: bool,
 
     pub update_state: UpdateState,
+    /// 更新弹窗是否打开：有可用更新、下载完成或启动后展示更新日志时弹出。
+    update_popup_open: bool,
+    /// 本版刚更新完时待展示的更新日志（版本号、条目）。
+    whats_new: Option<(String, Vec<String>)>,
+    /// 安装更新时用来退出主线程消息循环。
+    main_thread_id: u32,
 
     pub toast: Option<Toast>,
 
@@ -192,6 +215,9 @@ impl XfApp {
         store: crate::store::DataStore,
     ) -> Self {
         let favorite_nodes = store.load_favorites();
+        let whats_new = store
+            .take_pending_update()
+            .filter(|(version, _)| version == env!("CARGO_PKG_VERSION"));
         let mut app = Self {
             engine,
             runtime,
@@ -204,7 +230,6 @@ impl XfApp {
             rule_test_input: String::new(),
             rule_test_result: None,
             test_url_input: settings.test_url.clone(),
-            auto_interval_input: settings.full_test_interval.to_string(),
             settings,
             page: Page::Home,
             snapshot: None,
@@ -223,6 +248,9 @@ impl XfApp {
             log_source: LogSource::App,
             log_only_errors: false,
             update_state: UpdateState::Idle,
+            update_popup_open: false,
+            whats_new,
+            main_thread_id: xf_win::window::current_thread_id(),
             toast: None,
             op_busy: Arc::new(AtomicBool::new(false)),
             sub_busy: Arc::new(AtomicBool::new(false)),
@@ -572,11 +600,6 @@ impl XfApp {
             self.toast("端口需在 1024-65535 之间", true);
             return;
         }
-        let interval: u64 = self.auto_interval_input.trim().parse().unwrap_or(0);
-        if !(60..=3600).contains(&interval) {
-            self.toast("全量测速间隔需在 60-3600 秒之间", true);
-            return;
-        }
         let test_url = xf_core::settings::normalize_test_url(&self.test_url_input);
         let tun = self.tun_mode;
         let strict_global = self.strict_global;
@@ -604,7 +627,6 @@ impl XfApp {
                     settings.mixed_port = port;
                     settings.mode = if tun { "tun" } else { "system" }.to_string();
                     settings.test_url = test_url;
-                    settings.full_test_interval = interval;
                     settings.strict_global = strict_global;
                     settings.custom_rules = saved_rules;
                 })
@@ -618,7 +640,6 @@ impl XfApp {
         // 设置已经落盘，界面上的副本跟着更新（重连成功由 toast 告知）。
         self.settings.mixed_port = port;
         self.settings.mode = if tun { "tun" } else { "system" }.to_string();
-        self.settings.full_test_interval = interval;
         self.settings.strict_global = strict_global;
         self.settings.custom_rules = custom_rules;
         self.custom_rules_input = self.settings.custom_rules.join("\n");
@@ -639,6 +660,7 @@ impl XfApp {
         }
         self.update_busy.store(true, Ordering::SeqCst);
         self.update_state = UpdateState::Checking;
+        self.update_popup_open = false;
         let engine = self.engine.clone();
         let busy = self.update_busy.clone();
         self.runtime.spawn(async move {
@@ -653,29 +675,294 @@ impl XfApp {
                         Some(found) => {
                             let asset = xf_net::updates::pick_installer(&found.assets, &[".exe"])
                                 .or_else(|| found.assets.first());
-                            UpdateState::Available {
+                            UpdateState::Available(UpdateRelease {
                                 version: found.version.clone(),
                                 url: asset.map(|item| item.url.clone()).unwrap_or_default(),
+                                file_name: asset.map(|item| item.name.clone()).unwrap_or_default(),
                                 size: asset.map(|item| item.size).unwrap_or(0),
                                 notes: xf_net::updates::changelog_items(&found.notes),
-                            }
+                            })
                         }
                         None => UpdateState::Latest,
                     };
-                    // 结果写回界面的唯一通道：把状态放进 toast 不够，页面要长期显示。
-                    *UPDATE_SINK
-                        .lock()
-                        .unwrap_or_else(|broken| broken.into_inner()) = Some(state);
+                    publish_update_state(state);
                 }
                 Err(error) => {
-                    *UPDATE_SINK
-                        .lock()
-                        .unwrap_or_else(|broken| broken.into_inner()) =
-                        Some(UpdateState::Failed(error));
+                    publish_update_state(UpdateState::Failed(error));
                 }
             }
             busy.store(false, Ordering::SeqCst);
         });
+    }
+
+    /// 在软件内下载更新安装包；进度写进更新状态，弹窗与设置页同步显示。
+    pub fn download_update(&mut self, release: UpdateRelease) {
+        if self.update_busy.load(Ordering::SeqCst) {
+            return;
+        }
+        if release.url.trim().is_empty() {
+            self.toast("这个版本没有可下载的安装包", true);
+            return;
+        }
+        self.update_busy.store(true, Ordering::SeqCst);
+        self.update_popup_open = true;
+        self.update_state = UpdateState::Downloading {
+            release: release.clone(),
+            downloaded: 0,
+            total: release.size,
+        };
+        let busy = self.update_busy.clone();
+        let store = self.store.clone();
+        self.runtime.spawn(async move {
+            let target = store
+                .updates_dir()
+                .join(safe_file_name(&release.file_name, &release.version));
+            let mut last_report = Instant::now();
+            let progress_release = release.clone();
+            let expected = Some(release.size).filter(|value| *value > 0);
+            let result = xf_net::updates::download_to_with_progress(
+                &release.url,
+                &target,
+                expected,
+                move |downloaded, total| {
+                    let total = total.unwrap_or(progress_release.size);
+                    if downloaded == 0
+                        || last_report.elapsed() >= Duration::from_millis(120)
+                        || total == downloaded
+                    {
+                        last_report = Instant::now();
+                        publish_update_state(UpdateState::Downloading {
+                            release: progress_release.clone(),
+                            downloaded,
+                            total,
+                        });
+                    }
+                },
+            )
+            .await;
+            match result {
+                Ok(_) => {
+                    publish_update_state(UpdateState::Downloaded {
+                        release: release.clone(),
+                        path: target,
+                    });
+                }
+                Err(error) => {
+                    notify_call(format!("下载更新失败: {error}"), true);
+                    // 回到可用状态：弹窗还在，用户可以重试，不会丢掉更新日志。
+                    publish_update_state(UpdateState::Available(release));
+                }
+            }
+            busy.store(false, Ordering::SeqCst);
+        });
+    }
+
+    /// 退出前断开代理、启动安装程序；安装完成后重启会展示这一版的更新日志。
+    pub fn install_update(&mut self) {
+        let UpdateState::Downloaded { release, path } = self.update_state.clone() else {
+            return;
+        };
+        if !path.is_file() {
+            self.toast("安装包不存在，请重新下载", true);
+            return;
+        }
+        let _ = self
+            .store
+            .save_pending_update(&release.version, &release.notes);
+        self.update_state = UpdateState::Installing {
+            version: release.version.clone(),
+        };
+        self.update_busy.store(true, Ordering::SeqCst);
+        let engine = self.engine.clone();
+        let shared = self.shared.clone();
+        let store = self.store.clone();
+        let busy = self.update_busy.clone();
+        let main_thread_id = self.main_thread_id;
+        self.runtime.spawn(async move {
+            shared.cancel_test();
+            let disconnected = tokio::time::timeout(Duration::from_secs(8), async {
+                let mut guard = engine.lock().await;
+                guard.disconnect().await
+            })
+            .await;
+            if disconnected.is_err() {
+                let _ = xf_win::proxy::restore(store.data_dir());
+            }
+            let path_text = path.to_string_lossy().to_string();
+            if xf_win::admin::open_file(&path_text, "") {
+                xf_win::window::exit_message_loop(main_thread_id);
+                // 消息循环没能在时限内退出时强制结束，避免安装包一直等旧进程放手。
+                std::thread::spawn(|| {
+                    std::thread::sleep(Duration::from_secs(3));
+                    std::process::exit(0);
+                });
+            } else {
+                busy.store(false, Ordering::SeqCst);
+                notify_call("启动安装程序失败（可能取消了权限确认）".to_string(), true);
+                publish_update_state(UpdateState::Downloaded { release, path });
+            }
+        });
+    }
+
+    pub fn reopen_update_popup(&mut self) {
+        self.update_popup_open = true;
+    }
+
+    fn show_update_popup(&mut self, ctx: &egui::Context) {
+        if let Some((version, notes)) = self.whats_new.clone() {
+            let mut close = false;
+            show_modal(ctx, "whats-new-modal", 500.0, |ui| {
+                ui.label(bold("更新完成", 18.0, TEXT));
+                ui.add_space(6.0);
+                hint(ui, &format!("已更新到 v{version}"));
+                ui.add_space(12.0);
+                section_title(ui, "更新日志");
+                ui.add_space(8.0);
+                render_changelog(ui, &notes);
+                ui.add_space(14.0);
+                if primary_button(ui, "知道了", true).clicked() {
+                    close = true;
+                }
+            });
+            if close {
+                self.whats_new = None;
+            }
+            return;
+        }
+        if !self.update_popup_open {
+            return;
+        }
+        match self.update_state.clone() {
+            UpdateState::Available(release) => {
+                let mut download = false;
+                let mut close = false;
+                show_modal(ctx, "update-modal", 520.0, |ui| {
+                    ui.label(bold(format!("发现新版本 v{}", release.version), 18.0, TEXT));
+                    ui.add_space(5.0);
+                    hint(
+                        ui,
+                        &format!(
+                            "v{} → v{} · 安装包约 {}",
+                            env!("CARGO_PKG_VERSION"),
+                            release.version,
+                            format_size(release.size)
+                        ),
+                    );
+                    ui.add_space(12.0);
+                    section_title(ui, "更新日志");
+                    ui.add_space(8.0);
+                    render_changelog(ui, &release.notes);
+                    ui.add_space(14.0);
+                    ui.horizontal(|ui| {
+                        if primary_button(ui, "立即更新", true).clicked() {
+                            download = true;
+                        }
+                        ui.add_space(6.0);
+                        if ghost_button(ui, "稍后", true).clicked() {
+                            close = true;
+                        }
+                    });
+                });
+                if download {
+                    self.download_update(release);
+                }
+                if close {
+                    self.update_popup_open = false;
+                }
+            }
+            UpdateState::Downloading {
+                release,
+                downloaded,
+                total,
+            } => {
+                let mut hide = false;
+                show_modal(ctx, "update-modal", 520.0, |ui| {
+                    ui.label(bold(
+                        format!("正在下载更新 v{}", release.version),
+                        17.0,
+                        TEXT,
+                    ));
+                    ui.add_space(6.0);
+                    hint(ui, "安装包在软件内下载，完成后即可直接安装。");
+                    ui.add_space(12.0);
+                    let total = if total > 0 { total } else { release.size };
+                    let fraction = if total > 0 {
+                        (downloaded as f32 / total as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    ui.add(
+                        egui::ProgressBar::new(fraction)
+                            .desired_width(ui.available_width())
+                            .desired_height(8.0)
+                            .fill(PRIMARY)
+                            .rounding(egui::Rounding::same(4.0)),
+                    );
+                    ui.add_space(8.0);
+                    let detail = if total > 0 {
+                        format!(
+                            "{} / {} · {:.0}%",
+                            format_size(downloaded),
+                            format_size(total),
+                            fraction * 100.0
+                        )
+                    } else {
+                        format_size(downloaded)
+                    };
+                    hint(ui, &detail);
+                    ui.add_space(14.0);
+                    if ghost_button(ui, "后台下载", true).clicked() {
+                        hide = true;
+                    }
+                });
+                if hide {
+                    self.update_popup_open = false;
+                }
+            }
+            UpdateState::Downloaded { release, path } => {
+                let mut install = false;
+                let mut close = false;
+                show_modal(ctx, "update-modal", 480.0, |ui| {
+                    ui.label(bold(format!("更新已下载 v{}", release.version), 18.0, TEXT));
+                    ui.add_space(6.0);
+                    hint(
+                        ui,
+                        &format!(
+                            "安装包已保存到 {}，安装时程序会自动退出并还原系统代理。",
+                            path.display()
+                        ),
+                    );
+                    ui.add_space(12.0);
+                    section_title(ui, "更新日志");
+                    ui.add_space(8.0);
+                    render_changelog(ui, &release.notes);
+                    ui.add_space(14.0);
+                    ui.horizontal(|ui| {
+                        if primary_button(ui, "立即安装并重启", true).clicked() {
+                            install = true;
+                        }
+                        ui.add_space(6.0);
+                        if ghost_button(ui, "稍后", true).clicked() {
+                            close = true;
+                        }
+                    });
+                });
+                if install {
+                    self.install_update();
+                }
+                if close {
+                    self.update_popup_open = false;
+                }
+            }
+            UpdateState::Installing { version } => {
+                show_modal(ctx, "update-modal", 440.0, |ui| {
+                    ui.label(bold(format!("正在安装 v{version}"), 17.0, TEXT));
+                    ui.add_space(8.0);
+                    hint(ui, "正在退出程序并启动安装程序，请稍候…");
+                });
+            }
+            _ => {}
+        }
     }
 
     fn drain_async_results(&mut self) {
@@ -695,7 +982,28 @@ impl XfApp {
             .unwrap_or_else(|broken| broken.into_inner())
             .take();
         if let Some(state) = latest {
-            self.update_state = state;
+            let previous = std::mem::replace(&mut self.update_state, state);
+            match &self.update_state {
+                UpdateState::Available(_) => {
+                    if matches!(previous, UpdateState::Checking) {
+                        self.update_popup_open = true;
+                    }
+                }
+                UpdateState::Downloaded { .. } => {
+                    self.update_popup_open = true;
+                }
+                UpdateState::Latest => {
+                    if matches!(previous, UpdateState::Checking) {
+                        self.toast("已经是最新版本", false);
+                    }
+                }
+                UpdateState::Failed(error) => {
+                    if matches!(previous, UpdateState::Checking) {
+                        self.toast(format!("检查更新失败: {error}"), true);
+                    }
+                }
+                _ => {}
+            }
         }
         let status = SUB_STATUS
             .lock()
@@ -974,6 +1282,102 @@ pub fn truncate(text: &str, max_chars: usize) -> String {
     format!("{head}…")
 }
 
+/// 安装包文件名只保留安全字符；不是 `.exe` 或为空时按版本号兜底。
+pub fn safe_file_name(name: &str, version: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim_matches('.').trim_matches('_');
+    if cleaned.is_empty() || !cleaned.to_lowercase().ends_with(".exe") {
+        format!("XF-Accelerator-Setup-{version}.exe")
+    } else {
+        cleaned.to_string()
+    }
+}
+
+pub fn format_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    let value = bytes as f64;
+    if value >= MB {
+        format!("{:.1} MB", value / MB)
+    } else if value >= KB {
+        format!("{:.0} KB", value / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn publish_update_state(state: UpdateState) {
+    *UPDATE_SINK
+        .lock()
+        .unwrap_or_else(|broken| broken.into_inner()) = Some(state);
+}
+
+/// 更新弹窗的遮罩 + 居中卡片：窗口标题栏隐藏，正文里自己排标题与按钮。
+fn show_modal<R>(
+    ctx: &egui::Context,
+    id: &str,
+    width: f32,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let screen = ctx.screen_rect();
+    egui::Area::new(egui::Id::new(format!("{id}-backdrop")))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+            ui.painter()
+                .rect_filled(rect, egui::Rounding::ZERO, Color32::from_black_alpha(96));
+        });
+    egui::Area::new(egui::Id::new(id))
+        .order(egui::Order::Tooltip)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ctx, |ui| {
+            egui::Frame::none()
+                .fill(SURFACE)
+                .stroke(egui::Stroke::new(1.0_f32, BORDER))
+                .rounding(egui::Rounding::same(16.0))
+                .shadow(egui::epaint::Shadow {
+                    offset: Vec2::new(0.0, 8.0),
+                    blur: 24.0,
+                    spread: 0.0,
+                    color: Color32::from_black_alpha(28),
+                })
+                .inner_margin(egui::Margin::same(22.0))
+                .show(ui, |ui| {
+                    ui.set_width(width);
+                    add(ui)
+                })
+                .inner
+        })
+        .inner
+}
+
+fn render_changelog(ui: &mut egui::Ui, notes: &[String]) {
+    if notes.is_empty() {
+        hint(ui, "本次更新包含稳定性改进。");
+        return;
+    }
+    egui::ScrollArea::vertical()
+        .id_source("update-changelog")
+        .max_height(240.0)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 7.0;
+            for item in notes {
+                ui.label(RichText::new(format!("· {item}")).size(12.5).color(MUTED));
+            }
+        });
+}
+
 /// 后台任务不能直接碰 `self`：写一条提示就投进这个全局队列，界面每帧取走。
 ///
 /// 用全局静态而不是 thread_local——后台任务跑在 tokio 的工作线程上。
@@ -1118,12 +1522,14 @@ impl eframe::App for XfApp {
                     });
             }
         }
+
+        self.show_update_popup(ctx);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::truncate;
+    use super::{safe_file_name, truncate};
 
     /// 截断后总长度不超过上限（省略号算一个字符）。
     #[test]
@@ -1132,5 +1538,22 @@ mod tests {
         let cut = truncate("绝区零国际服节点", 4);
         assert_eq!(cut, "绝区零…");
         assert_eq!(cut.chars().count(), 4);
+    }
+
+    /// 安装包文件名要安全落盘：路径分隔符等字符会被替换，非 exe 时按版本兜底。
+    #[test]
+    fn installer_file_names_are_safe() {
+        assert_eq!(
+            safe_file_name("XF-Accelerator-Setup-0.9.0.exe", "0.9.0"),
+            "XF-Accelerator-Setup-0.9.0.exe"
+        );
+        assert_eq!(
+            safe_file_name("../evil/latest.yml", "0.9.0"),
+            "XF-Accelerator-Setup-0.9.0.exe"
+        );
+        assert_eq!(
+            safe_file_name("", "0.9.0"),
+            "XF-Accelerator-Setup-0.9.0.exe"
+        );
     }
 }

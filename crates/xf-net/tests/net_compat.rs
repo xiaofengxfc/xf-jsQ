@@ -299,6 +299,37 @@ async fn update_download_checks_length_and_writes_atomically() {
 }
 
 #[tokio::test]
+async fn update_download_reports_progress_while_streaming() {
+    let (base, _rx) = start_mock(vec![("/pkg", 200, b"installer-bytes".to_vec())]);
+    let dir = std::env::temp_dir().join(format!("xf-dl-progress-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let target = dir.join("setup.exe");
+    let url = format!("{base}/pkg");
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    let written = xf_net::updates::download_to_with_progress(
+        &url,
+        &target,
+        Some(15),
+        move |downloaded, total| {
+            sink.lock().unwrap().push((downloaded, total));
+        },
+    )
+    .await
+    .expect("下载应成功");
+    assert_eq!(written, 15);
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.first(), Some(&(0, Some(15))));
+    assert_eq!(seen.last(), Some(&(15, Some(15))));
+    assert!(seen.windows(2).all(|pair| pair[0].0 <= pair[1].0));
+    assert_eq!(
+        std::fs::read(&target).expect("文件应存在"),
+        b"installer-bytes"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn download_skips_a_broken_mirror() {
     let (base, _rx) = start_mock(vec![
         ("/bad", 500, b"server error".to_vec()),

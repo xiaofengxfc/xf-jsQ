@@ -7,7 +7,7 @@ class AppPrefs(context: Context) {
 
     init {
         // 旧版本用 accelScope 选择加速范围，现在范围由连接入口决定，顺手清掉遗留键。
-        prefs.edit().remove("accelScope").apply()
+        prefs.edit().remove("accelScope").remove("fullTestInterval").apply()
     }
 
     var subscriptionUrl: String
@@ -30,11 +30,6 @@ class AppPrefs(context: Context) {
     var autoInterval: Int
         get() = prefs.getInt("autoInterval", 60)
         set(value) = prefs.edit().putInt("autoInterval", value).apply()
-
-    /** 后台批量测速间隔（秒）：每轮测一批候选（当前线路 + 没测过的 + 最优 + 轮转补足）。 */
-    var fullTestInterval: Int
-        get() = prefs.getInt("fullTestInterval", 300)
-        set(value) = prefs.edit().putInt("fullTestInterval", value).apply()
 
     /** 用户手动指定过节点：为 true 时自动选路不再抢用户的选择。 */
     var pinnedNode: Boolean

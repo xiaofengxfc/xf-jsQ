@@ -84,6 +84,57 @@ impl DataStore {
         self.data_dir.join("favorites.json")
     }
 
+    /// 更新安装包下载目录：放在数据目录下，重启后还能继续安装，不会被系统清理临时目录。
+    pub fn updates_dir(&self) -> PathBuf {
+        self.data_dir.join("updates")
+    }
+
+    pub fn pending_update_path(&self) -> PathBuf {
+        self.data_dir.join("pending-update.json")
+    }
+
+    /// 启动安装程序前记下版本与更新日志：更新完成后重启，界面据此弹出「更新完成」。
+    pub fn save_pending_update(&self, version: &str, notes: &[String]) -> std::io::Result<()> {
+        self.ensure_dirs()?;
+        let document = serde_json::json!({
+            "version": version,
+            "notes": notes,
+        });
+        let text = serde_json::to_string_pretty(&document)
+            .map_err(|error| std::io::Error::other(format!("更新记录序列化失败: {error}")))?;
+        write_atomic(&self.pending_update_path(), &text)
+    }
+
+    /// 读取并删除待展示的更新日志：只在当前版本确实已经更新到位时返回。
+    pub fn take_pending_update(&self) -> Option<(String, Vec<String>)> {
+        let path = self.pending_update_path();
+        let text = read_text(&path).ok()?;
+        let _ = std::fs::remove_file(&path);
+        let document: serde_json::Value = serde_json::from_str(&text).ok()?;
+        let version = document
+            .get("version")
+            .and_then(|value| value.as_str())
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if version.is_empty() {
+            return None;
+        }
+        let notes = document
+            .get("notes")
+            .and_then(|value| value.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str())
+                    .map(|item| item.trim().to_string())
+                    .filter(|item| !item.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some((version, notes))
+    }
+
     /// 收藏的节点名（与设置分开存：改收藏不该触发内核重载，也不该被设置保存覆盖）。
     pub fn load_favorites(&self) -> Vec<String> {
         let Ok(text) = read_text(&self.favorites_path()) else {
@@ -647,6 +698,24 @@ mod tests {
             !store.settings_path().with_extension("json.tmp").exists(),
             "临时文件不该留在数据目录里"
         );
+        std::fs::remove_dir_all(store.user_dir()).ok();
+    }
+
+    /// 更新完成后重启要能弹出这一版的更新日志；读一次就清掉，不重复打扰。
+    #[test]
+    fn pending_update_round_trip_is_consumed_once() {
+        let store = temp_store();
+        store
+            .save_pending_update(
+                "0.9.0",
+                &["修复更新弹窗".to_string(), "软件内下载安装".to_string()],
+            )
+            .unwrap();
+        let pending = store.take_pending_update().expect("应读到待展示更新");
+        assert_eq!(pending.0, "0.9.0");
+        assert_eq!(pending.1, vec!["修复更新弹窗", "软件内下载安装"]);
+        assert!(store.take_pending_update().is_none(), "读过后应清掉");
+        assert!(!store.pending_update_path().exists());
         std::fs::remove_dir_all(store.user_dir()).ok();
     }
 }

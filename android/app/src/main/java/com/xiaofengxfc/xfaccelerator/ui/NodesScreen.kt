@@ -101,7 +101,13 @@ fun NodesScreen(state: XfUiState) {
             .fillMaxSize()
             .padding(horizontal = 16.dp),
     ) {
-        Spacer(Modifier.height(6.dp))
+        Spacer(Modifier.height(16.dp))
+        Column {
+            Text("节点", style = MaterialTheme.typography.headlineMedium)
+            Spacer(Modifier.height(4.dp))
+            Hint("延迟越低越好；手动选一条线路后会锁定它")
+        }
+        Spacer(Modifier.height(12.dp))
         if (subscriptions.isNotEmpty()) {
             LazyRow(
                 state = tabState,

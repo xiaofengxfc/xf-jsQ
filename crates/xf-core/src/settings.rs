@@ -22,7 +22,6 @@ pub struct Settings {
     pub auto_select: bool,
     pub test_url: String,
     pub auto_interval: u64,
-    pub full_test_interval: u64,
     pub samples: u32,
     pub switch_margin: u32,
     pub mixed_port: u32,
@@ -50,7 +49,6 @@ impl Default for Settings {
             auto_select: true,
             test_url: DEFAULT_TEST_URL.to_string(),
             auto_interval: 60,
-            full_test_interval: 300,
             samples: 3,
             switch_margin: 20,
             mixed_port: 7890,
@@ -142,8 +140,9 @@ impl Settings {
             self.tun_mtu = DEFAULT_TUN_MTU;
         }
         self.test_url = normalize_test_url(&self.test_url);
-        // 「全局直连国内」已移除：旧文件里的开关不再保留，也不再写回。
+        // 「全局直连国内」与「全量测速间隔」已移除：旧文件里的开关不再保留，也不再写回。
         self.extra.remove("splitChina");
+        self.extra.remove("fullTestInterval");
         self
     }
 

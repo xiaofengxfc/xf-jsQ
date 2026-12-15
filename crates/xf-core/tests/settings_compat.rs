@@ -53,7 +53,6 @@ fn writes_the_same_key_names() {
         "autoSelect",
         "testUrl",
         "autoInterval",
-        "fullTestInterval",
         "samples",
         "switchMargin",
         "mixedPort",
@@ -171,6 +170,19 @@ fn removed_split_china_setting_is_ignored_and_dropped() {
         .as_object()
         .expect("对象")
         .contains_key("splitChina"));
+}
+
+#[test]
+fn removed_full_test_interval_setting_is_ignored_and_dropped() {
+    let settings = Settings::parse(
+        r#"{"fullTestInterval": 600, "subscriptionUrl": "https://example.com/sub"}"#,
+    );
+    assert_eq!(settings.subscription_url, "https://example.com/sub");
+    let written = settings.to_json_value();
+    assert!(!written
+        .as_object()
+        .expect("对象")
+        .contains_key("fullTestInterval"));
 }
 
 #[test]

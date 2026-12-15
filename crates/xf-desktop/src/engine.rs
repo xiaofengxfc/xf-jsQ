@@ -1802,7 +1802,7 @@ impl Engine {
             }
             return "confirm";
         }
-        let interval_ms = (self.settings.full_test_interval as i64) * 1000;
+        let interval_ms = xf_core::session::FULL_TEST_DEFAULT_MS;
         let not_before = self
             .connected_at
             .map(xf_core::session::full_test_not_before)

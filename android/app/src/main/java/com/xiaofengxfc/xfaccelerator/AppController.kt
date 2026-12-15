@@ -37,6 +37,8 @@ object AppController {
      * 而不是把 178 个节点全扫一遍：绝大多数探测只是在重新确认"这条已知很慢"。
      */
     private const val TEST_BATCH_SIZE = 40
+    /** 后台批量测速间隔（秒）：不再提供设置项，固定 5 分钟一轮。 */
+    private const val FULL_TEST_INTERVAL_SECONDS = 300
 
     /**
      * 当前线路连续探测失败多少轮才整体重建。
@@ -870,7 +872,7 @@ object AppController {
      * 自动循环和回到前台补测都走这里：两处各写一套判定很容易走偏。
      */
     private fun runScheduledRound() {
-        val fullInterval = maxOf(60, prefs.fullTestInterval)
+        val fullInterval = FULL_TEST_INTERVAL_SECONDS
         val due = System.currentTimeMillis() - lastFullTestAt >= fullInterval * 1000L
         if (!due) {
             probeCurrentNode()

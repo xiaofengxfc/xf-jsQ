@@ -1,6 +1,6 @@
 //! 设置页：连接参数、关于、检查更新。
 
-use super::{truncate, Snapshot, UpdateState, XfApp};
+use super::{format_size, truncate, Snapshot, UpdateRelease, UpdateState, XfApp};
 use crate::theme::*;
 use eframe::egui;
 use egui::RichText;
@@ -72,19 +72,6 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                         );
                     },
                 );
-                ui.end_row();
-
-                ui.label(RichText::new("全量测速间隔").size(12.5).color(MUTED));
-                ui.horizontal(|ui| {
-                    ui.allocate_ui_with_layout(
-                        egui::Vec2::new(90.0, 32.0),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            text_field(ui, &mut app.auto_interval_input, "300");
-                        },
-                    );
-                    hint(ui, "秒，范围 60-3600");
-                });
                 ui.end_row();
             });
 
@@ -219,7 +206,8 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
     card(ui, 18.0, |ui| {
         section_title(ui, "检查更新");
         ui.add_space(6.0);
-        match &app.update_state {
+        let state = app.update_state.clone();
+        match &state {
             UpdateState::Idle => hint(ui, "从 GitHub 取最新版本号与更新日志。"),
             UpdateState::Checking => hint(ui, "正在检查…"),
             UpdateState::Latest => hint(ui, "已经是最新版本。"),
@@ -230,49 +218,47 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                         .color(DANGER),
                 );
             }
-            UpdateState::Available {
-                version,
-                url,
-                size,
-                notes,
-            } => {
+            UpdateState::Available(release) => show_available(app, ui, release),
+            UpdateState::Downloading {
+                release,
+                downloaded,
+                total,
+            } => show_downloading(ui, release, *downloaded, *total),
+            UpdateState::Downloaded { release, path } => {
                 ui.horizontal(|ui| {
-                    pill(ui, &format!("v{version}"), SUCCESS, SUCCESS_SOFT);
-                    hint(
-                        ui,
-                        &if *size > 0 {
-                            format!("安装包约 {:.1} MB", *size as f64 / 1024.0 / 1024.0)
-                        } else {
-                            "有新版本可用".to_string()
-                        },
-                    );
+                    pill(ui, &format!("v{}", release.version), SUCCESS, SUCCESS_SOFT);
+                    hint(ui, "安装包已下载完成");
                 });
-                if !notes.is_empty() {
-                    ui.add_space(8.0);
-                    for item in notes.iter().take(6) {
-                        ui.label(RichText::new(format!("· {item}")).size(12.0).color(MUTED));
-                    }
-                }
+                ui.add_space(8.0);
+                hint(
+                    ui,
+                    &format!(
+                        "将启动安装程序并退出当前程序（{}）",
+                        truncate(&path.to_string_lossy(), 60)
+                    ),
+                );
                 ui.add_space(10.0);
-                let url = url.clone();
                 ui.horizontal(|ui| {
-                    if primary_button(ui, "打开发布页", !url.is_empty()).clicked() {
-                        let _ = xf_win::admin::open_file(&url, "");
+                    if primary_button(ui, "立即安装", true).clicked() {
+                        app.install_update();
                     }
                     ui.add_space(6.0);
-                    if ghost_button(
-                        ui,
-                        "重新检查",
-                        !app.update_busy.load(std::sync::atomic::Ordering::SeqCst),
-                    )
-                    .clicked()
-                    {
-                        app.check_update();
+                    if ghost_button(ui, "查看更新日志", true).clicked() {
+                        app.reopen_update_popup();
                     }
                 });
             }
+            UpdateState::Installing { version } => {
+                hint(ui, &format!("正在退出并启动 v{version} 的安装程序…"));
+            }
         }
-        if !matches!(app.update_state, UpdateState::Available { .. }) {
+        if matches!(
+            state,
+            UpdateState::Idle
+                | UpdateState::Checking
+                | UpdateState::Latest
+                | UpdateState::Failed(_)
+        ) {
             ui.add_space(10.0);
             let busy_update = app.update_busy.load(std::sync::atomic::Ordering::SeqCst);
             if ghost_button(ui, "检查更新", !busy_update).clicked() {
@@ -280,4 +266,77 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
             }
         }
     });
+}
+
+fn show_available(app: &mut XfApp, ui: &mut egui::Ui, release: &UpdateRelease) {
+    ui.horizontal(|ui| {
+        pill(ui, &format!("v{}", release.version), SUCCESS, SUCCESS_SOFT);
+        hint(
+            ui,
+            &if release.size > 0 {
+                format!("安装包约 {}", format_size(release.size))
+            } else {
+                "有新版本可用".to_string()
+            },
+        );
+    });
+    if !release.notes.is_empty() {
+        ui.add_space(8.0);
+        for item in release.notes.iter().take(6) {
+            ui.label(RichText::new(format!("· {item}")).size(12.0).color(MUTED));
+        }
+    }
+    ui.add_space(10.0);
+    ui.horizontal(|ui| {
+        if primary_button(ui, "立即更新", !release.url.is_empty()).clicked() {
+            app.download_update(release.clone());
+        }
+        ui.add_space(6.0);
+        if ghost_button(ui, "查看更新日志", true).clicked() {
+            app.reopen_update_popup();
+        }
+        ui.add_space(6.0);
+        if ghost_button(
+            ui,
+            "重新检查",
+            !app.update_busy.load(std::sync::atomic::Ordering::SeqCst),
+        )
+        .clicked()
+        {
+            app.check_update();
+        }
+    });
+}
+
+fn show_downloading(ui: &mut egui::Ui, release: &UpdateRelease, downloaded: u64, total: u64) {
+    ui.horizontal(|ui| {
+        pill(ui, &format!("v{}", release.version), SUCCESS, SUCCESS_SOFT);
+        hint(ui, "正在软件内下载安装包…");
+    });
+    ui.add_space(10.0);
+    let total = if total > 0 { total } else { release.size };
+    let fraction = if total > 0 {
+        (downloaded as f32 / total as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    ui.add(
+        egui::ProgressBar::new(fraction)
+            .desired_width(ui.available_width())
+            .desired_height(8.0)
+            .fill(PRIMARY)
+            .rounding(egui::Rounding::same(4.0)),
+    );
+    ui.add_space(8.0);
+    let detail = if total > 0 {
+        format!(
+            "{} / {} · {:.0}%",
+            format_size(downloaded),
+            format_size(total),
+            fraction * 100.0
+        )
+    } else {
+        format_size(downloaded)
+    };
+    hint(ui, &detail);
 }
