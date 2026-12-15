@@ -115,10 +115,10 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                 ui,
                 width,
                 "全局代理",
-                "境外流量全走节点，国内视频与下载直连",
+                "所有流量走节点",
                 global_active,
                 !busy && node_count > 0,
-                "境外流量交给节点；默认只把国内视频/下载这类大流量留在本地，设置里可开严格全局",
+                "不做规则分流，所有流量交给节点",
             );
             ui.add_space(12.0);
             let rule_card = mode_card(

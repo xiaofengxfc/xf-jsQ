@@ -441,22 +441,6 @@ pub fn text_field(ui: &mut Ui, value: &mut String, hint_text: &str) -> Response 
     .on_hover_cursor(egui::CursorIcon::Text)
 }
 
-/// 多行输入框（自定义规则）：和单行输入框同一套字体、圆角与内边距。
-pub fn multiline_field(ui: &mut Ui, value: &mut String, hint_text: &str, rows: usize) -> Response {
-    ui.add(
-        egui::TextEdit::multiline(value)
-            .hint_text(RichText::new(hint_text).size(12.5).color(FAINT))
-            .font(FontSelection::FontId(FontId::new(
-                13.0,
-                FontFamily::Monospace,
-            )))
-            .desired_width(f32::INFINITY)
-            .desired_rows(rows)
-            .margin(egui::Margin::symmetric(10.0, 7.0)),
-    )
-    .on_hover_cursor(egui::CursorIcon::Text)
-}
-
 /// 空状态：一块安静的区域，说明「为什么这里是空的、下一步点哪」。
 pub fn empty_state(ui: &mut Ui, title: &str, detail: &str) {
     ui.add_space(24.0);

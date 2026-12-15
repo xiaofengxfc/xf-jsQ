@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use xf_core::config::{build_config, build_rules, render_yaml, ConfigSettings, TunnelMode};
+use xf_core::config::{build_config, render_yaml, ConfigSettings, TunnelMode};
 use xf_core::latency::BACKUP_TEST_URLS;
 use xf_core::protocols::ProxyNode;
 use xf_core::session::{
@@ -341,15 +341,12 @@ fn settings_for_target(settings: &Settings, target: &AccelTarget, secret: &str) 
     config.secret = secret.to_string();
     match target {
         AccelTarget::Global => {
-            // 全局代理：境外流量一条不漏走节点；国内大流量（视频/下载/商店 CDN）由
-            // 规则层固定直连。打开严格全局时连国内大流量也交给节点。
+            // 全局代理：不做规则分流，所有流量交给节点。
             config.split_china = false;
-            config.strict_global = settings.strict_global;
         }
         AccelTarget::Rule => {
-            // 规则代理：国内域名直连，其余走节点。严格全局只属于全局模式。
+            // 规则代理：国内域名直连，其余走节点。
             config.split_china = true;
-            config.strict_global = false;
         }
     }
     config.custom_rules = settings.custom_rules.clone();
@@ -772,21 +769,6 @@ impl Engine {
     fn apply_geo_flags(&self, config_settings: &mut ConfigSettings) {
         config_settings.platform.geoip_available = geoip_available(&self.store);
         config_settings.platform.geosite_available = geosite_available(&self.store);
-    }
-
-    /// 规则测试：按当前设置与目标生成规则表，离线判定一个域名/IP 会怎么走。
-    pub fn test_rule(&self, input: &str) -> String {
-        let target = self.target.clone();
-        let mut config = settings_for_target(&self.settings, &target, "");
-        self.apply_geo_flags(&mut config);
-        let rules = build_rules(&config);
-        let label = target.label();
-        format!(
-            "按当前{}规则（{} 条）：{}",
-            label,
-            rules.len(),
-            xf_core::config::explain_rule(&rules, input)
-        )
     }
 
     /// 连上：挑空闲端口 → 写配置 → 清残留 → 拉起内核 → 等接口就绪 → 测速选路。
@@ -2205,75 +2187,31 @@ mod tests {
         Settings::parse("{}")
     }
 
-    /// 全局代理：境外流量全走节点，国内只放行大流量（视频/下载）直连。
+    /// 全局代理不做规则：只有兜底把全部流量交给节点。
     #[test]
-    fn global_target_directs_domestic_bulk_traffic() {
-        let config = settings_for_target(&base_settings(), &AccelTarget::Global, "s3cret");
-        let rules = build_rules(&config);
-        assert_eq!(rules.last().map(String::as_str), Some("MATCH,GAME"));
-        assert!(
-            rules
-                .iter()
-                .any(|rule| rule == "DOMAIN-SUFFIX,hdslb.com,DIRECT"),
-            "全局代理应直连国内视频 CDN: {rules:?}"
-        );
-        // 普通国内站点在全局模式下仍走节点——那是规则代理的活。
-        assert!(
-            !rules
-                .iter()
-                .any(|rule| rule == "DOMAIN-SUFFIX,taobao.com,DIRECT"),
-            "全局代理不该把普通国内站点直连: {rules:?}"
-        );
-        assert!(
-            !rules.iter().any(|rule| rule.starts_with("GEOIP,CN")),
-            "没打开国内分流时不该带 IP 级直连: {rules:?}"
-        );
-    }
-
-    /// 严格全局：全局模式下连国内大流量也交给节点；规则代理不受影响。
-    #[test]
-    fn strict_global_only_applies_to_the_global_target() {
+    fn global_target_uses_only_the_catch_all_rule() {
         let mut settings = base_settings();
-        settings.strict_global = true;
-        let global = settings_for_target(&settings, &AccelTarget::Global, "s3cret");
-        let rules = build_rules(&global);
-        assert!(
-            !rules.iter().any(|rule| rule.contains("hdslb.com")),
-            "严格全局不该直连国内大流量: {rules:?}"
-        );
-        assert_eq!(rules.last().map(String::as_str), Some("MATCH,GAME"));
-
-        let rule = settings_for_target(&settings, &AccelTarget::Rule, "s3cret");
-        let rules = build_rules(&rule);
-        assert!(rules.iter().any(|rule| rule == "DOMAIN-SUFFIX,cn,DIRECT"));
+        settings.custom_rules = vec!["DOMAIN-SUFFIX,example.com,DIRECT".to_string()];
+        let config = settings_for_target(&settings, &AccelTarget::Global, "s3cret");
+        assert_eq!(build_rules(&config), vec!["MATCH,GAME"]);
     }
 
-    /// 自定义规则随设置进入两种模式的规则表。
+    /// 自定义规则只随规则代理进入规则表，全局代理不做规则。
     #[test]
-    fn custom_rules_reach_both_targets() {
+    fn custom_rules_only_apply_to_the_rule_target() {
         let mut settings = base_settings();
         settings.custom_rules = vec![
             "DOMAIN-SUFFIX,example.com,DIRECT".to_string(),
             "DOMAIN,blocked.test,GAME".to_string(),
         ];
-        for target in [AccelTarget::Global, AccelTarget::Rule] {
-            let config = settings_for_target(&settings, &target, "s3cret");
-            let rules = build_rules(&config);
-            assert!(rules
-                .iter()
-                .any(|rule| rule == "DOMAIN-SUFFIX,example.com,DIRECT"));
-            assert!(rules.iter().any(|rule| rule == "DOMAIN,blocked.test,GAME"));
-        }
-    }
-
-    /// 规则测试按当前模式与设置给出可读结论。
-    #[test]
-    fn test_rule_explains_the_current_mode() {
-        let mut engine = engine_with_nodes(&["香港 01"]);
-        engine.target = AccelTarget::Rule;
-        let result = engine.test_rule("www.example.cn");
-        assert!(result.contains("规则代理"), "{result}");
-        assert!(result.contains("DOMAIN-SUFFIX,cn,DIRECT"), "{result}");
+        let global = settings_for_target(&settings, &AccelTarget::Global, "s3cret");
+        assert_eq!(build_rules(&global), vec!["MATCH,GAME"]);
+        let rule = settings_for_target(&settings, &AccelTarget::Rule, "s3cret");
+        let rules = build_rules(&rule);
+        assert!(rules
+            .iter()
+            .any(|rule| rule == "DOMAIN-SUFFIX,example.com,DIRECT"));
+        assert!(rules.iter().any(|rule| rule == "DOMAIN,blocked.test,GAME"));
     }
 
     /// 有 GeoIP / GeoSite 数据库时，IP 级与域名库兜底排在域名规则之后、兜底规则之前。

@@ -55,7 +55,7 @@ fn system_mode_keeps_tun_off() {
     assert_eq!(config.proxy_groups[0].kind, "select");
     assert_eq!(config.proxy_groups[0].proxies, vec!["A", "B"]);
     assert_eq!(config.find_process_mode, "strict");
-    // 连接目标只有全局代理：兜底规则把流量交给节点组。
+    // 全局代理不做规则：不能出现任何非 MATCH 规则。
     assert_eq!(config.rules.last().map(String::as_str), Some("MATCH,GAME"));
 }
 
@@ -66,11 +66,8 @@ fn tun_mode_turns_on_the_adapter_and_fake_ip() {
     assert!(config.tun.enable);
     assert_eq!(config.dns.enhanced_mode, "fake-ip");
     assert_eq!(config.tun.mtu, 9000);
-    // TUN 接管整机流量后，国内大流量仍要留在本地。
-    assert!(config
-        .rules
-        .iter()
-        .any(|rule| rule == "DOMAIN-SUFFIX,hdslb.com,DIRECT"));
+    // TUN 接管整机流量后，全局代理仍不加任何分流规则，全部走节点。
+    assert_eq!(config.rules, vec!["MATCH,GAME"]);
     assert_eq!(config.rules.last().map(String::as_str), Some("MATCH,GAME"));
 }
 
@@ -86,7 +83,8 @@ fn yaml_keeps_chinese_and_emoji_names() {
 
 #[test]
 fn private_networks_stay_direct_and_come_first() {
-    let settings = settings();
+    let mut settings = settings();
+    settings.split_china = true;
     let config = build(TunnelMode::Tun, &settings);
     let last_private = config
         .rules
@@ -107,31 +105,19 @@ fn private_networks_stay_direct_and_come_first() {
 }
 
 #[test]
-fn global_directs_bulk_downloads_without_the_china_split() {
-    let settings = settings();
+fn global_mode_has_no_rules_and_sends_everything_to_proxy() {
+    let mut settings = settings();
+    settings.custom_rules = vec!["DOMAIN-SUFFIX,example.test,DIRECT".to_string()];
+    settings.platform.extra_direct_rules = vec!["IP-CIDR,1.2.3.4/32,DIRECT".to_string()];
+    settings.platform.geosite_available = true;
+    settings.platform.geoip_available = true;
     let config = build(TunnelMode::Tun, &settings);
-    assert_eq!(config.rules.last().map(String::as_str), Some("MATCH,GAME"));
-    assert!(!config.rules.iter().any(|rule| rule == "MATCH,DIRECT"));
-    // 国内大流量（视频/下载/商店 CDN）直连：它们占满的是节点带宽。
-    assert!(config
-        .rules
-        .iter()
-        .any(|rule| rule == "DOMAIN-SUFFIX,hdslb.com,DIRECT"));
-    assert!(config
-        .rules
-        .iter()
-        .any(|rule| rule == "DOMAIN-SUFFIX,pan.baidu.com,DIRECT"));
-    // 没开国内分流时，普通国内站点仍走节点。
-    assert!(!config
-        .rules
-        .iter()
-        .any(|rule| rule == "DOMAIN-SUFFIX,taobao.com,DIRECT"));
-    // 游戏平台的下载节点不再单独直连。
-    assert!(!config.rules.iter().any(|rule| rule.contains("steam")));
+    assert_eq!(config.rules, vec!["MATCH,GAME"]);
+    assert!(config.dns.nameserver_policy.is_empty());
 }
 
 #[test]
-fn global_splits_china_when_enabled() {
+fn rule_proxy_splits_china() {
     let mut settings = settings();
     settings.split_china = true;
     let config = build(TunnelMode::Tun, &settings);
@@ -240,6 +226,7 @@ fn android_platform_options_are_serialized() {
 #[test]
 fn android_platform_rules_keep_play_cache_direct() {
     let mut settings = settings();
+    settings.split_china = true;
     settings.platform.extra_direct_rules =
         vec!["IP-CIDR,203.208.32.0/19,DIRECT,no-resolve".to_string()];
     let config = build(TunnelMode::Tun, &settings);
@@ -256,16 +243,7 @@ fn android_platform_rules_keep_play_cache_direct() {
 #[test]
 fn config_defaults_match_the_legacy_file() {
     let config = build_rules(&ConfigSettings::default());
-    assert_eq!(config.last().map(String::as_str), Some("MATCH,GAME"));
-    // 私网规则 10 条：5 条 IPv4 + 2 条 IPv6（前缀都是 IP-CIDR）+ 3 条域名。
-    assert_eq!(
-        config
-            .iter()
-            .filter(|rule| rule.starts_with("IP-CIDR"))
-            .count(),
-        7
-    );
-    assert!(config.iter().any(|rule| rule == "DOMAIN,localhost,DIRECT"));
+    assert_eq!(config, vec!["MATCH,GAME"]);
 }
 
 #[test]
@@ -329,38 +307,6 @@ fn custom_rules_are_validated_and_land_before_the_china_list() {
 }
 
 #[test]
-fn strict_global_directs_nothing_except_private_and_custom() {
-    let mut settings = settings();
-    settings.strict_global = true;
-    settings.custom_rules = vec!["DOMAIN,keep-direct.test,DIRECT".to_string()];
-    let config = build(TunnelMode::Tun, &settings);
-    assert_eq!(config.rules.last().map(String::as_str), Some("MATCH,GAME"));
-    assert!(config
-        .rules
-        .iter()
-        .any(|rule| rule == "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve"));
-    assert!(config
-        .rules
-        .iter()
-        .any(|rule| rule == "DOMAIN,keep-direct.test,DIRECT"));
-    assert!(
-        !config
-            .rules
-            .iter()
-            .any(|rule| rule.contains("hdslb.com") || rule == "DOMAIN-SUFFIX,cn,DIRECT"),
-        "严格全局不该带任何国内直连清单: {:?}",
-        config.rules
-    );
-    // 严格全局也不把国内域名交给国内 DNS：否则流量走了节点、DNS 仍泄漏给国内解析器。
-    assert!(!config.dns.nameserver_policy.contains_key("+.baidu.com"));
-    assert!(!config.dns.nameserver_policy.contains_key("geosite:cn"));
-    assert!(config
-        .dns
-        .nameserver_policy
-        .contains_key("+.msftconnecttest.com"));
-}
-
-#[test]
 fn geosite_and_geoip_are_added_only_when_the_database_is_available() {
     let mut settings = settings();
     settings.split_china = true;
@@ -409,6 +355,7 @@ fn geosite_and_geoip_are_added_only_when_the_database_is_available() {
 #[test]
 fn dns_splits_china_and_foreign_and_returns_local_names_to_system() {
     let mut settings = settings();
+    settings.split_china = true;
     settings.platform.geosite_available = true;
     let config = build(TunnelMode::Tun, &settings);
     // 默认 nameserver 带 #GAME：境外域名经节点解析，不经国内 DNS。

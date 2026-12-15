@@ -52,27 +52,6 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                     }
                 });
                 ui.end_row();
-
-                ui.label(RichText::new("严格全局").size(12.5).color(MUTED));
-                ui.horizontal(|ui| {
-                    toggle_chip(ui, "所有流量走节点", &mut app.strict_global);
-                    hint(ui, "开启后连国内视频/下载也不直连（规则代理不受影响）");
-                });
-                ui.end_row();
-
-                ui.label(RichText::new("测速地址").size(12.5).color(MUTED));
-                ui.allocate_ui_with_layout(
-                    egui::Vec2::new(320.0, 32.0),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        text_field(
-                            ui,
-                            &mut app.test_url_input,
-                            "https://www.gstatic.com/generate_204",
-                        );
-                    },
-                );
-                ui.end_row();
             });
 
         ui.add_space(16.0);
@@ -83,56 +62,6 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
             ui.add_space(8.0);
             hint(ui, "改端口后旧端口会释放，正在用代理的程序需要重连一次。");
         });
-    });
-
-    ui.add_space(12.0);
-
-    // ---------------------------------------------------------------- 规则
-    card(ui, 20.0, |ui| {
-        section_title(ui, "自定义规则");
-        ui.add_space(6.0);
-        hint(
-            ui,
-            "每行一条：类型,值,目标。目标只能是 DIRECT（直连）或 GAME（走节点）；支持 DOMAIN / DOMAIN-SUFFIX / DOMAIN-KEYWORD / IP-CIDR / IP-CIDR6 / PROCESS-NAME / GEOSITE / GEOIP。规则排在私网之后、国内直连清单之前，按输入顺序生效。",
-        );
-        ui.add_space(10.0);
-        multiline_field(
-            ui,
-            &mut app.custom_rules_input,
-            "DOMAIN-SUFFIX,example.com,DIRECT\nPROCESS-NAME,game.exe,GAME",
-            5,
-        );
-    });
-
-    ui.add_space(12.0);
-
-    // ---------------------------------------------------------------- 规则测试
-    card(ui, 20.0, |ui| {
-        section_title(ui, "规则测试");
-        ui.add_space(6.0);
-        hint(
-            ui,
-            "按当前设置生成规则表，判断一个域名/IP 会命中哪条规则（GeoSite/GeoIP 需内核数据库，只作提示）。",
-        );
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            ui.allocate_ui_with_layout(
-                egui::Vec2::new(320.0, 32.0),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    text_field(ui, &mut app.rule_test_input, "例如 github.com 或 1.1.1.1");
-                },
-            );
-            ui.add_space(8.0);
-            if primary_button(ui, "测试", !busy && !app.rule_test_input.trim().is_empty()).clicked()
-            {
-                app.test_rule();
-            }
-        });
-        if let Some(result) = app.rule_test_result.clone() {
-            ui.add_space(10.0);
-            ui.label(RichText::new(result).size(12.5).color(MUTED));
-        }
     });
 
     ui.add_space(12.0);

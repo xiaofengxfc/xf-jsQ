@@ -1,7 +1,7 @@
 # 电脑端（xf-desktop）真实连接自检：不依赖界面的点击，直接跑内核链路。
 #
 # 做五件事：
-#   1) 用全局代理跑一次真实连接，断言生成的 config.yaml 里没有 GEOIP,CN 国内直连规则；
+#   1) 用全局代理跑一次真实连接，断言生成的 config.yaml 里没有任何分流规则，只有 MATCH,GAME；
 #   2) 用规则代理再跑一次，断言既有域名清单也有 GEOIP,CN,DIRECT——库随安装包内置，
 #      所以这条不再"看运气"；
 #   3) 断言内置库真的被复制进了数据目录；
@@ -83,8 +83,8 @@ function Run-Mode([string]$label, [string]$flag, [string[]]$expectRule, [string[
 $before = Read-Proxy
 Write-Output ("系统代理（测试前）: Enable=$($before.Enable) Server=$($before.Server)")
 
-# 全局代理固定只直连国内大流量，不带 GEOIP,CN / 完整国内清单。
-# 同时在临时副本里注入一条已知自定义规则，验证它确实进了两种模式的规则表。
+# 全局代理不做规则，所有流量走节点；规则代理带完整国内清单。
+# 同时在临时副本里注入一条已知自定义规则，验证它只进规则代理规则表。
 $settingsFile = Join-Path $dataDir 'settings.json'
 $customRule = 'DOMAIN-SUFFIX,example.test,DIRECT'
 if (Test-Path $settingsFile) {
@@ -99,7 +99,7 @@ if ($settingsObj.PSObject.Properties.Name -contains 'customRules') {
 }
 $settingsObj | ConvertTo-Json -Depth 20 | Set-Content -Path $settingsFile -Encoding UTF8
 
-Run-Mode '全局代理' '--global' @($customRule) @('GEOIP,CN', 'GEOSITE,cn', 'DOMAIN-SUFFIX,cn,DIRECT')
+Run-Mode '全局代理' '--global' @() @('GEOIP,CN', 'GEOSITE,cn', 'DOMAIN-SUFFIX,cn,DIRECT', 'DOMAIN-SUFFIX,hdslb.com,DIRECT', 'IP-CIDR,192.168.0.0/16,DIRECT', $customRule)
 Run-Mode '规则代理' '--rule' @('DOMAIN-SUFFIX,cn,DIRECT', 'GEOSITE,cn', 'GEOIP,CN', $customRule) @()
 
 # 内置库随安装包放在 core/ 里，启动时要被复制进数据目录。

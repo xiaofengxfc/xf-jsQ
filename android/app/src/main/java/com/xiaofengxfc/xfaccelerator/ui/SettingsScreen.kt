@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -26,7 +25,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.xiaofengxfc.xfaccelerator.UpdateManager
@@ -35,12 +33,6 @@ import com.xiaofengxfc.xfaccelerator.UpdateManager
 fun SettingsScreen(state: XfUiState) {
     val snapshot = state.snapshot
     var url by remember { mutableStateOf("") }
-    var autoSelect by remember(snapshot?.autoSelect) { mutableStateOf(snapshot?.autoSelect ?: true) }
-    var interval by remember(snapshot?.interval) { mutableStateOf((snapshot?.interval ?: 60).toString()) }
-    var testUrl by remember(snapshot?.testUrl) { mutableStateOf(snapshot?.testUrl.orEmpty()) }
-    var strictGlobal by remember(snapshot?.strictGlobal) { mutableStateOf(snapshot?.strictGlobal ?: false) }
-    var customRules by remember(snapshot?.customRules) { mutableStateOf(snapshot?.customRules.orEmpty()) }
-    var ruleTestInput by remember { mutableStateOf("") }
     var editingSubscriptionId by remember { mutableStateOf<Int?>(null) }
     var subscriptionNameInput by remember { mutableStateOf("") }
 
@@ -55,7 +47,7 @@ fun SettingsScreen(state: XfUiState) {
             Column {
                 Text("设置", style = MaterialTheme.typography.headlineMedium)
                 Spacer(Modifier.height(4.dp))
-                Hint("订阅、选路偏好与更新都在这里")
+                Hint("订阅、更新与日志都在这里")
             }
         }
 
@@ -199,113 +191,6 @@ fun SettingsScreen(state: XfUiState) {
                             }
                         }
                     }
-                }
-            }
-        }
-
-        // ---------------------------------------------------------- 选路偏好
-        item {
-            SectionCard {
-                SectionTitle("选路偏好")
-                Spacer(Modifier.height(12.dp))
-                SettingSwitchRow(
-                    title = "自动选路",
-                    hint = "关闭后固定使用当前选择的线路",
-                    checked = autoSelect,
-                    onCheckedChange = { autoSelect = it },
-                )
-                Spacer(Modifier.height(12.dp))
-                XfTextField(
-                    value = interval,
-                    onValueChange = { value -> interval = value.filter { it.isDigit() }.take(4) },
-                    label = "后台探活间隔",
-                    suffix = "秒",
-                    placeholder = "60",
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                )
-                Spacer(Modifier.height(10.dp))
-                XfTextField(
-                    value = testUrl,
-                    onValueChange = { testUrl = it },
-                    label = "测速地址",
-                    placeholder = "https://www.gstatic.com/generate_204",
-                )
-                Spacer(Modifier.height(12.dp))
-                SettingSwitchRow(
-                    title = "严格全局",
-                    hint = "全局代理下连国内大流量也交给节点；规则代理不受影响",
-                    checked = strictGlobal,
-                    onCheckedChange = {
-                        strictGlobal = it
-                        state.setStrictGlobal(it)
-                    },
-                )
-                Spacer(Modifier.height(12.dp))
-                Text("自定义规则", style = MaterialTheme.typography.titleMedium)
-                Spacer(Modifier.height(4.dp))
-                Hint("每行一条：类型,值,目标（DIRECT 直连 / GAME 走节点）。规则按输入顺序生效。")
-                Spacer(Modifier.height(4.dp))
-                Hint(
-                    "支持 DOMAIN / DOMAIN-SUFFIX / DOMAIN-KEYWORD / IP-CIDR / IP-CIDR6 / " +
-                        "PROCESS-NAME / GEOSITE / GEOIP",
-                    color = TextFaint,
-                )
-                Spacer(Modifier.height(8.dp))
-                XfTextField(
-                    value = customRules,
-                    onValueChange = { customRules = it },
-                    placeholder = "DOMAIN-SUFFIX,example.com,DIRECT",
-                    singleLine = false,
-                    minLines = 4,
-                    maxLines = 8,
-                    monospace = true,
-                )
-                Spacer(Modifier.height(12.dp))
-                Button(
-                    onClick = {
-                        val value = interval.toIntOrNull() ?: 60
-                        state.saveSettings(
-                            autoSelect,
-                            value,
-                            testUrl.ifBlank { snapshot?.testUrl.orEmpty() },
-                            strictGlobal,
-                            customRules,
-                        )
-                    },
-                    colors = xfButtonColors(),
-                    border = XfButtonBorder,
-                    shape = RoundedCornerShape(12.dp),
-                ) { Text("保存") }
-            }
-        }
-
-        // ---------------------------------------------------------- 规则测试
-        item {
-            SectionCard {
-                SectionTitle("规则测试")
-                Spacer(Modifier.height(4.dp))
-                Hint("按已保存的设置与当前模式判断一个域名/IP 会命中哪条规则（未连接时按全局代理；GeoSite/GeoIP 需内核数据库，只作提示）。")
-                Spacer(Modifier.height(10.dp))
-                XfTextField(
-                    value = ruleTestInput,
-                    onValueChange = { ruleTestInput = it },
-                    placeholder = "例如 github.com 或 1.1.1.1",
-                )
-                Spacer(Modifier.height(8.dp))
-                OutlinedButton(
-                    onClick = { state.testRule(ruleTestInput, snapshot?.scope == "rule") },
-                    enabled = ruleTestInput.isNotBlank(),
-                    colors = xfOutlinedButtonColors(),
-                    border = XfButtonBorder,
-                    shape = RoundedCornerShape(10.dp),
-                ) { Text("测试") }
-                state.ruleTestResult?.let { result ->
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        result,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = TextMain,
-                    )
                 }
             }
         }

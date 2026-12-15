@@ -26,8 +26,6 @@ pub struct Settings {
     pub switch_margin: u32,
     pub mixed_port: u32,
     pub control_port: u32,
-    /// 严格全局：全局代理下连国内大流量也不直连（全部交给节点）。
-    pub strict_global: bool,
     /// 用户自定义规则（`类型,值,目标`），两端同一份校验见 `config::normalize_custom_rules`。
     pub custom_rules: Vec<String>,
     pub selected_node: String,
@@ -53,9 +51,7 @@ impl Default for Settings {
             switch_margin: 20,
             mixed_port: 7890,
             control_port: 9090,
-            // 全局代理固定「境外走节点、国内只直连大流量」：
-            // 国内站点直连由规则代理按完整清单负责。
-            strict_global: false,
+            // 全局代理不做规则分流，全部走节点；规则代理按完整国内清单分流。
             custom_rules: Vec::new(),
             selected_node: String::new(),
             pinned_node: false,
@@ -140,9 +136,10 @@ impl Settings {
             self.tun_mtu = DEFAULT_TUN_MTU;
         }
         self.test_url = normalize_test_url(&self.test_url);
-        // 「全局直连国内」与「全量测速间隔」已移除：旧文件里的开关不再保留，也不再写回。
+        // 「全局直连国内」「全量测速间隔」「严格全局」已移除：旧文件里的开关不再保留，也不再写回。
         self.extra.remove("splitChina");
         self.extra.remove("fullTestInterval");
+        self.extra.remove("strictGlobal");
         self
     }
 

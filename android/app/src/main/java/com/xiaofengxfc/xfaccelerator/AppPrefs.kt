@@ -7,7 +7,8 @@ class AppPrefs(context: Context) {
 
     init {
         // 旧版本用 accelScope 选择加速范围，现在范围由连接入口决定，顺手清掉遗留键。
-        prefs.edit().remove("accelScope").remove("fullTestInterval").apply()
+        // 严格全局已移除，旧开关一并清掉。
+        prefs.edit().remove("accelScope").remove("fullTestInterval").remove("strictGlobal").apply()
     }
 
     var subscriptionUrl: String
@@ -39,11 +40,6 @@ class AppPrefs(context: Context) {
     var testUrl: String
         get() = prefs.getString("testUrl", "https://www.gstatic.com/generate_204") ?: "https://www.gstatic.com/generate_204"
         set(value) = prefs.edit().putString("testUrl", value).apply()
-
-    /** 全局代理严格模式：连国内大流量也交给节点（规则代理不受影响）。 */
-    var strictGlobal: Boolean
-        get() = prefs.getBoolean("strictGlobal", false)
-        set(value) = prefs.edit().putBoolean("strictGlobal", value).apply()
 
     /** 自定义规则：换行分隔，每行 `类型,值,目标`，校验与电脑端同源（xf-core）。 */
     var customRules: String

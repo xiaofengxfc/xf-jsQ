@@ -142,7 +142,7 @@ fun HomeScreen(state: XfUiState) {
                 ) {
                     ModeOption(
                         title = "全局代理",
-                        detail = "境外全走节点，国内视频与下载直连",
+                        detail = "所有流量走节点",
                         active = connected && scope == "global",
                         enabled = !busy,
                         modifier = Modifier

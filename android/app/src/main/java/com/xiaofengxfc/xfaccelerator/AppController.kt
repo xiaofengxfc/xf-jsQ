@@ -380,7 +380,6 @@ object AppController {
                     // 用户一点保存就把自己填过的地址清成了空串。
                     .put("testUrl", prefs.testUrl)
                     .put("pinned", prefs.pinnedNode)
-                    .put("strictGlobal", prefs.strictGlobal)
                     .put("customRules", prefs.customRules)
                     .put("lastTestAt", lastTestAt)
                     .put("mixedPort", MihomoManager.mixedPort())
@@ -1009,8 +1008,6 @@ object AppController {
                     if (MihomoConfig.geoipReady()) add("GeoIP")
                 }
                 log("规则代理: " + layers.joinToString(" + ") + " 直连")
-            } else if (prefs.strictGlobal) {
-                log("全局代理（严格）: 除私网与自定义规则外全部走节点")
             }
             // mihomo 只负责本地 SOCKS/HTTP 代理；TUN 转发交给 tun2socks。
             val config = MihomoConfig.build(
@@ -1018,7 +1015,6 @@ object AppController {
                 0,
                 MihomoManager.newSecret(),
                 ruleMode = activeScope == "rule",
-                strictGlobal = prefs.strictGlobal,
                 customRules = customRulesList(),
             )
             MihomoManager.start(config, 0)
@@ -1400,7 +1396,6 @@ object AppController {
             0,
             MihomoManager.newSecret(),
             ruleMode = activeScope == "rule",
-            strictGlobal = prefs.strictGlobal,
             customRules = customRulesList(),
         )
         MihomoManager.start(config, 0)
@@ -1499,20 +1494,17 @@ object AppController {
     }
 
     fun updateSettings(body: JSONObject): JSONObject {
-        val previousStrict = prefs.strictGlobal
         val previousRules = prefs.customRules
         if (body.has("autoSelect")) prefs.autoSelect = body.optBoolean("autoSelect", prefs.autoSelect)
         if (body.has("subscriptionUrl")) prefs.subscriptionUrl = body.optString("subscriptionUrl", prefs.subscriptionUrl)
         if (body.has("githubToken")) prefs.githubToken = body.optString("githubToken", prefs.githubToken)
         if (body.has("testUrl")) prefs.testUrl = body.optString("testUrl", prefs.testUrl)
-        if (body.has("strictGlobal")) prefs.strictGlobal = body.optBoolean("strictGlobal", prefs.strictGlobal)
         if (body.has("customRules")) prefs.customRules = body.optString("customRules", prefs.customRules)
-        val strictChanged = previousStrict != prefs.strictGlobal
         val rulesChanged = previousRules != prefs.customRules
-        // 已连接时原地热重载规则：严格全局/自定义规则只影响规则与 DNS，不需要断开连接，
+        // 已连接时原地热重载规则：自定义规则只影响规则与 DNS，不需要断开连接，
         // 改完设置代理也应保持连接。
         if (connected && !connecting && !restarting && !recovering) {
-            if (rulesChanged || (strictChanged && activeScope == "global")) {
+            if (rulesChanged) {
                 reloadRulesForSettings()
             }
         }
@@ -1535,7 +1527,6 @@ object AppController {
                 0,
                 MihomoManager.secret(),
                 ruleMode = activeScope == "rule",
-                strictGlobal = prefs.strictGlobal,
                 customRules = customRulesList(),
             )
         } catch (error: Exception) {

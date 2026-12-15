@@ -1,7 +1,7 @@
 //! mihomo 内核配置生成。
 //!
-//! 国内大流量（视频/下载/商店 CDN）默认直连；规则代理用 `split_china` 按完整国内
-//! 清单分流，全局代理下严格全局会连大流量也不直连。
+//! 全局代理不做规则分流，全部流量交给节点；规则代理按完整国内
+//! 清单分流，其余走节点。
 
 use crate::protocols::{sanitize_proxy, ProxyNode};
 use serde::{Deserialize, Serialize};
@@ -81,10 +81,8 @@ pub struct ConfigSettings {
     pub find_process_mode: String,
     pub tun_stack: String,
     pub tun_mtu: u32,
-    /// 要不要按完整国内清单分流（规则代理用；全局代理恒关闭，只直连大流量）。
+    /// 规则代理开关：false 为全局代理（不做规则、全部走节点），true 为规则代理（完整国内清单分流）。
     pub split_china: bool,
-    /// 严格全局：除私网、离线探测与自定义规则外，所有流量都走节点（连国内大流量也不直连）。
-    pub strict_global: bool,
     /// 用户自定义规则（`类型,值,目标`），排在私网之后、国内直连清单之前。
     pub custom_rules: Vec<String>,
     /// 平台差异（TUN fd / auto-route / dns-mode）。桌面端用默认值。
@@ -103,7 +101,6 @@ impl Default for ConfigSettings {
             tun_stack: "mixed".to_string(),
             tun_mtu: DEFAULT_TUN_MTU,
             split_china: false,
-            strict_global: false,
             custom_rules: Vec::new(),
             platform: PlatformOptions::default(),
         }
@@ -123,7 +120,6 @@ impl ConfigSettings {
             } else {
                 DEFAULT_TUN_MTU
             },
-            strict_global: settings.strict_global,
             custom_rules: settings.custom_rules.clone(),
             ..Self::default()
         }
@@ -574,22 +570,23 @@ fn add_custom_dns_policy(policy: &mut BTreeMap<String, Vec<String>>, rules: &[St
 
 fn nameserver_policy(settings: &ConfigSettings) -> BTreeMap<String, Vec<String>> {
     let mut policy: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    // 严格全局限定「所有流量走节点」：连国内域名的 DNS 也不交给国内解析器，
-    // 否则境外流量走了节点、域名查询却仍然泄漏给了国内 DNS。
-    if !settings.strict_global {
-        if settings.platform.geosite_available {
-            policy.insert("geosite:cn".to_string(), domestic_dns());
-        }
-        for rule in cn_direct_rules()
-            .iter()
-            .chain(cn_bulk_direct_rules().iter())
+    // 全局代理不做规则分流：所有域名都经节点解析，不带任何直连 DNS 策略。
+    if !settings.split_china {
+        return policy;
+    }
+    // 国内域名交给国内解析器，其余域名经节点解析。
+    if settings.platform.geosite_available {
+        policy.insert("geosite:cn".to_string(), domestic_dns());
+    }
+    for rule in cn_direct_rules()
+        .iter()
+        .chain(cn_bulk_direct_rules().iter())
+    {
+        if let Some(domain) = rule
+            .strip_prefix("DOMAIN-SUFFIX,")
+            .and_then(|rest| rest.strip_suffix(",DIRECT"))
         {
-            if let Some(domain) = rule
-                .strip_prefix("DOMAIN-SUFFIX,")
-                .and_then(|rest| rest.strip_suffix(",DIRECT"))
-            {
-                policy.insert(format!("+.{domain}"), domestic_dns());
-            }
+            policy.insert(format!("+.{domain}"), domestic_dns());
         }
     }
     // 系统联网探测始终直连，解析也必须留在本地，否则节点不通时它会误报断网。
@@ -670,6 +667,10 @@ pub fn build_sniffer() -> SnifferConfig {
 }
 
 pub fn build_rules(settings: &ConfigSettings) -> Vec<String> {
+    // 全局代理不做规则分流：不加私网、探测、自定义或国内直连规则，所有流量走节点。
+    if !settings.split_china {
+        return vec!["MATCH,GAME".to_string()];
+    }
     let mut rules = Vec::new();
     // 私网与探测域名先判定：局域网访问与系统联网探测不该被卷进代理。
     rules.extend(private_rules());
@@ -678,21 +679,13 @@ pub fn build_rules(settings: &ConfigSettings) -> Vec<String> {
     // 也能把境外域名改成直连，不会被后面的国内直连清单盖掉。
     // 单行写错的规则只跳过它自己，不连累整份配置。
     rules.extend(custom_rules_for(settings));
-    // 国内大流量（视频/下载/商店 CDN）默认直连：绕境外纯属把节点带宽和用户时间
-    // 一起浪费掉。规则代理用完整清单（大流量清单是它的子集）；
-    // 严格全局则连这些也不直连，只保留平台必需项。
-    if !settings.strict_global {
-        if settings.split_china {
-            rules.extend(cn_direct_rules());
-            if settings.platform.geosite_available {
-                rules.push("GEOSITE,cn,DIRECT".to_string());
-            }
-            if settings.platform.geoip_available {
-                rules.push("GEOIP,CN,DIRECT".to_string());
-            }
-        } else {
-            rules.extend(cn_bulk_direct_rules());
-        }
+    // 规则代理：完整国内清单直连，其余走节点。
+    rules.extend(cn_direct_rules());
+    if settings.platform.geosite_available {
+        rules.push("GEOSITE,cn,DIRECT".to_string());
+    }
+    if settings.platform.geoip_available {
+        rules.push("GEOIP,CN,DIRECT".to_string());
     }
     rules.extend(settings.platform.extra_direct_rules.iter().cloned());
     rules.push("MATCH,GAME".to_string());

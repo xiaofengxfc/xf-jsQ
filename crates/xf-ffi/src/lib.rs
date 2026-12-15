@@ -52,7 +52,7 @@ pub struct ConfigRequest {
     pub nodes_json: Vec<String>,
     /// TUN 模式（需要 VpnService 授权）。
     pub tun: bool,
-    /// 是否按完整国内清单分流：规则代理传 true，全局代理传 false（只直连大流量）。
+    /// 是否按完整国内清单分流：规则代理传 true，全局代理传 false（不做规则，全部走节点）。
     pub split_china: bool,
     pub secret: String,
     pub mixed_port: u16,
@@ -63,8 +63,6 @@ pub struct ConfigRequest {
     /// 平台特有直连规则（Android 的 Play 平台缓存段）。
     pub extra_direct_rules: Vec<String>,
     pub tun_mtu: u32,
-    /// 严格全局：全局模式下连国内大流量也交给节点。
-    pub strict_global: bool,
     /// 用户自定义规则（`类型,值,目标`）。
     pub custom_rules: Vec<String>,
     /// 数据目录里有可用的 `geoip.metadb` / `geosite.dat`：有才放 GEOIP / GEOSITE 规则。
@@ -249,7 +247,6 @@ pub fn build_mihomo_config(request: ConfigRequest) -> ConfigOutcome {
         dns_port: request.dns_port,
         secret: request.secret,
         split_china: request.split_china,
-        strict_global: request.strict_global,
         custom_rules: request.custom_rules,
         ..Default::default()
     };
@@ -337,14 +334,12 @@ pub struct RuleTestOutcome {
 pub fn test_proxy_rule(
     input: String,
     rule_mode: bool,
-    strict_global: bool,
     custom_rules: Vec<String>,
     geoip_available: bool,
     geosite_available: bool,
 ) -> RuleTestOutcome {
     let settings = xf_core::config::ConfigSettings {
         split_china: rule_mode,
-        strict_global: !rule_mode && strict_global,
         custom_rules,
         platform: xf_core::config::PlatformOptions {
             geoip_available,
@@ -453,22 +448,14 @@ mod tests {
 
     #[test]
     fn rule_test_follows_mode_and_custom_rules() {
-        let rule = test_proxy_rule(
-            "www.example.cn".to_string(),
-            true,
-            false,
-            Vec::new(),
-            false,
-            false,
-        );
+        let rule = test_proxy_rule("www.example.cn".to_string(), true, Vec::new(), false, false);
         assert!(rule.ok);
         assert!(rule.rules_count > 10);
         assert!(rule.result.contains("DOMAIN-SUFFIX,cn,DIRECT"));
 
         let custom = test_proxy_rule(
             "intranet.test".to_string(),
-            false,
-            false,
+            true,
             vec!["DOMAIN,intranet.test,DIRECT".to_string()],
             false,
             false,
@@ -476,14 +463,13 @@ mod tests {
         assert!(custom.result.contains("DOMAIN,intranet.test,DIRECT"));
         assert!(custom.result.contains("直连"));
 
-        let strict = test_proxy_rule(
+        let global = test_proxy_rule(
             "www.bilibili.com".to_string(),
             false,
-            true,
-            Vec::new(),
+            vec!["DOMAIN,intranet.test,DIRECT".to_string()],
             false,
             false,
         );
-        assert!(strict.result.contains("MATCH,GAME"), "{}", strict.result);
+        assert!(global.result.contains("MATCH,GAME"), "{}", global.result);
     }
 }
