@@ -27,6 +27,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.xiaofengxfc.xfaccelerator.BuildConfig
 import com.xiaofengxfc.xfaccelerator.UpdateManager
 
 @Composable
@@ -37,6 +38,10 @@ fun SettingsScreen(state: XfUiState) {
     var subscriptionNameInput by remember { mutableStateOf("") }
 
     LaunchedEffect(Unit) { state.refreshSubscriptions() }
+    // 只有导入成功才清空输入框：失败时保留用户刚贴的链接，改一改就能重试。
+    LaunchedEffect(state.importDone) {
+        if (state.importDone > 0) url = ""
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxWidth(),
@@ -65,10 +70,7 @@ fun SettingsScreen(state: XfUiState) {
                 )
                 Spacer(Modifier.height(10.dp))
                 Button(
-                    onClick = {
-                        state.importSubscription(url)
-                        url = ""
-                    },
+                    onClick = { state.importSubscription(url) },
                     enabled = url.isNotBlank() && state.busyLabel == null,
                     colors = xfButtonColors(),
                     border = XfButtonBorder,
@@ -200,7 +202,10 @@ fun SettingsScreen(state: XfUiState) {
             SectionCard {
                 SectionTitle("关于")
                 Spacer(Modifier.height(10.dp))
-                InfoRow("程序版本", snapshot?.version?.ifEmpty { "0.8.0" } ?: "0.8.0")
+                InfoRow(
+                    "程序版本",
+                    snapshot?.version?.ifEmpty { BuildConfig.VERSION_NAME } ?: BuildConfig.VERSION_NAME,
+                )
                 InfoRow("内核版本", snapshot?.coreVersion?.ifEmpty { "未连接" } ?: "未连接")
                 InfoRow("本地代理端口", (snapshot?.mixedPort ?: 7890).toString())
                 InfoRow("节点数量", (snapshot?.nodes?.size ?: 0).toString())

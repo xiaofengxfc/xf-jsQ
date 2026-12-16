@@ -54,9 +54,11 @@ fun logClock(time: String): String {
 fun networkLabel(type: String): String = when (type.lowercase()) {
     "wifi", "wi-fi" -> "Wi-Fi"
     "cellular", "mobile" -> "移动网络"
-    "ethernet" -> "有线网络"
+    "ethernet", "wired" -> "有线网络"
+    "bluetooth" -> "蓝牙网络"
     "vpn" -> "VPN"
-    "" -> "未知网络"
+    "none", "offline" -> "离线"
+    "unknown", "" -> "未知网络"
     else -> type
 }
 

@@ -23,6 +23,10 @@ class UpdateDownloadService : Service() {
         private const val TAG = "XFUpdateDownload"
         private const val CHANNEL_ID = "xf_update"
         private const val NOTIFICATION_ID = 1002
+        /** 下载服务是否在跑：界面回来时据此清掉丢广播后残留的「下载中」状态。 */
+        @Volatile
+        var isRunning: Boolean = false
+            private set
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -66,7 +70,7 @@ class UpdateDownloadService : Service() {
     private fun doneNotification(version: String): Notification {
         val intent = Intent(this, ComposeActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
-            putExtra("open_update", true)
+            putExtra(UpdateManager.EXTRA_OPEN_UPDATE, true)
         }
         val pending = PendingIntent.getActivity(this, 2, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -112,6 +116,7 @@ class UpdateDownloadService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        isRunning = true
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(NOTIFICATION_ID, progressNotification(0, "准备下载…"), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         } else {
@@ -189,6 +194,7 @@ class UpdateDownloadService : Service() {
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 val manager = getSystemService(NotificationManager::class.java)
                 manager.notify(NOTIFICATION_ID, doneNotification(version))
+                isRunning = false
                 stopSelf()
                 return
             } catch (error: Exception) {
@@ -204,7 +210,13 @@ class UpdateDownloadService : Service() {
             getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, failedNotification(message))
         } catch (_: Exception) {
         }
+        isRunning = false
         stopSelf()
+    }
+
+    override fun onDestroy() {
+        isRunning = false
+        super.onDestroy()
     }
 
     private fun updateProgress(percent: Int, downloaded: Long, total: Long) {

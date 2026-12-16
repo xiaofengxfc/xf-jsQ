@@ -50,6 +50,8 @@ object UpdateManager {
     const val EXTRA_PATH = "path"
     const val EXTRA_VERSION = "version"
     const val EXTRA_NOTES = "notes"
+    /** 「更新已下载」通知点进来时带上：界面要把下载好的安装包接着装。 */
+    const val EXTRA_OPEN_UPDATE = "open_update"
 
     private const val TAG = "XFUpdate"
     private val main = Handler(Looper.getMainLooper())
@@ -84,6 +86,12 @@ object UpdateManager {
      */
     fun attach(activity: Activity) {
         activityRef = WeakReference(activity)
+        // 服务已结束但结束广播在界面不在时丢了：别让 downloading 永远停在 true。
+        if (downloading && !UpdateDownloadService.isRunning) {
+            downloading = false
+            progressDialog?.dismiss()
+            progressDialog = null
+        }
         if (receiver != null) return
         val stateReceiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
@@ -117,6 +125,10 @@ object UpdateManager {
         } catch (_: Exception) {
         }
         activityRef = null
+        progressDialog?.dismiss()
+        progressDialog = null
+        progressBar = null
+        progressText = null
     }
 
     fun statusJson(): JSONObject {
@@ -132,6 +144,8 @@ object UpdateManager {
     fun requestCheckFromUi() {
         main.post {
             val activity = activityRef?.get() ?: return@post
+            // 网络请求可能几秒才回来：先把「正在检查」给用户看到，别像点了没反应。
+            toast(activity, "正在检查更新…")
             check(activity, manual = true)
         }
     }
@@ -167,7 +181,7 @@ object UpdateManager {
                     if (manual) {
                         AlertDialog.Builder(activity)
                             .setTitle("检查更新失败")
-                            .setMessage(lastError + "\n\n如果仓库是私有的，请到设置里填写只读 GitHub Token；也可以先开启全局代理后重试。")
+                            .setMessage(lastError + "\n\n请检查网络；如果 GitHub 无法直连，可以先开启全局代理后重试。")
                             .setPositiveButton("知道了", null)
                             .show()
                     } else {
@@ -263,7 +277,7 @@ object UpdateManager {
         val text = (if (code in 200..299) connection.inputStream else connection.errorStream)
             ?.use { input -> BufferedReader(InputStreamReader(input, Charsets.UTF_8)).readText() } ?: ""
         connection.disconnect()
-        if (code == 404) throw IOException("Release 不存在（仓库可能是私有的，请在设置中填写 GitHub Token）")
+        if (code == 404) throw IOException("Release 不存在（仓库可能是私有的）")
         if (code == 403) throw IOException("GitHub API 拒绝访问（限流或 Token 无效）")
         if (code !in 200..299) throw IOException("GitHub API HTTP " + code)
         return text
@@ -423,6 +437,7 @@ object UpdateManager {
 
     fun installApk(activity: Activity, file: File, info: UpdateInfo?) {
         if (!file.exists()) {
+            clearDownloadedPrefs()
             showDownloadError(activity, "安装包不存在", info)
             return
         }
@@ -459,10 +474,19 @@ object UpdateManager {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             activity.startActivity(intent)
+            // 安装器已经接过去，清掉"待安装"记录：否则升级完成重启后还会再弹一次安装。
+            clearDownloadedPrefs()
             AppController.log("已打开系统安装器: v" + (info?.version ?: ""))
         } catch (error: Exception) {
             toast(activity, "无法打开系统安装器：" + (error.message ?: ""))
         }
+    }
+
+    private fun clearDownloadedPrefs() {
+        val prefs = AppController.prefs
+        prefs.downloadedApkPath = ""
+        prefs.downloadedVersion = ""
+        prefs.downloadedNotes = ""
     }
 
     fun showWhatsNewIfNeeded(activity: Activity) {
@@ -483,17 +507,20 @@ object UpdateManager {
         val path = prefs.downloadedApkPath
         if (path.isBlank()) return false
         val file = File(path)
-        if (!file.exists()) {
-            prefs.downloadedApkPath = ""
+        val version = prefs.downloadedVersion
+        // 已装到当前版本（或文件已丢）就清掉旧记录，别每次启动都问一遍。
+        if (!file.exists() ||
+            (version.isNotBlank() && compareVersions(version, BuildConfig.VERSION_NAME) <= 0)
+        ) {
+            clearDownloadedPrefs()
             return false
         }
-        val info = UpdateInfo(prefs.downloadedVersion, prefs.downloadedNotes, "", file.name, file.length(), null)
+        val info = UpdateInfo(version, prefs.downloadedNotes, "", file.name, file.length(), null)
         AlertDialog.Builder(activity)
             .setTitle("更新已下载")
-            .setMessage("v" + prefs.downloadedVersion + " 安装包已下载完成，是否立即安装？")
+            .setMessage("v" + version + " 安装包已下载完成，是否立即安装？")
             .setNegativeButton("稍后", null)
             .setPositiveButton("立即安装") { _, _ ->
-                prefs.downloadedApkPath = ""
                 installApk(activity, file, info)
             }
             .show()

@@ -164,7 +164,8 @@ fun readStatus(): StatusSnapshot {
         upload = status.optJSONObject("stats")?.optLong("upload", 0L) ?: 0L,
         connections = status.optJSONObject("stats")?.optInt("connections", 0) ?: 0,
         favorites = parseFavorites(status.optJSONArray("favorites")),
-        coreVersion = core?.optString("version").orEmpty(),
+        // JSONObject.NULL 用 optString 会变成字面量 "null"，这里要当成未连接。
+        coreVersion = core?.textOrNull("version").orEmpty(),
         logs = parseLogs(status.optJSONArray("logs")),
     )
 }
@@ -217,6 +218,9 @@ class XfUiState(
     var message by mutableStateOf<String?>(null)
         private set
     var busyLabel by mutableStateOf<String?>(null)
+        private set
+    /** 每成功导入一次订阅 +1：设置页据此清空输入框，失败时保留用户贴的链接。 */
+    var importDone by mutableStateOf(0)
         private set
 
     /// 上下行速率（字节/秒）：用两次轮询的累计字节差算，和电脑端首页同一个口径。
@@ -288,12 +292,16 @@ class XfUiState(
 
     fun connect(scopeName: String) {
         pendingScope = scopeName
-        val busy = snapshot?.busy
+        val current = snapshot
+        if (current?.connecting == true) {
+            message = "正在连接，请稍候…"
+            return
+        }
+        val busy = current?.busy
         if (busy != null) {
             message = "正在处理：$busy，请稍后"
             return
         }
-        val current = snapshot
         if (current?.connected == true && current.scope == scopeName) {
             message = if (scopeName == "rule") "已经是规则代理" else "已经是全局代理"
             return
@@ -369,18 +377,37 @@ class XfUiState(
     fun disconnect() {
         scope.launch {
             busyLabel = "正在断开…"
-            runCatching {
+            val started = runCatching {
                 withContext(Dispatchers.IO) {
                     activity.startService(
                         Intent(activity, MihomoVpnService::class.java)
                             .setAction(MihomoVpnService.ACTION_STOP),
                     )
                 }
-            }.onFailure { message = "断开失败：${it.message}" }
+            }
+            if (started.isFailure) {
+                busyLabel = null
+                message = "断开失败：${started.exceptionOrNull()?.message}"
+                return@launch
+            }
+            // 服务在后台线程收尾，等状态真正断开再收起提示；否则界面一边显示「代理中」一边说已停止。
+            var stopped = false
+            val deadline = System.currentTimeMillis() + 4000
+            while (System.currentTimeMillis() < deadline) {
+                val latest = runCatching { withContext(Dispatchers.IO) { readStatus() } }.getOrNull()
+                if (latest != null) {
+                    snapshot = latest
+                    if (!latest.connected && !latest.connecting && !latest.restarting) {
+                        stopped = true
+                        break
+                    }
+                }
+                delay(150)
+            }
             // 服务没起来时可能只留了一条占位通知：断开顺手清掉。
             MihomoVpnService.cancelPreNotification(activity)
             busyLabel = null
-            message = "已停止代理"
+            message = if (stopped || snapshot?.connected != true) "已停止代理" else "正在停止代理，请稍候…"
         }
     }
 
@@ -433,6 +460,10 @@ class XfUiState(
             message = "请先填写订阅链接"
             return
         }
+        if (busyLabel != null) {
+            message = "正在处理，请稍后"
+            return
+        }
         scope.launch {
             busyLabel = "正在导入订阅…"
             val result = runCatching {
@@ -441,7 +472,10 @@ class XfUiState(
             busyLabel = null
             result
                 .onFailure { message = "导入失败：${it.message}" }
-                .onSuccess { message = "订阅已导入" }
+                .onSuccess {
+                    message = "订阅已导入"
+                    importDone += 1
+                }
             refreshSubscriptions()
             refreshSnapshot()
         }
@@ -468,6 +502,10 @@ class XfUiState(
             message = "订阅名称不能为空"
             return
         }
+        if (busyLabel != null) {
+            message = "正在处理，请稍后"
+            return
+        }
         scope.launch {
             busyLabel = "正在保存订阅名称…"
             val result = runCatching {
@@ -483,10 +521,16 @@ class XfUiState(
     }
 
     fun removeSubscription(id: Int) {
+        if (busyLabel != null) {
+            message = "正在处理，请稍后"
+            return
+        }
         scope.launch {
+            busyLabel = "正在删除订阅…"
             val result = runCatching {
                 withContext(Dispatchers.IO) { AppController.removeSubscription(id) }
             }
+            busyLabel = null
             result
                 .onFailure { message = "删除失败：${it.message}" }
                 .onSuccess { message = "订阅已删除" }

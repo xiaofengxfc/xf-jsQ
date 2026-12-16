@@ -67,16 +67,11 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
     ui.add_space(12.0);
 
     // ---------------------------------------------------------------- 关于
-    let (core_path, elevated) = match app.engine.try_lock() {
-        Ok(guard) => (
-            guard
-                .core_exe()
-                .map(|path| path.to_string_lossy().to_string())
-                .unwrap_or_else(|error| error),
-            xf_win::admin::is_elevated(),
-        ),
-        Err(_) => ("正在读取…".to_string(), xf_win::admin::is_elevated()),
+    let core_path = match crate::engine::Engine::core_exe_for(&app.store) {
+        Ok(path) => path.to_string_lossy().to_string(),
+        Err(error) => error,
     };
+    let elevated = xf_win::admin::is_elevated();
     let data_dir = app.store.data_dir().to_string_lossy().to_string();
     card(ui, 18.0, |ui| {
         section_title(ui, "关于");

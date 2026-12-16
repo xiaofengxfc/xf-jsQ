@@ -79,43 +79,71 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
     }
 
     card(ui, 16.0, |ui| {
-        ui.horizontal(|ui| {
-            ui.allocate_ui_with_layout(
-                egui::Vec2::new(240.0, 34.0),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    text_field(ui, &mut app.node_query, "搜索节点 / 类型 / 地址");
-                },
-            );
+        let inner = ui.available_width();
+        let count_text = format!(
+            "{} 个节点 · {} 个可用",
+            scoped.len(),
+            scoped.iter().filter(|row| row.latency.is_some()).count()
+        );
+        let narrow = inner < 620.0;
+        if narrow {
+            // 窄窗口：搜索框单独一行，统计与按钮放下一行，计数不会被按钮挤掉。
+            text_field(ui, &mut app.node_query, "搜索节点 / 类型 / 地址");
             ui.add_space(8.0);
-            hint(
-                ui,
-                &format!(
-                    "{} 个节点 · {} 个可用",
-                    scoped.len(),
-                    scoped.iter().filter(|row| row.latency.is_some()).count()
-                ),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let testing = snapshot.test_running;
-                let label = if testing {
-                    format!("测速中 {}/{}", snapshot.tested, snapshot.total)
-                } else {
-                    "全部测速".to_string()
-                };
-                if ghost_button(ui, &label, !busy && !testing && !snapshot.nodes.is_empty())
-                    .clicked()
-                {
-                    app.measure();
-                }
-                if snapshot.connected {
-                    ui.add_space(6.0);
-                    if ghost_button(ui, "自动选择", !busy).clicked() {
-                        app.choose_node(None);
+            ui.horizontal(|ui| {
+                hint(ui, &count_text);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let testing = snapshot.test_running;
+                    let label = if testing {
+                        format!("测速中 {}/{}", snapshot.tested, snapshot.total)
+                    } else {
+                        "全部测速".to_string()
+                    };
+                    if ghost_button(ui, &label, !busy && !testing && !snapshot.nodes.is_empty())
+                        .clicked()
+                    {
+                        app.measure();
                     }
-                }
+                    if snapshot.connected || snapshot.selected.is_some() {
+                        ui.add_space(6.0);
+                        if ghost_button(ui, "自动选择", !busy).clicked() {
+                            app.choose_node(None);
+                        }
+                    }
+                });
             });
-        });
+        } else {
+            ui.horizontal(|ui| {
+                ui.allocate_ui_with_layout(
+                    egui::Vec2::new(240.0, 34.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        text_field(ui, &mut app.node_query, "搜索节点 / 类型 / 地址");
+                    },
+                );
+                ui.add_space(8.0);
+                hint(ui, &count_text);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let testing = snapshot.test_running;
+                    let label = if testing {
+                        format!("测速中 {}/{}", snapshot.tested, snapshot.total)
+                    } else {
+                        "全部测速".to_string()
+                    };
+                    if ghost_button(ui, &label, !busy && !testing && !snapshot.nodes.is_empty())
+                        .clicked()
+                    {
+                        app.measure();
+                    }
+                    if snapshot.connected || snapshot.selected.is_some() {
+                        ui.add_space(6.0);
+                        if ghost_button(ui, "自动选择", !busy).clicked() {
+                            app.choose_node(None);
+                        }
+                    }
+                });
+            });
+        }
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             toggle_chip(ui, "延迟优先", &mut app.node_sort_latency);
@@ -189,12 +217,12 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                                 // 测过但没通写「不可用」，没测过只写「--」——两者混在一起
                                 // 会让人以为测速坏了。
                                 let (label, fg, bg) = match row.latency {
-                                    Some(value) if value < 100.0 => (
+                                    Some(value) if value.round() < 100.0 => (
                                         xf_core::format::format_latency(row.latency),
                                         SUCCESS,
                                         SUCCESS_SOFT,
                                     ),
-                                    Some(value) if value < 200.0 => (
+                                    Some(value) if value.round() < 200.0 => (
                                         xf_core::format::format_latency(row.latency),
                                         WARN,
                                         WARN_SOFT,
@@ -214,7 +242,7 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                                 ui.vertical(|ui| {
                                     ui.spacing_mut().item_spacing.y = 3.0;
                                     ui.label(
-                                        RichText::new(truncate(&row.name, 42))
+                                        RichText::new(truncate(&row.name, 24))
                                             .size(13.0)
                                             .color(if current { PRIMARY_DARK } else { TEXT }),
                                     );
@@ -242,7 +270,16 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                                         }
                                         ui.add_space(4.0);
                                         if current {
-                                            pill(ui, "当前线路", PRIMARY, PRIMARY_SOFT);
+                                            pill(
+                                                ui,
+                                                if snapshot.connected {
+                                                    "当前线路"
+                                                } else {
+                                                    "已设偏好"
+                                                },
+                                                PRIMARY,
+                                                SURFACE,
+                                            );
                                         } else if connected_hint(snapshot) {
                                             pill(ui, "切换", MUTED, SURFACE_SOFT);
                                         } else {

@@ -118,7 +118,7 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui) {
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
                             ui.horizontal(|ui| {
-                                ui.label(bold(&name, 14.0, TEXT));
+                                ui.label(bold(truncate(&name, 22), 14.0, TEXT));
                                 pill(
                                     ui,
                                     &if format.is_empty() {
@@ -138,18 +138,21 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui) {
                             }
                             if !imported_at.is_empty() {
                                 ui.label(
-                                    RichText::new(format!("导入于 {imported_at}"))
-                                        .size(11.0)
-                                        .color(FAINT),
+                                    RichText::new(format!(
+                                        "导入于 {}",
+                                        xf_core::format::format_import_time(&imported_at)
+                                    ))
+                                    .size(11.0)
+                                    .color(FAINT),
                                 );
                             }
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if danger_button(ui, "删除").clicked() {
+                            if danger_button(ui, "删除", !busy).clicked() {
                                 app.remove_subscription(id, name.clone());
                             }
                             ui.add_space(6.0);
-                            if ghost_button(ui, "改名", true).clicked() {
+                            if ghost_button(ui, "改名", !busy).clicked() {
                                 app.sub_rename_id = Some(id);
                                 app.sub_rename_input = name.clone();
                             }

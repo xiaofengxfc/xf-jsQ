@@ -8,6 +8,7 @@ use egui::{Color32, RichText, Vec2};
 
 pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
     let connected = snapshot.map(|item| item.connected).unwrap_or(false);
+    let ready = snapshot.is_some();
     let node_count = snapshot.map(|item| item.nodes.len()).unwrap_or(0);
     let now = now_ms();
     let connected_since = snapshot.and_then(|item| item.connected_since).unwrap_or(0);
@@ -48,7 +49,10 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                 ui.add_space(10.0);
                 if connected {
                     let name = exit.clone().unwrap_or_else(|| "自动选择中".to_string());
-                    ui.label(bold(truncate(&name, 34), 20.0, TEXT));
+                    let name_limit = ((ui.available_width() - 130.0) / 20.0)
+                        .floor()
+                        .clamp(8.0, 34.0) as usize;
+                    ui.label(bold(truncate(&name, name_limit), 20.0, TEXT));
                     ui.add_space(3.0);
                     ui.label(
                         RichText::new(format!(
@@ -62,7 +66,9 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                     );
                 } else {
                     ui.label(bold(
-                        if node_count == 0 {
+                        if !ready {
+                            "正在读取引擎状态…"
+                        } else if node_count == 0 {
                             "还没有导入订阅"
                         } else {
                             "选一种代理模式即可开始"
@@ -72,9 +78,13 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                     ));
                     ui.add_space(3.0);
                     ui.label(
-                        RichText::new(format!("可用节点 {node_count} 个 · {net}"))
-                            .size(12.5)
-                            .color(MUTED),
+                        RichText::new(if ready {
+                            format!("节点 {node_count} 个 · {net}")
+                        } else {
+                            "正在加载本地数据".to_string()
+                        })
+                        .size(12.5)
+                        .color(MUTED),
                     );
                 }
             });
@@ -148,48 +158,48 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
 
     // ---------------------------------------------------------------- 四个数字
     card(ui, 18.0, |ui| {
-        let columns = 4;
-        let width = (ui.available_width() - 12.0 * (columns as f32 - 1.0)) / columns as f32;
-        ui.horizontal(|ui| {
-            for (index, (value, label)) in [
-                (
-                    xf_core::format::format_duration(session_ms),
-                    "本次已代理".to_string(),
-                ),
-                (
-                    xf_core::format::format_total_duration(total_ms),
-                    "累计代理".to_string(),
-                ),
-                (
-                    rate(snapshot.map(|item| item.down_bps).unwrap_or(0)),
-                    "下行".to_string(),
-                ),
-                (
-                    rate(snapshot.map(|item| item.up_bps).unwrap_or(0)),
-                    "上行".to_string(),
-                ),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                if index > 0 {
-                    ui.add_space(12.0);
-                    let (rect, _) =
-                        ui.allocate_exact_size(Vec2::new(1.0_f32, 42.0), egui::Sense::hover());
-                    ui.painter().rect_filled(rect, egui::Rounding::ZERO, BORDER);
-                    ui.add_space(12.0);
+        let inner = ui.available_width();
+        // 最小窗口下四列放不下「29 小时 12 分钟」：折成 2×2，别让最后一列被裁掉。
+        let columns = if inner < 640.0 { 2 } else { 4 };
+        let gap = 16.0;
+        let cell_width = ((inner - gap * (columns as f32 - 1.0)) / columns as f32).max(80.0);
+        let items: [(String, &str); 4] = [
+            (xf_core::format::format_duration(session_ms), "本次已代理"),
+            (xf_core::format::format_total_duration(total_ms), "累计代理"),
+            (
+                rate(snapshot.map(|item| item.down_bps).unwrap_or(0)),
+                "下行",
+            ),
+            (rate(snapshot.map(|item| item.up_bps).unwrap_or(0)), "上行"),
+        ];
+        let row_count = items.len().div_ceil(columns);
+        for (row_index, chunk) in items.chunks(columns).enumerate() {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                for (index, (value, label)) in chunk.iter().enumerate() {
+                    if index > 0 {
+                        ui.add_space(gap / 2.0);
+                        let (rect, _) =
+                            ui.allocate_exact_size(Vec2::new(1.0_f32, 42.0), egui::Sense::hover());
+                        ui.painter().rect_filled(rect, egui::Rounding::ZERO, BORDER);
+                        ui.add_space(gap / 2.0);
+                    }
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(cell_width, 44.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_width(cell_width);
+                            ui.label(bold(value, 21.0, TEXT));
+                            ui.add_space(2.0);
+                            ui.label(RichText::new(*label).size(12.0).color(MUTED));
+                        },
+                    );
                 }
-                ui.allocate_ui_with_layout(
-                    Vec2::new(width, 44.0),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        ui.label(bold(value, 21.0, TEXT));
-                        ui.add_space(2.0);
-                        ui.label(RichText::new(label).size(12.0).color(MUTED));
-                    },
-                );
+            });
+            if row_index + 1 < row_count {
+                ui.add_space(12.0);
             }
-        });
+        }
     });
 }
 

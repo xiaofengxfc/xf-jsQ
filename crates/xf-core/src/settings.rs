@@ -43,7 +43,8 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             subscription_url: String::new(),
-            mode: "tun".to_string(),
+            // 普通用户没有管理员权限：默认走系统代理，TUN 需要在设置里主动选择并提权。
+            mode: "system".to_string(),
             auto_select: true,
             test_url: DEFAULT_TEST_URL.to_string(),
             auto_interval: 60,

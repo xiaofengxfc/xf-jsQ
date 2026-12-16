@@ -346,13 +346,17 @@ pub fn ghost_button(ui: &mut Ui, text: &str, enabled: bool) -> Response {
 }
 
 /// 危险操作按钮（与普通按钮同形同色，只把文字标红）。
-pub fn danger_button(ui: &mut Ui, text: &str) -> Response {
-    let button = egui::Button::new(RichText::new(text).size(13.5).color(DANGER))
-        .fill(SURFACE)
-        .stroke(Stroke::new(1.0_f32, BORDER))
-        .rounding(Rounding::same(9.0))
-        .min_size(Vec2::new(0.0, 36.0));
-    ui.add(button)
+pub fn danger_button(ui: &mut Ui, text: &str, enabled: bool) -> Response {
+    let button = egui::Button::new(RichText::new(text).size(13.5).color(if enabled {
+        DANGER
+    } else {
+        FAINT
+    }))
+    .fill(SURFACE)
+    .stroke(Stroke::new(1.0_f32, BORDER))
+    .rounding(Rounding::same(9.0))
+    .min_size(Vec2::new(0.0, 36.0));
+    ui.add_enabled(enabled, button)
 }
 
 /// 开关式小胶囊：取代默认的复选框，跟界面里的按钮保持同一套形状。

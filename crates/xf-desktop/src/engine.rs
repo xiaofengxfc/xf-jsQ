@@ -7,7 +7,7 @@
 use crate::store::DataStore;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use xf_core::config::{build_config, render_yaml, ConfigSettings, TunnelMode};
@@ -149,6 +149,8 @@ pub struct SharedStatus {
     target: StdMutex<String>,
     node: StdMutex<String>,
     port: AtomicUsize,
+    /// 本次连接开始时刻：引擎锁被测速占住时，界面靠它继续跑秒表。
+    connected_since: AtomicI64,
     /// 正在进行的测速要放弃：点「停止加速」或退出时靠它立刻收手，
     /// 否则界面得等一整轮测速（178 个节点时一两分钟）跑完才能拿到引擎锁。
     cancel: AtomicBool,
@@ -181,6 +183,11 @@ impl SharedStatus {
             .filter(|value| !value.is_empty())
     }
 
+    pub fn connected_since(&self) -> Option<i64> {
+        let value = self.connected_since.load(Ordering::SeqCst);
+        (value > 0).then_some(value)
+    }
+
     pub fn mixed_port(&self) -> u16 {
         self.port.load(Ordering::SeqCst) as u16
     }
@@ -199,7 +206,14 @@ impl SharedStatus {
         self.cancel.load(Ordering::SeqCst)
     }
 
-    fn publish(&self, connected: bool, target: &str, node: Option<&str>, port: u16) {
+    fn publish(
+        &self,
+        connected: bool,
+        target: &str,
+        node: Option<&str>,
+        port: u16,
+        connected_since: Option<i64>,
+    ) {
         self.connected.store(connected, Ordering::SeqCst);
         if let Ok(mut guard) = self.target.lock() {
             *guard = target.to_string();
@@ -208,6 +222,14 @@ impl SharedStatus {
             *guard = node.unwrap_or("").to_string();
         }
         self.port.store(port as usize, Ordering::SeqCst);
+        self.connected_since.store(
+            if connected {
+                connected_since.unwrap_or(0)
+            } else {
+                0
+            },
+            Ordering::SeqCst,
+        );
     }
 
     fn publish_node(&self, node: Option<&str>) {
@@ -351,6 +373,34 @@ fn settings_for_target(settings: &Settings, target: &AccelTarget, secret: &str) 
     }
     config.custom_rules = settings.custom_rules.clone();
     config
+}
+
+/// 内核查找目录：抽成自由函数，设置页不必持引擎锁也能定位内核。
+fn core_dirs_for(store: &DataStore) -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(value) = std::env::var(xf_mihomo::core_path::CORE_DIR_ENV) {
+        if !value.trim().is_empty() {
+            candidates.push(PathBuf::from(value.trim()));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("core"));
+            candidates.push(dir.join("resources").join("core"));
+            // 开发时 exe 在 target/debug 或 target/release，内核库在仓库根的 core/：
+            // 往上找三层就能碰到，否则本地跑永远「找不到内核」，一点加速就失败。
+            let mut current = dir;
+            for _ in 0..3 {
+                let Some(parent) = current.parent() else {
+                    break;
+                };
+                candidates.push(parent.join("core"));
+                current = parent;
+            }
+        }
+    }
+    candidates.push(store.user_dir().join("core"));
+    candidates
 }
 
 /// 数据目录里是否有一份可用的 GeoIP 数据库（内核会从这个目录读 `geoip.metadb`）。
@@ -506,7 +556,7 @@ fn random_secret() -> String {
 
 impl Engine {
     pub fn new(store: DataStore) -> Self {
-        let settings = store.load_settings();
+        let mut settings = store.load_settings();
         let owned_nodes = store.load_nodes_owned();
         let node_owners: HashMap<String, u32> = owned_nodes
             .iter()
@@ -515,7 +565,8 @@ impl Engine {
         let nodes: Vec<ProxyNode> = owned_nodes.into_iter().map(|(node, _)| node).collect();
         // 上次是连接中被强杀/断电的：把那段没结算的时长补回来，否则累计时长少一截。
         let usage = xf_core::usage::recover_dangling(&store.usage_path(), now_ms());
-        // 记住的线路可能已经被新订阅换掉：留着只会让心跳去探测一个不存在的节点。
+        // 记住的线路可能已经被新订阅换掉：留着只会让心跳去探测一个不存在的节点，
+        // 而且 pinned_node 会一直拦着自动选路，界面却没有任何可切回的入口。
         let selected = if settings.selected_node.is_empty()
             || !nodes.iter().any(|node| node.name == settings.selected_node)
         {
@@ -523,6 +574,11 @@ impl Engine {
         } else {
             Some(settings.selected_node.clone())
         };
+        if selected.is_none() && (!settings.selected_node.is_empty() || settings.pinned_node) {
+            settings.selected_node.clear();
+            settings.pinned_node = false;
+            let _ = store.save_settings(&settings);
+        }
         let mut engine = Self {
             store,
             settings,
@@ -581,6 +637,8 @@ impl Engine {
         engine.refresh_network_label();
         engine.install_bundled_geoip();
         engine.install_bundled_geosite();
+        // 记住的线路偏好先发布到共享量：启动测速占住引擎锁时界面仍能高亮这条偏好。
+        engine.shared.publish_node(engine.selected.as_deref());
         engine
     }
 
@@ -604,34 +662,17 @@ impl Engine {
     /// 发布包的内核跟着可执行文件走（旧版是 Electron 的 `resourcesPath/core`），
     /// 用户目录那份只是开发时的便利位置。GeoIP 库也放在这些目录里，所以单独抽出来复用。
     fn core_dirs(&self) -> Vec<PathBuf> {
-        let mut candidates: Vec<PathBuf> = Vec::new();
-        if let Ok(value) = std::env::var(xf_mihomo::core_path::CORE_DIR_ENV) {
-            if !value.trim().is_empty() {
-                candidates.push(PathBuf::from(value.trim()));
-            }
-        }
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
-                candidates.push(dir.join("core"));
-                candidates.push(dir.join("resources").join("core"));
-                // 开发时 exe 在 target/debug 或 target/release，内核库在仓库根的 core/：
-                // 往上找三层就能碰到，否则本地跑永远「找不到内核」，一点加速就失败。
-                let mut current = dir;
-                for _ in 0..3 {
-                    let Some(parent) = current.parent() else {
-                        break;
-                    };
-                    candidates.push(parent.join("core"));
-                    current = parent;
-                }
-            }
-        }
-        candidates.push(self.store.user_dir().join("core"));
-        candidates
+        core_dirs_for(&self.store)
     }
 
     pub fn core_exe(&self) -> Result<PathBuf, String> {
-        let candidates = self.core_dirs();
+        Self::core_exe_for(&self.store)
+    }
+
+    /// 只依赖数据目录的定位：设置页在引擎锁被测速占住时也要能显示内核路径，
+    /// 不能因为拿不到锁就停在一行「正在读取…」。
+    pub fn core_exe_for(store: &DataStore) -> Result<PathBuf, String> {
+        let candidates = core_dirs_for(store);
         for candidate in &candidates {
             if let Some(found) = xf_mihomo::core_path(candidate) {
                 return Ok(found);
@@ -994,6 +1035,7 @@ impl Engine {
             &self.target.label(),
             self.selected.as_deref(),
             self.active_mixed_port,
+            self.connected_at,
         );
     }
 
@@ -1025,6 +1067,10 @@ impl Engine {
         if let Some(selected) = self.selected.clone() {
             if !self.nodes.iter().any(|node| node.name == selected) {
                 self.selected = None;
+                // 这条锁定的线路已经不在新订阅里了：一并解除锁定，否则自动选路永远被拦住。
+                self.settings.selected_node.clear();
+                self.settings.pinned_node = false;
+                let _ = self.store.save_settings(&self.settings);
             }
         }
         self.shared.publish_node(self.selected.as_deref());
@@ -1370,7 +1416,14 @@ impl Engine {
         &mut self,
         patch: impl FnOnce(&mut Settings),
     ) -> Result<(), String> {
+        let before = self.settings.clone();
         patch(&mut self.settings);
+        let mode = TunnelMode::parse(&self.settings.mode);
+        // 已连接时把模式改成 TUN 但进程没有管理员权限：先拦住，别先把现有连接断掉再报错。
+        if self.connected && mode.tun_enabled() && !xf_win::admin::is_elevated() {
+            self.settings = before;
+            return Err("TUN 模式需要管理员权限，请以管理员身份重新启动".to_string());
+        }
         self.store
             .save_settings(&self.settings)
             .map_err(|error| format!("保存设置失败: {error}"))?;
@@ -1378,9 +1431,16 @@ impl Engine {
         if !self.connected {
             return Ok(());
         }
+        let changed = before.mixed_port != self.settings.mixed_port
+            || before.mode != self.settings.mode
+            || before.tun_stack != self.settings.tun_stack
+            || before.tun_mtu != self.settings.tun_mtu
+            || before.custom_rules != self.settings.custom_rules;
+        if !changed {
+            return Ok(());
+        }
         // 按保存后的设置重建：用户刚在设置页把「TUN / 系统代理」改掉时，
         // 沿用旧的 self.mode 会以旧模式重连，界面显示与实际相反。
-        let mode = TunnelMode::parse(&self.settings.mode);
         let target = self.target.clone();
         self.disconnect().await?;
         self.connect_scoped(mode, target).await?;
@@ -2263,6 +2323,16 @@ mod tests {
         assert_eq!(AccelTarget::Rule.label(), "规则代理");
         assert!(!AccelTarget::Global.is_rule());
         assert!(AccelTarget::Rule.is_rule());
+    }
+
+    #[test]
+    fn shared_status_carries_connected_since() {
+        let shared = SharedStatus::default();
+        shared.publish(true, "全局代理", Some("香港 01"), 7890, Some(1234));
+        assert_eq!(shared.connected_since(), Some(1234));
+        assert_eq!(shared.node_name().as_deref(), Some("香港 01"));
+        shared.publish(false, "全局代理", None, 7890, None);
+        assert_eq!(shared.connected_since(), None);
     }
 
     /// 日志时间必须是本地钟点：以前写的是 UTC ISO，比本地慢 8 小时，

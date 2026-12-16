@@ -158,8 +158,7 @@ fn run_bench(options: &Options) {
         Some(dir) => DataStore::at(dir.clone()),
         None => DataStore::resolve(),
     };
-    let rounds = 20;
-    println!("基准（{} 次取平均）", rounds);
+    println!("基准（单次耗时）");
 
     let started = Instant::now();
     let settings = store.load_settings();
@@ -350,7 +349,13 @@ fn run_ui(options: Options) {
         Ok(false) => {}
         Err(error) => store.append_app_log(&format!("[proxy] 还原上次遗留的系统代理失败: {error}")),
     }
-    let boot_settings = store.load_settings();
+    // 非管理员启动时 TUN 一定连不上：老配置里存着的 TUN 偏好先落回系统代理，
+    // 否则第一次点代理模式只会报权限错误，看起来像"打开不能加速"。
+    let mut boot_settings = store.load_settings();
+    if boot_settings.tun_enabled() && !xf_win::admin::is_elevated() {
+        boot_settings.mode = "system".to_string();
+        let _ = store.save_settings(&boot_settings);
+    }
     let engine = Engine::new(store.clone());
     // 界面读实时量（测速进度、上下行速率）走这份共享状态，不必去抢引擎锁。
     let shared = engine.shared.clone();

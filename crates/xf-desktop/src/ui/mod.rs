@@ -145,7 +145,6 @@ pub struct XfApp {
     /// 和引擎同一个数据目录：`--data-dir` 指定目录时，订阅导入/删除必须跟着走，
     /// 不能各自去读默认的 %APPDATA%。
     pub store: crate::store::DataStore,
-    pub settings: Settings,
     pub page: Page,
     pub snapshot: Option<Snapshot>,
 
@@ -190,6 +189,10 @@ pub struct XfApp {
     pub sub_busy: Arc<AtomicBool>,
     /// 更新检查。
     pub update_busy: Arc<AtomicBool>,
+    /// 没有托盘时点窗口关闭：先断开代理再真正退出，别留下指向死端口的系统代理。
+    quit_when_idle: bool,
+    quit_disconnect_started: bool,
+    closing_now: bool,
 
     /// 开发者自检：逐页截图（`--capture <目录>`）。
     capture: Option<capture::Capture>,
@@ -217,7 +220,6 @@ impl XfApp {
             store,
             port_input: u32::from(settings.mixed_port()).to_string(),
             tun_mode: settings.tun_enabled(),
-            settings,
             page: Page::Home,
             snapshot: None,
             node_query: String::new(),
@@ -242,6 +244,9 @@ impl XfApp {
             op_busy: Arc::new(AtomicBool::new(false)),
             sub_busy: Arc::new(AtomicBool::new(false)),
             update_busy: Arc::new(AtomicBool::new(false)),
+            quit_when_idle: false,
+            quit_disconnect_started: false,
+            closing_now: false,
             capture: None,
 
             tray,
@@ -418,11 +423,21 @@ impl XfApp {
             .unwrap_or(false);
         match name {
             None => {
+                if self.busy() {
+                    return;
+                }
+                let busy = self.op_busy.clone();
+                busy.store(true, Ordering::SeqCst);
+                let engine = self.engine.clone();
                 self.runtime.spawn(async move {
                     let mut guard = engine.lock().await;
                     // 用户点「自动选择」：先解锁再挑最快。顺序反了的话
                     // select_fastest 会因为"还锁着"直接返回旧线路，按钮等于没反应。
-                    let _ = guard.auto_select().await;
+                    if let Err(error) = guard.auto_select().await {
+                        guard.push_log("error", &format!("自动选择失败: {error}"));
+                        notify_call(format!("自动选择失败: {error}"), true);
+                    }
+                    busy.store(false, Ordering::SeqCst);
                 });
             }
             Some(name) => {
@@ -485,6 +500,7 @@ impl XfApp {
                     );
                     notify_call(text.clone(), false);
                     notify_status(text, false);
+                    SUB_IMPORTED.store(true, Ordering::SeqCst);
                     None
                 }
                 Err(error) => {
@@ -497,8 +513,6 @@ impl XfApp {
                 notify_call(format!("导入失败: {error}"), true);
             }
         });
-        // 结果由后台任务写进 toast，这里立刻把输入框恢复成可用。
-        self.sub_url.clear();
     }
 
     pub fn refresh_subscription(&mut self, id: u32) {
@@ -588,6 +602,15 @@ impl XfApp {
             return;
         }
         let tun = self.tun_mode;
+        if tun && !xf_win::admin::is_elevated() {
+            self.tun_mode = self
+                .snapshot
+                .as_ref()
+                .map(|snapshot| snapshot.mode_tun)
+                .unwrap_or(false);
+            self.toast("TUN 模式需要管理员权限，请以管理员身份重新启动", true);
+            return;
+        }
         self.op_busy.store(true, Ordering::SeqCst);
         let engine = self.engine.clone();
         let busy = self.op_busy.clone();
@@ -605,9 +628,6 @@ impl XfApp {
             }
             busy.store(false, Ordering::SeqCst);
         });
-        // 设置已经落盘，界面上的副本跟着更新（重连成功由 toast 告知）。
-        self.settings.mixed_port = port;
-        self.settings.mode = if tun { "tun" } else { "system" }.to_string();
     }
 
     pub fn check_update(&mut self) {
@@ -619,13 +639,21 @@ impl XfApp {
         self.update_popup_open = false;
         let engine = self.engine.clone();
         let busy = self.update_busy.clone();
+        let store = self.store.clone();
         self.runtime.spawn(async move {
             let current = env!("CARGO_PKG_VERSION");
             match xf_net::updates::latest_release("xiaofengxfc/xf-jsQ", None).await {
                 Ok(release) => {
-                    let mut guard = engine.lock().await;
-                    guard.push_log("info", &format!("检查更新: 最新 {}", release.version));
-                    drop(guard);
+                    let note = format!("检查更新: 最新 {}", release.version);
+                    // 后台测速会长时间占着引擎锁：拿不到锁就直接写磁盘日志，别把检查结果卡住。
+                    match engine.try_lock() {
+                        Ok(mut guard) => guard.push_log("info", &note),
+                        Err(_) => store.append_app_log(&format!(
+                            "[{}] [info] {}",
+                            xf_core::usage::local_datetime(now_ms()),
+                            note
+                        )),
+                    }
                     let newest = xf_net::updates::newer_release(&release, current).cloned();
                     let state = match newest {
                         Some(found) => {
@@ -704,7 +732,11 @@ impl XfApp {
                     });
                 }
                 Err(error) => {
-                    notify_call(format!("下载更新失败: {error}"), true);
+                    let detail = error
+                        .strip_prefix("下载更新包失败: ")
+                        .unwrap_or(&error)
+                        .to_string();
+                    notify_call(format!("下载更新失败: {detail}"), true);
                     // 回到可用状态：弹窗还在，用户可以重试，不会丢掉更新日志。
                     publish_update_state(UpdateState::Available(release));
                 }
@@ -810,7 +842,7 @@ impl XfApp {
                     render_changelog(ui, &release.notes);
                     ui.add_space(14.0);
                     ui.horizontal(|ui| {
-                        if primary_button(ui, "立即更新", true).clicked() {
+                        if primary_button(ui, "立即更新", !release.url.is_empty()).clicked() {
                             download = true;
                         }
                         ui.add_space(6.0);
@@ -968,6 +1000,9 @@ impl XfApp {
         if let Some(status) = status {
             self.sub_message = Some(status);
         }
+        if SUB_IMPORTED.swap(false, Ordering::SeqCst) {
+            self.sub_url.clear();
+        }
         // 订阅后台任务刚结束：磁盘上的 nodes.json 变了，列表缓存要重读一次。
         let busy_now = self.sub_busy.load(Ordering::SeqCst);
         if self.sub_busy_prev && !busy_now {
@@ -1054,19 +1089,19 @@ impl XfApp {
             // 连接状态也要跟着走：建连后引擎会立刻测一轮速（几十秒到几分钟），
             // 那段时间锁一直被占着，只更新速度条的话界面会一直显示「未代理」。
             snapshot.connected = shared.is_connected();
+            // 本次连接开始时刻同样走共享量：否则测速占着引擎锁时秒表停在 00:00:00，
+            // 等锁放开再一下跳到测速结束的秒数。
+            snapshot.connected_since = if snapshot.connected {
+                shared.connected_since()
+            } else {
+                None
+            };
+            // 线路偏好走共享量，未连接时扫指也保留选中高亮；断开后共享里会发布为空。
+            snapshot.selected = shared.node_name();
             let label = shared.target_label();
             if !label.is_empty() {
+                snapshot.rule = label == "规则代理";
                 snapshot.target_label = label;
-            }
-            // 没连接时不要拿共享里的线路名覆盖：断开/自动选择之后它是空的，
-            // 反过来把空值当"当前线路"写进界面同样不对，交给完整快照去更新。
-            if snapshot.connected {
-                match shared.node_name() {
-                    Some(node) => snapshot.selected = Some(node),
-                    None => snapshot.selected = None,
-                }
-            } else {
-                snapshot.selected = None;
             }
             let port = shared.mixed_port();
             if port > 0 {
@@ -1179,7 +1214,7 @@ impl XfApp {
                             .as_ref()
                             .and_then(|snapshot| snapshot.selected.clone())
                         {
-                            ui.label(RichText::new(truncate(&name, 18)).size(11.5).color(FAINT));
+                            ui.label(RichText::new(truncate(&name, 14)).size(11.5).color(FAINT));
                         }
                     }
                 });
@@ -1203,7 +1238,7 @@ impl XfApp {
             ),
             Page::Nodes => ("节点", "延迟越低越好；手动选一条线路后会锁定它"),
             Page::Subscriptions => ("订阅", "粘贴机场订阅链接即可导入，可随时刷新或删除"),
-            Page::Settings => ("设置", "改动会立即保存；已连接时会按新设置重建连接"),
+            Page::Settings => ("设置", "改完点保存设置生效；已连接时会按新设置重建连接"),
             Page::Logs => ("日志", "排查问题时先看程序日志，再看内核日志"),
         };
         ui.horizontal(|ui| {
@@ -1354,6 +1389,8 @@ pub fn notify_status(text: impl Into<String>, error: bool) {
 static TOASTS: std::sync::Mutex<Vec<(String, bool)>> = std::sync::Mutex::new(Vec::new());
 static UPDATE_SINK: std::sync::Mutex<Option<UpdateState>> = std::sync::Mutex::new(None);
 static SUB_STATUS: std::sync::Mutex<Option<(String, bool)>> = std::sync::Mutex::new(None);
+/// 导入成功后由下一帧清空订阅输入框：失败了不能把用户刚贴的链接清掉。
+static SUB_IMPORTED: AtomicBool = AtomicBool::new(false);
 
 impl eframe::App for XfApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -1395,9 +1432,31 @@ impl eframe::App for XfApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
-        if self.tray.is_some() && close_requested {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        if close_requested && !self.closing_now {
+            if self.tray.is_some() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            } else if !self.quit_when_idle {
+                // 没有托盘：点 × 直接退出前必须先断开代理，否则系统代理会指向死端口。
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.quit_when_idle = true;
+                ctx.request_repaint();
+            } else {
+                // 正在断开期间又点了一次关闭：等断开流程收尾。
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+        }
+        if self.quit_when_idle && !self.busy() {
+            if !self.quit_disconnect_started {
+                self.quit_disconnect_started = true;
+                self.disconnect();
+                ctx.request_repaint();
+            } else {
+                self.quit_when_idle = false;
+                self.closing_now = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                return;
+            }
         }
 
         self.drain_async_results();
@@ -1480,6 +1539,13 @@ impl eframe::App for XfApp {
         }
 
         self.show_update_popup(ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // 兜底：无论从哪条路径关掉窗口，都不把指向空端口的系统代理留给用户。
+        if xf_win::proxy::has_backup(self.store.data_dir()) {
+            let _ = xf_win::proxy::restore(self.store.data_dir());
+        }
     }
 }
 

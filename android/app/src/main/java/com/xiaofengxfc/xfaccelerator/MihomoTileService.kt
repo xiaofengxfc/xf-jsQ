@@ -119,7 +119,12 @@ class MihomoTileService : TileService() {
     override fun onClick() {
         super.onClick()
         // 锁屏时点磁贴必须先解锁，否则后面的授权页会被系统挡住。
-        unlockAndRun { toggle() }
+        // unlockAndRun 是 Android 14 才加的 API，低版本直接执行（minSdk 28）。
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            unlockAndRun { toggle() }
+        } else {
+            toggle()
+        }
     }
 
     private fun toggle() {

@@ -262,6 +262,7 @@ impl TrayHost {
                     // 提权被取消时不能把当前实例退掉，托盘菜单继续可用。
                     shutting_down.store(false, Ordering::SeqCst);
                     xf_win::window::show_main_window(hwnd);
+                    SHOW_SYNC.store(true, Ordering::SeqCst);
                     crate::ui::notify_call("提权被取消，继续使用当前实例", true);
                     ctx.request_repaint();
                     return;

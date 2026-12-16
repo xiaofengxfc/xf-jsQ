@@ -41,7 +41,7 @@ fun HomeScreen(state: XfUiState) {
     val connecting = snapshot?.connecting ?: false
     // 切模式那两秒 connected 已经是 false：状态胶囊也别翻成「未代理」。
     val restarting = snapshot?.restarting == true
-    val busy = snapshot?.busy != null || state.busyLabel != null || restarting
+    val busy = connecting || snapshot?.busy != null || state.busyLabel != null || restarting
 
     // 秒表在本地跑：statusJson 每 1.5 秒才轮询一次，跟着它跳会看到「两秒跳一格」。
     var now by remember { mutableStateOf(System.currentTimeMillis()) }
@@ -69,9 +69,11 @@ fun HomeScreen(state: XfUiState) {
                 Spacer(Modifier.height(4.dp))
                 Hint(
                     when {
+                        snapshot == null -> "正在读取状态…"
                         snapshot?.recovering == true -> "检测到线路异常，正在自动恢复…"
-                        snapshot?.restarting == true -> "正在按新模式重建连接，隧道会短暂中断…"
+                        restarting -> "正在按新模式重建连接，隧道会短暂中断…"
                         connected -> "连接正常，状态每 1.5 秒刷新"
+                        connecting -> "正在启动代理，请稍候…"
                         snapshot?.nodes.isNullOrEmpty() -> "先在设置页导入订阅，再选代理模式"
                         else -> "选一种代理模式即可开始，规则代理按域名分流"
                     },
@@ -83,7 +85,7 @@ fun HomeScreen(state: XfUiState) {
         item {
             SectionCard {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    StatusPill(connected, connecting || restarting || (state.busyLabel != null))
+                    StatusPill(connected, connecting || restarting)
                     if (connected) {
                         Spacer(Modifier.width(8.dp))
                         Pill(
@@ -98,7 +100,9 @@ fun HomeScreen(state: XfUiState) {
                     text = when {
                         connected -> snapshot?.selected ?: "自动选择中"
                         state.busyLabel != null -> state.busyLabel ?: "正在连接…"
-                        snapshot?.restarting == true -> "正在切换代理模式…"
+                        restarting -> "正在切换代理模式…"
+                        connecting -> "正在连接…"
+                        snapshot == null -> "正在读取状态…"
                         else -> "点下方模式开始代理"
                     },
                     style = MaterialTheme.typography.titleLarge,
@@ -110,8 +114,10 @@ fun HomeScreen(state: XfUiState) {
                     if (connected) {
                         val latency = snapshot?.nodes?.firstOrNull { it.name == snapshot.selected }?.latency
                         "出口节点 · ${formatLatency(latency)} · ${networkLabel(snapshot?.network.orEmpty())}"
+                    } else if (connecting || restarting) {
+                        "正在建立连接，请稍候…"
                     } else {
-                        "可用节点 ${snapshot?.nodes?.size ?: 0} 个 · ${networkLabel(snapshot?.network.orEmpty())}"
+                        "节点 ${snapshot?.nodes?.size ?: 0} 个 · ${networkLabel(snapshot?.network.orEmpty())}"
                     },
                 )
                 if (connected) {
@@ -176,7 +182,7 @@ fun HomeScreen(state: XfUiState) {
                             .background(Border),
                     )
                     StatBlock(
-                        "${snapshot?.nodes?.count { it.latency != null } ?: 0}/${snapshot?.nodes?.size ?: 0}",
+                        "${snapshot?.nodes?.count { it.tested || it.latency != null } ?: 0}/${snapshot?.nodes?.size ?: 0}",
                         "已测速节点",
                         Modifier.weight(1f),
                     )

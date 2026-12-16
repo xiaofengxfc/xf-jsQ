@@ -327,9 +327,10 @@ class MihomoVpnService : VpnService() {
                 notifyState("connected", notificationText(AppController.selected))
             } catch (error: Exception) {
                 Log.e(TAG, "vpn start failed", error)
-                AppController.cancelConnecting()
-                AppController.log("VPN 启动失败: " + (error.message ?: error.toString()), "error")
-                notifyState("error", error.message ?: error.toString())
+                val message = error.message ?: error.toString()
+                AppController.failConnect(message)
+                AppController.log("VPN 启动失败: $message", "error")
+                notifyState("error", message)
                 stopVpn(silent = true)
             }
         }.start()
@@ -351,6 +352,7 @@ class MihomoVpnService : VpnService() {
         // 记下发起停止时的连接代际：收尾线程跑完时用它判断这期间用户有没有已经重新连上。
         val generation = AppController.generation()
         AppController.cancelConnecting()
+        AppController.restarting = false
         scopeEpoch += 1
         switching = false
         pendingScopeRequest = null
@@ -394,7 +396,10 @@ class MihomoVpnService : VpnService() {
         started = false
         scopeText = ""
         lastNotificationText = ""
-        if (instance === this) instance = null
+        if (instance === this) {
+            instance = null
+            AppController.restarting = false
+        }
         try { closing?.close() } catch (_: Exception) {}
         Thread {
             try { AppController.disconnectIfCurrent(generation) } catch (_: Exception) {}

@@ -101,6 +101,11 @@ pub fn read() -> ProxyState {
     }
 }
 
+/// 数据目录里是否还留着一份系统代理备份（退出时据此决定要不要还原）。
+pub fn has_backup(data_dir: &Path) -> bool {
+    data_dir.join(BACKUP_FILE).exists()
+}
+
 /// 备份当前设置到 `<data_dir>/proxy-backup.json`。已经存在就不覆盖——
 /// 否则第二次启动会把"我们自己设的代理"当成用户原始设置备份下来。
 pub fn backup(data_dir: &Path) -> io::Result<PathBuf> {

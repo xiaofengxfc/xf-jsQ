@@ -62,6 +62,23 @@ pub fn quota_lines(quota: &SubscriptionQuota) -> Vec<String> {
     lines
 }
 
+/// 订阅导入时间：存储用的是 UTC ISO（如 `2026-12-15T05:57:41.024Z`），
+/// 界面按本地时间显示到分钟；解析不了就原样返回，不能把时间吞掉。
+pub fn format_import_time(iso: &str) -> String {
+    let text = iso.trim();
+    if text.is_empty() {
+        return String::new();
+    }
+    chrono::DateTime::parse_from_rfc3339(text)
+        .map(|stamp| {
+            stamp
+                .with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_else(|_| text.to_string())
+}
+
 /// 延迟：`63 ms`。没有样本时是 `--`。
 pub fn format_latency(value: Option<f64>) -> String {
     match value {
@@ -213,6 +230,16 @@ mod tests {
         let lines = quota_lines(&dated);
         assert_eq!(lines.len(), 1);
         assert!(lines[0].starts_with("到期 20"), "{:?}", lines);
+    }
+
+    #[test]
+    fn imported_time_is_shown_in_local_wall_clock() {
+        let formatted = format_import_time("2026-12-15T05:57:41.024Z");
+        assert_eq!(formatted.len(), "2026-12-15 13:57".len(), "{formatted}");
+        assert!(formatted.starts_with("2026-12-15 "), "{formatted}");
+        assert!(!formatted.contains('T') && !formatted.ends_with('Z'));
+        assert_eq!(format_import_time(""), "");
+        assert_eq!(format_import_time("昨天"), "昨天");
     }
 
     #[test]

@@ -199,6 +199,11 @@ object AppController {
             count = nodes.size
         )
         selected = prefs.selectedNode.takeIf { name -> name.isNotBlank() && nodes.any { it.name == name } }
+        if (selected == null && (prefs.selectedNode.isNotBlank() || prefs.pinnedNode)) {
+            // 记住的节点已不在订阅里：解除锁定，别让自动选路永远被拦着。
+            prefs.selectedNode = ""
+            prefs.pinnedNode = false
+        }
         log("客户端已启动 v" + BuildConfig.VERSION_NAME)
         if (nodes.isNotEmpty()) log("已加载 " + nodes.size + " 个节点")
         initialized = true
@@ -477,12 +482,15 @@ object AppController {
             // 新订阅里那些从没测过的线路永远排在批次末尾。
             testedNodes.clear()
             testBatchCursor = 0
+            // 新订阅的节点一条延迟都没有：下一拍直接开新一轮测速（而不是等满 5 分钟间隔）。
+            lastFullTestAt = 0L
             // 已连接时不能只清空选中：内核还在跑旧配置、旧线路，
             // 界面却显示「自动选择」，之后自动选路与手动选节点都会对不上而静默失败。
             // 先把连接断开，让用户重连到新节点列表。
             val wasConnected = connected
             selected = null
             prefs.selectedNode = ""
+            prefs.pinnedNode = false
             prefs.subscriptionUrl = clean
             NodeStore.saveSubscriptions(appContext, subscriptions)
             if (wasConnected) {
@@ -491,6 +499,9 @@ object AppController {
                 stopCurrentSession()
                 lastError = "订阅已更新，请重新连接"
                 log("订阅已更新，当前连接已断开，请重新连接", "info")
+            } else {
+                // 未连接时也可能还留着按旧节点拉起的测速内核：不停掉的话新节点的测速会打到旧配置上。
+                runCatching { MihomoManager.stop() }
             }
             startAutoLoop()
             log("订阅导入成功: " + result.nodes.size + " 个节点 (" + result.format + ")，当前共 " + subscriptions.size + " 个订阅 / " + nodes.size + " 个节点" + if (result.errors.isNotEmpty()) "，" + result.errors.size + " 条解析失败" else "")
@@ -531,12 +542,17 @@ object AppController {
         rebuildNodes()
         latencies.clear()
         testedNodes.clear()
+        testBatchCursor = 0
+        lastFullTestAt = 0L
         selected = null
         prefs.selectedNode = ""
+        prefs.pinnedNode = false
         NodeStore.saveSubscriptions(appContext, subscriptions)
         if (wasConnected) {
             stopCurrentSession()
             lastError = "订阅已删除，当前连接已断开，请重新连接"
+        } else {
+            runCatching { MihomoManager.stop() }
         }
         log("已删除订阅: " + target.name + "，剩余 " + subscriptions.size + " 个订阅 / " + nodes.size + " 个节点")
         return statusJson()
@@ -562,6 +578,15 @@ object AppController {
     /** 连接在建起来之前被取消或失败：撤掉「连接中」，让后续测速/预热可以继续。 */
     fun cancelConnecting() {
         if (!connected) connecting = false
+    }
+
+    /** VPN 建不起来（未授权、接口创建失败）：写一条可见错误，别让连接提示静静消失。 */
+    fun failConnect(message: String) {
+        if (connected) return
+        connecting = false
+        restarting = false
+        lastError = message
+        log("连接失败: $message", "error")
     }
 
     private fun ensureTestCore() {
@@ -870,6 +895,15 @@ object AppController {
             selectionRound.incrementAndGet()
             val epoch = testEpoch.get()
             val cancelled = { epoch != testEpoch.get() || connecting || restarting || recovering }
+            // 未连接时轻量探测同样需要内核：断开后临时测速内核已停，
+            // 不补拉起的话每次探测都直接失败，节点页一直保持旧值。
+            if (!connected) {
+                try {
+                    ensureTestCore()
+                } catch (_: Exception) {
+                    return
+                }
+            }
             val results = probeNodes((listOf(name) + candidateNames(2)).distinct(), cancel = cancelled)
             if (cancelled()) return
             val delay = results[name]
@@ -999,6 +1033,7 @@ object AppController {
             runCatching {
                 Thread.sleep(600)
                 if (testing || busy != null || connecting || restarting || recovering) return@runCatching
+                if (!connected && !appVisible) return@runCatching
                 runScheduledRound()
             }
         }.apply { isDaemon = true }.start()
@@ -1101,6 +1136,8 @@ object AppController {
             )
             healthFailures = 0
             nodeFailures = 0
+            recoverCount = 0
+            lastRecoverAt = 0L
             // 入口可能来自磁贴或通知拉起，没有界面也要开始周期测速与自动选路（G2）。
             startAutoLoop()
             // 连上后立刻补测一批，不必等满一个 autoInterval：首批测完就自动选线，
@@ -1269,8 +1306,11 @@ object AppController {
             connecting = false
             activeScope = "global"
             recovering = false
+            restarting = false
             healthFailures = 0
             nodeFailures = 0
+            recoverCount = 0
+            lastRecoverAt = 0L
             switchGuard.reset()
             selectionRound.set(0)
             cancelQuickConfirm()
@@ -1517,11 +1557,6 @@ object AppController {
         if (name.isBlank()) {
             // 切换前的线路要在清空状态之前记下：日志里的「从哪条切到哪条」才对得上。
             val previous = selected
-            selected = null
-            prefs.selectedNode = ""
-            prefs.pinnedNode = false
-            // 解锁后立刻按已有延迟选一条并把内核切过去。以前这里把内核指向 AUTO 分组：
-            // 界面显示"自动选择"，实际还走着上一条锁定线路，要等下一轮测速才动。
             val best = bestNode()
             val bestAvg = best?.let { latencies[it]?.avg }
             // 用户手动动作：自动选路的候选从这里重新算。
@@ -1529,8 +1564,16 @@ object AppController {
             cancelQuickConfirm()
             lastSwitchHold = null
             if (best != null && bestAvg != null) {
+                // switchTo 先切内核、成功后才写 selected：失败时界面不会和内核错位。
                 switchTo(best, bestAvg, note = "已切换为自动选择", from = previous)
+                if (selected == best) {
+                    prefs.selectedNode = best
+                    prefs.pinnedNode = false
+                }
             } else {
+                selected = null
+                prefs.selectedNode = ""
+                prefs.pinnedNode = false
                 // 一条实测数据都没有：马上起一轮测速，首批测完就会选线，
                 // 不必等用户去设置页点「全部测速」。
                 log("已切换为自动选择（还没有测速数据，正在测一轮）", "switch")
@@ -1540,11 +1583,12 @@ object AppController {
             }
         } else {
             val node = nodes.firstOrNull { it.name == name } ?: throw IllegalArgumentException("节点不存在")
+            // 已连接时先让内核切过去：切换失败就保持原样，不能先改界面状态。
+            if (connected) MihomoManager.select("GAME", node.name)
             selected = node.name
             prefs.selectedNode = node.name
             // 手动选过就锁定，自动选路不再把用户的选择抢走；点「自动」才解锁。
             prefs.pinnedNode = true
-            if (connected) MihomoManager.select("GAME", node.name)
             // 用户自己挑的线路：自动选路的冷却与候选都从这里重新算。
             switchGuard.noteSelected(node.name, System.currentTimeMillis())
             cancelQuickConfirm()

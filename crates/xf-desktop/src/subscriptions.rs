@@ -41,7 +41,7 @@ pub async fn refresh(store: &DataStore, id: u32) -> Result<ImportReport, String>
     }
     let subscription = xf_net::subscription::fetch(&url, FETCH_TIMEOUT)
         .await
-        .map_err(|error| format!("刷新失败: {error}"))?;
+        .map_err(|error| error.to_string())?;
     let mut report = persist(store, &url, subscription)?;
     // persist 按链接找已有的那条，id 天然保持不变；这里只是把结果钉在请求的那个 id 上。
     report.entry.id = id;

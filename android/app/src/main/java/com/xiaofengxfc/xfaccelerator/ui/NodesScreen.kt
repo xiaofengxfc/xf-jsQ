@@ -168,7 +168,7 @@ fun NodesScreen(state: XfUiState) {
             if (snapshot?.connected != true) {
                 Hint("未连接也可以测速（会临时启动测速内核）；选中的线路作为下次建连的偏好")
             }
-            if (snapshot?.connected == true) {
+            if (snapshot?.connected == true || snapshot?.selected != null) {
                 Text(
                     "自动选择",
                     style = MaterialTheme.typography.labelMedium,
@@ -238,6 +238,22 @@ private fun NodeList(
         items(nodes, key = { it.name }) { node ->
             val current = snapshot?.selected == node.name
             val favorite = favorites.contains(node.name)
+            val label = when {
+                node.latency != null -> formatLatency(node.latency)
+                node.tested -> "不可用"
+                else -> "--"
+            }
+            val fg = when {
+                node.latency != null -> latencyColor(node.latency)
+                node.tested -> Danger
+                else -> TextFaint
+            }
+            val bg = when {
+                node.latency == null && !node.tested -> SurfaceSoft
+                node.latency != null && node.latency < 100 -> SuccessSoft
+                node.latency != null && node.latency < 200 -> WarnSoft
+                else -> DangerSoft
+            }
             Surface(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -250,16 +266,7 @@ private fun NodeList(
                     Modifier.padding(12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Pill(
-                        formatLatency(node.latency),
-                        latencyColor(node.latency),
-                        when {
-                            node.latency == null -> SurfaceSoft
-                            node.latency < 100 -> SuccessSoft
-                            node.latency < 200 -> WarnSoft
-                            else -> DangerSoft
-                        },
-                    )
+                    Pill(label, fg, bg)
                     Spacer(Modifier.width(10.dp))
                     Column(Modifier.weight(1f)) {
                         Text(
@@ -278,7 +285,11 @@ private fun NodeList(
                     }
                     if (current) {
                         Spacer(Modifier.width(8.dp))
-                        Pill("当前", PrimaryDark, PrimarySoft)
+                        Pill(
+                            if (snapshot?.connected == true) "当前" else "偏好",
+                            PrimaryDark,
+                            Surface,
+                        )
                     }
                     Spacer(Modifier.width(4.dp))
                     Text(

@@ -2,7 +2,6 @@ package com.xiaofengxfc.xfaccelerator
 
 import android.content.Intent
 import android.os.Bundle
-import android.net.VpnService
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -12,8 +11,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
@@ -21,6 +20,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -54,26 +54,49 @@ class ComposeActivity : ComponentActivity() {
         const val EXTRA_CONNECT = "vpn_connect"
     }
 
+    /**
+     * 磁贴经通知/onNewIntent 拉起的连接请求计数：界面首帧与已在运行的界面
+     * 都要消费它，否则 App 在后台时点磁贴走 onNewIntent 会什么都不发生。
+     */
+    private val connectRequests = mutableStateOf(0)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // 加速页和节点列表都依赖 AppController 的初始化状态。
         AppController.ensureInit(applicationContext)
-        val connectOnOpen = intent?.getBooleanExtra(EXTRA_CONNECT, false) ?: false
         UpdateManager.attach(this)
-        // 只有更新服务发出的 action 才交给更新器：普通启动的 MAIN intent 也在
-        // `intent.action` 里，误判会让应用一启动就弹「下载失败」。
-        handleUpdateIntent(intent)
+        consumeIntentIntent(intent, coldStart = true)
         setContent {
             XfTheme {
-                AppShell(this, connectOnOpen)
+                AppShell(this, connectRequests)
             }
+        }
+        // 更新完成后首次打开要看到这一版的更新日志；上次下载了没装完的包要能继续安装。
+        window.decorView.post {
+            UpdateManager.showWhatsNewIfNeeded(this)
+            UpdateManager.hasDownloadedFile(this)
         }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        consumeIntentIntent(intent, coldStart = false)
+    }
+
+    private fun consumeIntentIntent(intent: Intent?, coldStart: Boolean) {
+        if (intent?.getBooleanExtra(EXTRA_CONNECT, false) == true) {
+            connectRequests.value += 1
+            intent.removeExtra(EXTRA_CONNECT)
+        }
+        // 只有更新服务发出的 action 才交给更新器：普通启动的 MAIN intent 也在
+        // `intent.action` 里，误判会让应用一启动就弹「下载失败」。
         handleUpdateIntent(intent)
+        if (intent?.getBooleanExtra(UpdateManager.EXTRA_OPEN_UPDATE, false) == true) {
+            intent.removeExtra(UpdateManager.EXTRA_OPEN_UPDATE)
+            // 已经在运行界面时点「下载完成」通知：接着走安装流程。
+            if (!coldStart) UpdateManager.hasDownloadedFile(this)
+        }
     }
 
     /**
@@ -126,10 +149,11 @@ private val navEntries = listOf(
 )
 
 @Composable
-private fun AppShell(activity: ComponentActivity, connectOnOpen: Boolean) {
+private fun AppShell(activity: ComponentActivity, connectRequests: MutableState<Int>) {
     val scope = rememberCoroutineScope()
     val state = remember { XfUiState(activity, scope) }
     var tab by remember { mutableStateOf("home") }
+    val connectRequest by connectRequests
 
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
@@ -152,13 +176,14 @@ private fun AppShell(activity: ComponentActivity, connectOnOpen: Boolean) {
     LaunchedEffect(Unit) {
         state.poll()
         state.refreshSubscriptions()
-        // 磁贴点按进来的情况：按磁贴默认的规则代理开始连接，不用用户再点一次。
-        if (connectOnOpen) {
-            if (VpnService.prepare(activity) == null) {
-                state.connect("rule")
-            } else {
-                state.showMessage("首次使用需要先授权 VPN")
-            }
+    }
+
+    // 磁贴点按进来的情况：按磁贴默认的规则代理开始连接；首次未授权时由
+    // state.connect 拉起 VPN 授权页，授权成功后接着连，不再只显示一句提示。
+    LaunchedEffect(connectRequest) {
+        if (connectRequest > 0) {
+            tab = "home"
+            state.connect("rule")
         }
     }
 
@@ -178,7 +203,8 @@ private fun AppShell(activity: ComponentActivity, connectOnOpen: Boolean) {
         Box(
             Modifier
                 .fillMaxSize()
-                .padding(padding),
+                .padding(padding)
+                .imePadding(),
         ) {
             Column(Modifier.fillMaxSize()) {
                 Box(Modifier.weight(1f)) {
@@ -207,8 +233,7 @@ private fun AppShell(activity: ComponentActivity, connectOnOpen: Boolean) {
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 8.dp)
-                            .navigationBarsPadding(),
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
                     ) {
                         Text(
                             text,
