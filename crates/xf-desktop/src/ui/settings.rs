@@ -27,12 +27,13 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                 ui.end_row();
 
                 ui.label(RichText::new("接管方式").size(12.5).color(MUTED));
+                let selected_tun = app.tun_draft.unwrap_or(app.tun_mode);
                 ui.horizontal(|ui| {
                     for (tun, title, detail) in [
                         (false, "系统代理", "不用管理员权限，浏览器与商店先走"),
                         (true, "TUN", "全局接管，需要管理员权限"),
                     ] {
-                        let active = app.tun_mode == tun;
+                        let active = selected_tun == tun;
                         let button =
                             egui::Button::new(RichText::new(title).size(12.5).color(if active {
                                 PRIMARY_DARK
@@ -47,7 +48,7 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                             .rounding(egui::Rounding::same(8.0))
                             .min_size(egui::Vec2::new(0.0, 30.0));
                         if ui.add(button).on_hover_text(detail).clicked() {
-                            app.tun_mode = tun;
+                            app.tun_draft = Some(tun);
                         }
                     }
                 });

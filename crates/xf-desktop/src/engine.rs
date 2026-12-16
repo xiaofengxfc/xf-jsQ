@@ -328,6 +328,9 @@ pub struct Engine {
     active_dns_port: u16,
     /// 只有我们自己写过系统代理，断开时才还原——否则会把用户原本的关闭状态改成"关掉"。
     proxy_applied: bool,
+    /// 系统代理还原失败后的重试时刻与上次告警时刻。
+    proxy_restore_retry_at: i64,
+    proxy_restore_warn_at: i64,
     /// 正在推进的测速轮次（分批测，拍与拍之间放开引擎锁）。
     round: Option<TestRound>,
     /// 后台批量测速的轮转游标：每轮从上次停下的位置继续，保证全表会被慢慢覆盖。
@@ -350,6 +353,11 @@ pub struct Engine {
 /// 采样一次要等 700ms 的窗口，而常驻循环是每秒一拍：不撤退的话，用户在看视频/
 /// 下载的时候每一拍都要先等这 700ms 才轮到心跳和界面，且结果永远是同一个"忙"。
 const AUTO_BUSY_RETREAT_MS: i64 = 30_000;
+
+/// 系统代理还原失败后的重试间隔与告警间隔：注册表暂时被锁/被策略挡住时，
+/// 不能假装已经还原，也不能每秒刷一条错误日志。
+const PROXY_RESTORE_RETRY_MS: i64 = 5_000;
+const PROXY_RESTORE_WARN_MS: i64 = 60_000;
 
 /// 明显更快的候选第一次出现后，隔这么久补一次确认探测。
 /// 只测当前线路与最优候选，不提高后台全表测速频率。
@@ -618,6 +626,8 @@ impl Engine {
             active_control_port: 0,
             active_dns_port: 0,
             proxy_applied: false,
+            proxy_restore_retry_at: 0,
+            proxy_restore_warn_at: 0,
             round: None,
             test_batch_cursor: 0,
             temp_core: None,
@@ -821,6 +831,9 @@ impl Engine {
         if self.nodes.is_empty() {
             return Err("没有可用节点，请先导入订阅".to_string());
         }
+        // 记住这次请求的模式：连接可能在任意一步失败（端口、内核、系统代理），
+        // 自动恢复/重试必须沿用用户选的目标，不能因为 disconnect 清回全局就悄悄降级。
+        self.target = target.clone();
         // TUN 要建虚拟网卡，没有管理员权限内核起不来。在这里拦下，比让内核
         // 启动失败再回一句"等待 API 超时"清楚得多。
         if tunnel.tun_enabled() && !xf_win::admin::is_elevated() {
@@ -951,33 +964,39 @@ impl Engine {
             match xf_win::proxy::apply(&address, xf_win::proxy::DEFAULT_BYPASS) {
                 Ok(_) => {
                     self.proxy_applied = true;
+                    self.proxy_restore_retry_at = 0;
                     self.push_log("info", &format!("系统代理已指向 {address}"));
                 }
                 Err(error) => {
                     // 注册表可能已经写了一半：按刚做的备份还原，再把内核停掉，
                     // 不能显示“已连接”却让浏览器继续走旧设置。
-                    let _ = xf_win::proxy::restore(self.store.data_dir());
+                    let restored = xf_win::proxy::restore(self.store.data_dir());
                     let _ = core.stop().await;
                     let message = format!("设置系统代理失败: {error}");
                     self.push_log("error", &message);
+                    if let Err(restore_error) = restored {
+                        // 连回滚都失败：保留“需要还原”的标记交给 tick 定时重试。
+                        let now = now_ms();
+                        self.proxy_applied = true;
+                        self.proxy_restore_retry_at = now + PROXY_RESTORE_RETRY_MS;
+                        self.proxy_restore_warn_at = now;
+                        self.push_log(
+                            "error",
+                            &format!("还原系统代理失败，稍后重试: {restore_error}"),
+                        );
+                    }
                     return Err(message);
                 }
             }
         } else if self.proxy_applied {
             // 从系统代理切到 TUN：注册表里那一份要还原，否则流量还会被塞进旧端口。
-            if let Err(error) = xf_win::proxy::restore(self.store.data_dir()) {
-                self.push_log(
-                    "warn",
-                    &format!("还原系统代理失败（将保留备份下次再试）: {error}"),
-                );
-            }
-            self.proxy_applied = false;
+            // 失败时保留标记，由 tick 在 TUN 模式下继续重试。
+            self.try_restore_system_proxy(now_ms());
         }
         self.core = Some(core);
         self.client = Some(client);
         self.connected = true;
         self.connected_at = Some(now_ms());
-        self.target = target;
         self.active_mixed_port = config_settings.mixed_port;
         self.active_control_port = config_settings.control_port;
         self.active_dns_port = config_settings.dns_port;
@@ -1820,6 +1839,38 @@ impl Engine {
         }
     }
 
+    /// 还原系统代理；失败时保留 `proxy_applied` 与备份，等下一拍再试。
+    fn try_restore_system_proxy(&mut self, now: i64) -> bool {
+        if !self.proxy_applied {
+            return true;
+        }
+        match xf_win::proxy::restore(self.store.data_dir()) {
+            Ok(_) => {
+                self.proxy_applied = false;
+                self.proxy_restore_retry_at = 0;
+                self.proxy_restore_warn_at = 0;
+                self.push_log("info", "系统代理已还原");
+                true
+            }
+            Err(error) => {
+                self.proxy_restore_retry_at = now + PROXY_RESTORE_RETRY_MS;
+                if self.proxy_restore_warn_at == 0
+                    || now - self.proxy_restore_warn_at >= PROXY_RESTORE_WARN_MS
+                {
+                    self.proxy_restore_warn_at = now;
+                    self.push_log(
+                        "error",
+                        &format!(
+                            "还原系统代理失败，{} 秒后重试: {error}",
+                            PROXY_RESTORE_RETRY_MS / 1000
+                        ),
+                    );
+                }
+                false
+            }
+        }
+    }
+
     fn core_alive(&mut self) -> bool {
         match self.core.as_mut() {
             Some(core) => core.alive(),
@@ -1837,6 +1888,10 @@ impl Engine {
         let testing = self.round.is_some();
         if !self.connected {
             self.shared.clear_traffic();
+            // 断开后系统代理还原失败：按节奏重试，别让用户一直被指向死端口。
+            if self.proxy_applied && now >= self.proxy_restore_retry_at {
+                self.try_restore_system_proxy(now);
+            }
             // 没连接时界面也要显示当前网络类型，所以这里同样按 5 秒刷一次。
             if now - self.last_net_at >= NETWORK_LABEL_INTERVAL_MS {
                 self.last_net_at = now;
@@ -1851,6 +1906,11 @@ impl Engine {
             return if testing { "test" } else { "idle" };
         }
         self.sample_traffic(now).await;
+        // 系统代理切到 TUN 时若还原失败，连接期间也要继续重试：否则浏览器仍被
+        // 指向已经停掉的旧端口，表现为“TUN 连着但浏览器打不开网页”。
+        if self.proxy_applied && self.mode.tun_enabled() && now >= self.proxy_restore_retry_at {
+            self.try_restore_system_proxy(now);
+        }
         if now - self.last_net_at >= NETWORK_LABEL_INTERVAL_MS {
             self.last_net_at = now;
             self.refresh_network_label();
@@ -2207,9 +2267,7 @@ impl Engine {
         self.round = None;
         // 先还原系统代理：留着它会让"所有网站都打不开"。
         if self.proxy_applied {
-            let _ = xf_win::proxy::restore(self.store.data_dir());
-            self.proxy_applied = false;
-            self.push_log("info", "系统代理已还原");
+            self.try_restore_system_proxy(now_ms());
         }
         if let Some(started) = self.connected_at.take() {
             self.usage =
@@ -2293,16 +2351,29 @@ mod tests {
         Settings::parse("{}")
     }
 
-    /// 全局代理不做规则：只有兜底把全部流量交给节点。
+    /// 全局代理不做普通规则分流，但保留私网/系统探测等基础设施直连。
     #[test]
-    fn global_target_uses_only_the_catch_all_rule() {
+    fn global_target_keeps_only_infrastructure_rules() {
         let mut settings = base_settings();
         settings.custom_rules = vec!["DOMAIN-SUFFIX,example.com,DIRECT".to_string()];
         let config = settings_for_target(&settings, &AccelTarget::Global, "s3cret");
-        assert_eq!(build_rules(&config), vec!["MATCH,GAME"]);
+        let rules = build_rules(&config);
+        assert_eq!(rules.last().map(String::as_str), Some("MATCH,GAME"));
+        assert!(rules
+            .iter()
+            .any(|rule| rule == "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve"));
+        assert!(rules
+            .iter()
+            .any(|rule| rule == "DOMAIN-SUFFIX,msftconnecttest.com,DIRECT"));
+        assert!(!rules
+            .iter()
+            .any(|rule| rule == "DOMAIN-SUFFIX,example.com,DIRECT"));
+        assert!(!rules
+            .iter()
+            .any(|rule| rule == "DOMAIN-SUFFIX,taobao.com,DIRECT"));
     }
 
-    /// 自定义规则只随规则代理进入规则表，全局代理不做规则。
+    /// 自定义规则只随规则代理进入规则表，全局代理不做普通规则。
     #[test]
     fn custom_rules_only_apply_to_the_rule_target() {
         let mut settings = base_settings();
@@ -2311,7 +2382,13 @@ mod tests {
             "DOMAIN,blocked.test,GAME".to_string(),
         ];
         let global = settings_for_target(&settings, &AccelTarget::Global, "s3cret");
-        assert_eq!(build_rules(&global), vec!["MATCH,GAME"]);
+        let global_rules = build_rules(&global);
+        assert!(!global_rules
+            .iter()
+            .any(|rule| rule == "DOMAIN-SUFFIX,example.com,DIRECT"));
+        assert!(!global_rules
+            .iter()
+            .any(|rule| rule == "DOMAIN,blocked.test,GAME"));
         let rule = settings_for_target(&settings, &AccelTarget::Rule, "s3cret");
         let rules = build_rules(&rule);
         assert!(rules
@@ -2421,6 +2498,23 @@ mod tests {
             !line.contains("自动选路"),
             "手动动作不该写成后台自动换线: {line}"
         );
+    }
+
+    /// 建连前请求的模式失败后也必须留着：自动恢复的 8 秒重试读的是 `self.target`。
+    #[tokio::test]
+    async fn failed_connect_keeps_requested_target_for_retry() {
+        let mut engine = engine_with_nodes(&["香港 01"]);
+        engine.target = AccelTarget::Global;
+        // 让配置生成阶段失败（坏节点全部被拒），验证失败后目标没有退回全局。
+        engine.nodes[0]
+            .proxy
+            .insert("type".to_string(), serde_json::json!("quic"));
+        let result = engine
+            .connect_scoped(TunnelMode::System, AccelTarget::Rule)
+            .await;
+        assert!(result.is_err());
+        assert!(engine.target.is_rule(), "失败后仍应保留规则代理目标");
+        assert!(!engine.connected);
     }
 
     /// 建临时数据目录，塞进几个节点，得到一个可以直接断言选路结果的引擎。

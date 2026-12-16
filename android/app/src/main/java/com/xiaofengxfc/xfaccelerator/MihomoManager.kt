@@ -4,14 +4,24 @@ import android.content.Context
 import android.system.Os
 import android.system.OsConstants
 import java.io.File
+import java.net.DatagramSocket
 import java.net.HttpURLConnection
+import java.net.InetSocketAddress
+import java.net.ServerSocket
 import java.net.URL
 import java.net.URLEncoder
 import java.util.UUID
 
 object MihomoManager {
-    private const val CONTROL_PORT = 9090
-    private const val MIXED_PORT = 7890
+    private const val DEFAULT_CONTROL_PORT = 9090
+    private const val DEFAULT_MIXED_PORT = 7890
+    private const val DEFAULT_DNS_PORT = 1053
+    private val MIXED_PORT_CANDIDATES = intArrayOf(7890, 27890, 27891, 7891, 7892)
+    private val CONTROL_PORT_CANDIDATES = intArrayOf(9090, 29090, 29091, 9091, 9092)
+    private val DNS_PORT_CANDIDATES = intArrayOf(1053, 1054, 11053, 21053)
+
+    /** 一次运行使用的本地端口；热重载/自愈沿用同一组端口。 */
+    data class CorePorts(val mixedPort: Int, val controlPort: Int, val dnsPort: Int)
 
     private lateinit var appContext: Context
     private var dataDir: File? = null
@@ -20,6 +30,12 @@ object MihomoManager {
     private var pid: Int = 0
     @Volatile
     private var secret: String = ""
+    @Volatile
+    private var activeMixedPort: Int = DEFAULT_MIXED_PORT
+    @Volatile
+    private var activeControlPort: Int = DEFAULT_CONTROL_PORT
+    @Volatile
+    private var activeDnsPort: Int = DEFAULT_DNS_PORT
 
     @Volatile
     var running: Boolean = false
@@ -61,6 +77,53 @@ object MihomoManager {
     /** 当前内核连接的接口密钥：重建配置时要沿用，否则重载后控制接口会全部 401。 */
     fun secret(): String = secret
 
+    fun activePorts(): CorePorts = CorePorts(activeMixedPort, activeControlPort, activeDnsPort)
+
+    /**
+     * 选一组当前空闲的本地端口。默认端口被其它代理软件或残留内核占用时换备选，
+     * 避免连接直接卡在内核启动超时。
+     */
+    fun choosePorts(): CorePorts {
+        val used = HashSet<Int>()
+        val mixed = pickTcpPort(MIXED_PORT_CANDIDATES, used)
+            ?: throw IllegalStateException("没有可用的本地代理端口")
+        val control = pickTcpPort(CONTROL_PORT_CANDIDATES, used)
+            ?: throw IllegalStateException("没有可用的控制端口")
+        val dns = pickUdpPort(DNS_PORT_CANDIDATES, used)
+            ?: throw IllegalStateException("没有可用的 DNS 端口")
+        return CorePorts(mixed, control, dns)
+    }
+
+    private fun pickTcpPort(candidates: IntArray, used: MutableSet<Int>): Int? {
+        for (port in candidates) {
+            if (port in used) continue
+            try {
+                ServerSocket().use { socket ->
+                    socket.bind(InetSocketAddress("127.0.0.1", port))
+                }
+                used.add(port)
+                return port
+            } catch (_: Exception) {
+            }
+        }
+        return null
+    }
+
+    private fun pickUdpPort(candidates: IntArray, used: MutableSet<Int>): Int? {
+        for (port in candidates) {
+            if (port in used) continue
+            try {
+                DatagramSocket(null).use { socket ->
+                    socket.bind(InetSocketAddress("127.0.0.1", port))
+                }
+                used.add(port)
+                return port
+            } catch (_: Exception) {
+            }
+        }
+        return null
+    }
+
     fun binaryPath(): File = File(appContext.applicationInfo.nativeLibraryDir, "libmihomo.so")
 
     /** 内核的数据目录：配置、core.log 与 geoip.metadb 都放在这里。 */
@@ -71,7 +134,12 @@ object MihomoManager {
      * 同时进 stop/spawn 会互相杀进程、撞端口，最后留下一个和配置对不上的野内核。
      */
     @Synchronized
-    fun start(config: String, tunFd: Int, cancelled: () -> Boolean = { false }): Boolean {
+    fun start(
+        config: String,
+        tunFd: Int,
+        cancelled: () -> Boolean = { false },
+        ports: CorePorts = activePorts(),
+    ): Boolean {
         if (cancelled()) throw IllegalStateException("连接已取消")
         if (!::appContext.isInitialized) throw IllegalStateException("MihomoManager 未初始化")
         stop()
@@ -82,6 +150,9 @@ object MihomoManager {
         dir.mkdirs()
         val configFile = File(dir, "config.yaml")
         configFile.writeText(config, Charsets.UTF_8)
+        activeMixedPort = ports.mixedPort
+        activeControlPort = ports.controlPort
+        activeDnsPort = ports.dnsPort
         val secretMatch = Regex("secret:\\s*([A-Za-z0-9]+)").find(config)
         secret = secretMatch?.groupValues?.get(1) ?: ""
         val log = logFile ?: File(appContext.filesDir, "core.log")
@@ -221,7 +292,7 @@ object MihomoManager {
     }
 
     fun request(path: String, method: String = "GET", body: String? = null, timeoutMs: Int = 6000): String {
-        val connection = URL("http://127.0.0.1:" + CONTROL_PORT + path).openConnection() as HttpURLConnection
+        val connection = URL("http://127.0.0.1:" + activeControlPort + path).openConnection() as HttpURLConnection
         connection.requestMethod = method
         connection.connectTimeout = timeoutMs
         connection.readTimeout = timeoutMs
@@ -281,6 +352,7 @@ object MihomoManager {
     /** 内核真的还活着吗：running 只是启动时置的标志，进程被杀不会自己变。 */
     fun isAlive(): Boolean = running && isProcessAlive(pid)
 
-    fun controlPort(): Int = CONTROL_PORT
-    fun mixedPort(): Int = MIXED_PORT
+    fun controlPort(): Int = activeControlPort
+    fun mixedPort(): Int = activeMixedPort
+    fun dnsPort(): Int = activeDnsPort
 }

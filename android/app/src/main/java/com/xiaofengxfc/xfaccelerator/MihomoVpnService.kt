@@ -226,16 +226,16 @@ class MihomoVpnService : VpnService() {
             stopVpn()
             return START_NOT_STICKY
         }
-        if (started) {
-            // 同范围重复启动直接忽略；换范围（全局 ↔ 规则）就先停掉会话再按新范围重建。
-            if (scope == activeScope) return START_NOT_STICKY
-            switchScope(scope)
+        if (switching) {
+            // 上一轮换模式（热切换或重建）还在进行：这次请求记下来，由那个线程接着处理，
+            // 两边同时改配置/拉起内核会撞端口，旧会话也可能被新的连接代际当成过期。
+            pendingScopeRequest = scope
             return START_NOT_STICKY
         }
-        if (switching) {
-            // 上一轮换模式还在收尾：这次请求记下来，由那个线程接着起，
-            // 两边同时拉起内核会撞端口，旧会话也可能被新的连接代际当成过期。
-            pendingScopeRequest = scope
+        if (started) {
+            // 同范围重复启动直接忽略；换范围（全局 ↔ 规则）优先热重载规则。
+            if (scope == activeScope) return START_NOT_STICKY
+            switchScope(scope)
             return START_NOT_STICKY
         }
         startRound(scope)
@@ -243,33 +243,51 @@ class MihomoVpnService : VpnService() {
     }
 
     /**
-     * 换范围：停掉当前会话，但**不摘掉前台通知**。
-     *
-     * 以前这里是 stopVpn(silent) 之后再隔 1.8 秒用 startForegroundService 起一轮：
-     * 那段时间通知栏是空的，用户看到的就是"切个模式，通知还得过几秒才回来"。
-     * 现在服务一直留在前台，先把文案改成「正在切换代理模式…」，
-     * 新会话起来后直接换成「正在连接…」，中间没有空档。
+     * 换范围（全局 ↔ 规则）：优先原地热重载规则与 DNS，保留内核、TUN、tun2socks、
+     * 已有连接与计时；只有热重载失败才退回“停旧会话 → 等端口释放 → 重建”。
      */
     private fun switchScope(scope: String) {
         AppController.log("切换代理模式: " + scopeLabel(activeScope) + " → " + scopeLabel(scope))
-        // 隧道会短暂消失：告诉健康检查别把这当成掉线。
-        AppController.restarting = true
         refreshForeground("正在切换代理模式…")
         scopeEpoch += 1
         val epoch = scopeEpoch
         switching = true
         pendingScopeRequest = null
-        // 先作废旧连接的代际：正在连接/自愈中的线程立刻收手，不会和切模式后的新连接抢资源。
-        val generation = AppController.nextGeneration()
-        stopGeneration = generation
-        stopping = true
-        val closing = vpnInterface
-        vpnInterface = null
-        started = false
-        activeScope = ""
-        scopeText = ""
         Thread {
-            // 等旧内核退出、端口与 TUN 释放，否则新内核会撞端口或启动超时。
+            // 先尝试热切换：不断连接、不重建 VPN。
+            val hot = try {
+                AppController.hotSwitchScope(scope)
+            } catch (_: Exception) {
+                false
+            }
+            if (epoch != scopeEpoch || !switching || instance !== this) return@Thread
+            if (hot) {
+                activeScope = if (scope == "rule") "rule" else "global"
+                scopeText = scopeLabel(scope)
+                AppController.restarting = false
+                switching = false
+                notifyState("connected", notificationText(AppController.selected))
+                val pending = pendingScopeRequest
+                pendingScopeRequest = null
+                if (pending != null && pending != activeScope && !stopping && started) {
+                    switchScope(pending)
+                }
+                return@Thread
+            }
+            // 热重载失败：回退到原来的整条重建流程。
+            AppController.log("热切换不可用，改为重建连接")
+            // 隧道会短暂消失：告诉健康检查别把这当成掉线。
+            AppController.restarting = true
+            refreshForeground("正在切换代理模式…")
+            // 先作废旧连接的代际：正在连接/自愈中的线程立刻收手，不会和切模式后的新连接抢资源。
+            val generation = AppController.nextGeneration()
+            stopGeneration = generation
+            stopping = true
+            val closing = vpnInterface
+            vpnInterface = null
+            started = false
+            activeScope = ""
+            scopeText = ""
             try { AppController.disconnectIfCurrent(generation) } catch (_: Exception) {}
             try { closing?.close() } catch (_: Exception) {}
             try {

@@ -39,10 +39,11 @@ object MihomoConfig {
         secret: String,
         ruleMode: Boolean = false,
         customRules: List<String> = emptyList(),
+        ports: MihomoManager.CorePorts = MihomoManager.activePorts(),
     ): String {
         if (nodes.isEmpty()) throw IllegalStateException("没有可用节点，无法生成配置")
         // 域名清单在 xf-core 里（`CN_DIRECT_RULES` / `CN_BULK_DIRECT_RULES`），两端同一份：
-        // - 全局代理：不做规则分流，所有流量走节点；
+        // - 全局代理：不做普通规则分流，但保留私网/离线探测/平台必需项直连；
         // - 规则代理：完整国内清单直连，其余走节点。
         val extraDirectRules = ArrayList<String>()
         extraDirectRules.add(PLAY_CACHE_DIRECT)
@@ -54,10 +55,10 @@ object MihomoConfig {
             // 规则代理打开国内分流；全局代理不做规则，全部走节点。
             splitChina = ruleMode,
             secret = secret,
-            // 手机端不暴露端口设置，沿用旧值。
-            mixedPort = 7890.toUShort(),
-            controlPort = 9090.toUShort(),
-            dnsPort = 1053.toUShort(),
+            // 端口由连接前动态探测，避让被其它程序/残留内核占用的默认端口。
+            mixedPort = ports.mixedPort.toUShort(),
+            controlPort = ports.controlPort.toUShort(),
+            dnsPort = ports.dnsPort.toUShort(),
             tunFd = if (tunFd > 0) tunFd else null,
             extraDirectRules = extraDirectRules,
             // VpnService 的隧道 MTU 就是 1500。

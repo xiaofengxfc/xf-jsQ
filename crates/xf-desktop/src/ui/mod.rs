@@ -169,6 +169,8 @@ pub struct XfApp {
 
     pub port_input: String,
     pub tun_mode: bool,
+    /// 设置页里尚未保存的接管方式选择；只有点“保存设置”才写进 tun_mode。
+    pub tun_draft: Option<bool>,
 
     pub log_source: LogSource,
     pub log_only_errors: bool,
@@ -220,6 +222,7 @@ impl XfApp {
             store,
             port_input: u32::from(settings.mixed_port()).to_string(),
             tun_mode: settings.tun_enabled(),
+            tun_draft: None,
             page: Page::Home,
             snapshot: None,
             node_query: String::new(),
@@ -601,16 +604,14 @@ impl XfApp {
             self.toast("端口需在 1024-65535 之间", true);
             return;
         }
-        let tun = self.tun_mode;
+        let tun = self.tun_draft.unwrap_or(self.tun_mode);
         if tun && !xf_win::admin::is_elevated() {
-            self.tun_mode = self
-                .snapshot
-                .as_ref()
-                .map(|snapshot| snapshot.mode_tun)
-                .unwrap_or(false);
+            self.tun_draft = None;
             self.toast("TUN 模式需要管理员权限，请以管理员身份重新启动", true);
             return;
         }
+        self.tun_mode = tun;
+        self.tun_draft = None;
         self.op_busy.store(true, Ordering::SeqCst);
         let engine = self.engine.clone();
         let busy = self.op_busy.clone();
@@ -1038,6 +1039,7 @@ impl XfApp {
             })
             .collect();
         let connected_since = guard.connected_since();
+        let mode_tun = guard.settings.tun_enabled();
         self.snapshot = Some(Snapshot {
             connected: guard.connected,
             target_label: guard.target.label(),
@@ -1047,7 +1049,7 @@ impl XfApp {
             usage_ms: guard.usage().total_ms,
             connected_since,
             core_version: guard.core_version.clone(),
-            mode_tun: guard.settings.tun_enabled(),
+            mode_tun,
             mixed_port: guard.active_port(),
             net: shared.net_label(),
             down_bps: shared.down_bps.load(Ordering::SeqCst),
@@ -1074,6 +1076,9 @@ impl XfApp {
                 .map(|line| (line.level.clone(), format!("{} {}", line.at, line.line)))
                 .collect(),
         });
+        // 连接时可能把不支持的 TUN 偏好回退为系统代理（或按设置重建后换了模式），
+        // 连接按钮必须跟着引擎实际保存的模式走，不能停在旧值。
+        self.tun_mode = mode_tun;
     }
 
     fn apply_shared(&mut self, shared: &Arc<SharedStatus>) {
@@ -1544,7 +1549,12 @@ impl eframe::App for XfApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // 兜底：无论从哪条路径关掉窗口，都不把指向空端口的系统代理留给用户。
         if xf_win::proxy::has_backup(self.store.data_dir()) {
-            let _ = xf_win::proxy::restore(self.store.data_dir());
+            if let Err(error) = xf_win::proxy::restore(self.store.data_dir()) {
+                self.store.append_app_log(&format!(
+                    "[{}] [error] 退出时还原系统代理失败: {error}",
+                    xf_core::usage::local_datetime(now_ms())
+                ));
+            }
         }
     }
 }

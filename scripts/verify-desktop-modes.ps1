@@ -1,7 +1,8 @@
 # 电脑端（xf-desktop）真实连接自检：不依赖界面的点击，直接跑内核链路。
 #
 # 做五件事：
-#   1) 用全局代理跑一次真实连接，断言生成的 config.yaml 里没有任何分流规则，只有 MATCH,GAME；
+#   1) 用全局代理跑一次真实连接，断言 config.yaml 只含私网/离线探测等基础设施直连，
+#      没有国内分流、GeoIP/GeoSite 与自定义规则；
 #   2) 用规则代理再跑一次，断言既有域名清单也有 GEOIP,CN,DIRECT——库随安装包内置，
 #      所以这条不再"看运气"；
 #   3) 断言内置库真的被复制进了数据目录；
@@ -78,8 +79,8 @@ function Run-Mode([string]$label, [string]$flag, [string[]]$expectRule, [string[
   # 新特性：TUN/系统代理配置都要带域名嗅探与 DNS 分流策略（国内与境外各走各的 DoH）。
   Check "$label 启用域名嗅探" (($config -match '(?m)^sniffer:') -and ($config -match '(?m)^\s+enable: true')) "缺少 sniffer.enable"
   if ($flag -eq '--global') {
-    # 全局代理不做规则，也不做 DNS 分流：所有域名经节点解析。
-    Check "$label 全局代理不做 DNS 分流" (($config -match '#GAME') -and (-not ($config -match 'dns\.alidns\.com'))) "全局代理不应带国内 DNS 策略"
+    # 全局代理不做普通规则分流：只保留私网/离线探测的本地 DNS，普通域名仍经节点解析。
+    Check "$label 全局代理仅保留基础设施 DNS" (($config -match '#GAME') -and ($config -match 'dns\.alidns\.com') -and ($config -match '\+\.lan') -and (-not ($config -match 'geosite:cn')) -and (-not ($config -match '\+\.taobao\.com'))) "全局代理应只带系统/离线探测 DNS 策略"
   } else {
     Check "$label DNS 分流策略" (($config -match '(?m)^\s+nameserver-policy:') -and ($config -match 'dns\.alidns\.com') -and ($config -match '#GAME')) "缺少 nameserver-policy 或国内/境外 DNS"
   }
@@ -88,12 +89,13 @@ function Run-Mode([string]$label, [string]$flag, [string[]]$expectRule, [string[
 $before = Read-Proxy
 Write-Output ("系统代理（测试前）: Enable=$($before.Enable) Server=$($before.Server)")
 
-# 全局代理不做规则，所有流量走节点；规则代理带完整国内清单。
+# 全局代理保留私网/离线探测直连，不做普通规则分流；规则代理带完整国内清单。
 # 同时在临时副本里注入一条已知自定义规则，验证它只进规则代理规则表。
 $settingsFile = Join-Path $dataDir 'settings.json'
 $customRule = 'DOMAIN-SUFFIX,example.test,DIRECT'
 if (Test-Path $settingsFile) {
-  $settingsObj = Get-Content $settingsFile -Raw | ConvertFrom-Json
+  $settingsText = [System.IO.File]::ReadAllText($settingsFile, [System.Text.Encoding]::UTF8)
+  $settingsObj = $settingsText | ConvertFrom-Json
 } else {
   $settingsObj = [pscustomobject]@{}
 }
@@ -102,9 +104,10 @@ if ($settingsObj.PSObject.Properties.Name -contains 'customRules') {
 } else {
   $settingsObj | Add-Member -NotePropertyName customRules -NotePropertyValue @($customRule)
 }
-$settingsObj | ConvertTo-Json -Depth 20 | Set-Content -Path $settingsFile -Encoding UTF8
+$settingsJson = $settingsObj | ConvertTo-Json -Depth 20
+[System.IO.File]::WriteAllText($settingsFile, $settingsJson, (New-Object System.Text.UTF8Encoding($false)))
 
-Run-Mode '全局代理' '--global' @() @('GEOIP,CN', 'GEOSITE,cn', 'DOMAIN-SUFFIX,cn,DIRECT', 'DOMAIN-SUFFIX,hdslb.com,DIRECT', 'IP-CIDR,192.168.0.0/16,DIRECT', $customRule)
+Run-Mode '全局代理' '--global' @('IP-CIDR,127.0.0.0/8,DIRECT,no-resolve', 'IP-CIDR,192.168.0.0/16,DIRECT,no-resolve', 'DOMAIN-SUFFIX,msftconnecttest.com,DIRECT') @('GEOIP,CN', 'GEOSITE,cn', 'DOMAIN-SUFFIX,cn,DIRECT', 'DOMAIN-SUFFIX,hdslb.com,DIRECT', $customRule)
 Run-Mode '规则代理' '--rule' @('DOMAIN-SUFFIX,cn,DIRECT', 'GEOSITE,cn', 'GEOIP,CN', $customRule) @()
 
 # 内置库随安装包放在 core/ 里，启动时要被复制进数据目录。

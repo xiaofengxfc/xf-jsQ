@@ -66,9 +66,16 @@ fn tun_mode_turns_on_the_adapter_and_fake_ip() {
     assert!(config.tun.enable);
     assert_eq!(config.dns.enhanced_mode, "fake-ip");
     assert_eq!(config.tun.mtu, 9000);
-    // TUN 接管整机流量后，全局代理仍不加任何分流规则，全部走节点。
-    assert_eq!(config.rules, vec!["MATCH,GAME"]);
+    // 全局代理不加国内分流，但仍保留私网与系统探测这些基础设施直连。
     assert_eq!(config.rules.last().map(String::as_str), Some("MATCH,GAME"));
+    assert!(!config
+        .rules
+        .iter()
+        .any(|rule| rule == "DOMAIN-SUFFIX,cn,DIRECT"));
+    assert!(config
+        .rules
+        .iter()
+        .any(|rule| rule == "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve"));
 }
 
 #[test]
@@ -105,15 +112,49 @@ fn private_networks_stay_direct_and_come_first() {
 }
 
 #[test]
-fn global_mode_has_no_rules_and_sends_everything_to_proxy() {
+fn global_mode_keeps_only_infrastructure_direct_rules() {
     let mut settings = settings();
     settings.custom_rules = vec!["DOMAIN-SUFFIX,example.test,DIRECT".to_string()];
     settings.platform.extra_direct_rules = vec!["IP-CIDR,1.2.3.4/32,DIRECT".to_string()];
     settings.platform.geosite_available = true;
     settings.platform.geoip_available = true;
     let config = build(TunnelMode::Tun, &settings);
-    assert_eq!(config.rules, vec!["MATCH,GAME"]);
-    assert!(config.dns.nameserver_policy.is_empty());
+    assert_eq!(config.rules.last().map(String::as_str), Some("MATCH,GAME"));
+    // 私网、系统探测、平台必需项都直连。
+    for rule in [
+        "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
+        "DOMAIN-SUFFIX,msftconnecttest.com,DIRECT",
+        "IP-CIDR,1.2.3.4/32,DIRECT",
+    ] {
+        assert!(
+            config.rules.iter().any(|item| item == rule),
+            "缺规则: {rule}"
+        );
+    }
+    // 普通国内分流、GeoIP/GeoSite 与自定义规则不进全局模式。
+    for absent in [
+        "DOMAIN-SUFFIX,cn,DIRECT",
+        "DOMAIN-SUFFIX,taobao.com,DIRECT",
+        "GEOIP,CN,DIRECT",
+        "GEOSITE,cn,DIRECT",
+        "DOMAIN-SUFFIX,example.test,DIRECT",
+    ] {
+        assert!(
+            !config.rules.iter().any(|item| item == absent),
+            "全局模式不该有: {absent}"
+        );
+    }
+    // DNS 只保留系统/局域网与系统探测策略。
+    assert_eq!(
+        config.dns.nameserver_policy.get("+.lan").map(Vec::as_slice),
+        Some(["system".to_string()].as_slice())
+    );
+    assert!(config
+        .dns
+        .nameserver_policy
+        .contains_key("+.msftconnecttest.com"));
+    assert!(!config.dns.nameserver_policy.contains_key("geosite:cn"));
+    assert!(!config.dns.nameserver_policy.contains_key("+.taobao.com"));
 }
 
 #[test]
@@ -123,6 +164,7 @@ fn rule_proxy_splits_china() {
     let config = build(TunnelMode::Tun, &settings);
     assert_eq!(config.rules.last().map(String::as_str), Some("MATCH,GAME"));
     assert!(!config.rules.iter().any(|rule| rule == "MATCH,DIRECT"));
+    // 规则代理同样保留基础设施直连。
     // 国内站点直连，下载不再被节点带宽拖慢。
     assert!(config
         .rules
@@ -229,21 +271,31 @@ fn android_platform_rules_keep_play_cache_direct() {
     settings.split_china = true;
     settings.platform.extra_direct_rules =
         vec!["IP-CIDR,203.208.32.0/19,DIRECT,no-resolve".to_string()];
-    let config = build(TunnelMode::Tun, &settings);
-    assert!(
-        config
-            .rules
-            .iter()
-            .any(|rule| rule == "IP-CIDR,203.208.32.0/19,DIRECT,no-resolve"),
-        "Play 缓存段应直连"
-    );
-    assert_eq!(config.rules.last().map(String::as_str), Some("MATCH,GAME"));
+    for split_china in [true, false] {
+        settings.split_china = split_china;
+        let config = build(TunnelMode::Tun, &settings);
+        assert!(
+            config
+                .rules
+                .iter()
+                .any(|rule| rule == "IP-CIDR,203.208.32.0/19,DIRECT,no-resolve"),
+            "Play 缓存段在 split_china={split_china} 时应直连"
+        );
+        assert_eq!(config.rules.last().map(String::as_str), Some("MATCH,GAME"));
+    }
 }
 
 #[test]
-fn config_defaults_match_the_legacy_file() {
+fn config_defaults_keep_infrastructure_direct_rules() {
     let config = build_rules(&ConfigSettings::default());
-    assert_eq!(config, vec!["MATCH,GAME"]);
+    assert_eq!(config.last().map(String::as_str), Some("MATCH,GAME"));
+    assert!(config
+        .iter()
+        .any(|rule| rule == "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve"));
+    assert!(config
+        .iter()
+        .any(|rule| rule == "DOMAIN-SUFFIX,msftconnecttest.com,DIRECT"));
+    assert!(!config.iter().any(|rule| rule.contains("taobao.com")));
 }
 
 #[test]

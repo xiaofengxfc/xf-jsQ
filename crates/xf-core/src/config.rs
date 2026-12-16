@@ -1,7 +1,7 @@
 //! mihomo 内核配置生成。
 //!
-//! 全局代理不做规则分流，全部流量交给节点；规则代理按完整国内
-//! 清单分流，其余走节点。
+//! 全局代理不做普通规则分流，全部业务流量交给节点，但保留私网、系统联网探测
+//! 与平台必需项的基础设施直连；规则代理按完整国内清单分流，其余走节点。
 
 use crate::protocols::{sanitize_proxy, ProxyNode};
 use serde::{Deserialize, Serialize};
@@ -570,7 +570,20 @@ fn add_custom_dns_policy(policy: &mut BTreeMap<String, Vec<String>>, rules: &[St
 
 fn nameserver_policy(settings: &ConfigSettings) -> BTreeMap<String, Vec<String>> {
     let mut policy: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    // 全局代理不做规则分流：所有域名都经节点解析，不带任何直连 DNS 策略。
+    // 系统联网探测与局域网名字无论哪种模式都走本地解析：它们是基础设施流量，
+    // 交给境外 DoH 会在节点不通时误报断网，甚至让 .lan/.local 永远解析失败。
+    for rule in offline_rules().iter() {
+        if let Some(domain) = rule
+            .strip_prefix("DOMAIN-SUFFIX,")
+            .and_then(|rest| rest.strip_suffix(",DIRECT"))
+        {
+            policy.insert(format!("+.{domain}"), domestic_dns());
+        }
+    }
+    for key in ["localhost", "+.lan", "+.local"] {
+        policy.insert(key.to_string(), vec!["system".to_string()]);
+    }
+    // 全局代理不做普通规则分流：除上面这些基础设施域名外，所有域名都经节点解析。
     if !settings.split_china {
         return policy;
     }
@@ -588,19 +601,6 @@ fn nameserver_policy(settings: &ConfigSettings) -> BTreeMap<String, Vec<String>>
         {
             policy.insert(format!("+.{domain}"), domestic_dns());
         }
-    }
-    // 系统联网探测始终直连，解析也必须留在本地，否则节点不通时它会误报断网。
-    for rule in offline_rules().iter() {
-        if let Some(domain) = rule
-            .strip_prefix("DOMAIN-SUFFIX,")
-            .and_then(|rest| rest.strip_suffix(",DIRECT"))
-        {
-            policy.insert(format!("+.{domain}"), domestic_dns());
-        }
-    }
-    // 局域网名字交给系统解析器，不能让国内 DoH 去查 .lan/.local。
-    for key in ["localhost", "+.lan", "+.local"] {
-        policy.insert(key.to_string(), vec!["system".to_string()]);
     }
     let custom = custom_rules_for(settings);
     add_custom_dns_policy(&mut policy, &custom);
@@ -667,26 +667,26 @@ pub fn build_sniffer() -> SnifferConfig {
 }
 
 pub fn build_rules(settings: &ConfigSettings) -> Vec<String> {
-    // 全局代理不做规则分流：不加私网、探测、自定义或国内直连规则，所有流量走节点。
-    if !settings.split_china {
-        return vec!["MATCH,GAME".to_string()];
-    }
     let mut rules = Vec::new();
     // 私网与探测域名先判定：局域网访问与系统联网探测不该被卷进代理。
+    // 它们在两种模式下都直连——全局代理的“全部走节点”只针对普通业务流量。
     rules.extend(private_rules());
     rules.extend(offline_rules());
-    // 用户自定义规则排在私网之后、国内直连之前：既能给国内域名开代理出口，
-    // 也能把境外域名改成直连，不会被后面的国内直连清单盖掉。
-    // 单行写错的规则只跳过它自己，不连累整份配置。
-    rules.extend(custom_rules_for(settings));
-    // 规则代理：完整国内清单直连，其余走节点。
-    rules.extend(cn_direct_rules());
-    if settings.platform.geosite_available {
-        rules.push("GEOSITE,cn,DIRECT".to_string());
+    if settings.split_china {
+        // 用户自定义规则排在私网之后、国内直连之前：既能给国内域名开代理出口，
+        // 也能把境外域名改成直连，不会被后面的国内直连清单盖掉。
+        // 单行写错的规则只跳过它自己，不连累整份配置。
+        rules.extend(custom_rules_for(settings));
+        // 规则代理：完整国内清单直连，其余走节点。
+        rules.extend(cn_direct_rules());
+        if settings.platform.geosite_available {
+            rules.push("GEOSITE,cn,DIRECT".to_string());
+        }
+        if settings.platform.geoip_available {
+            rules.push("GEOIP,CN,DIRECT".to_string());
+        }
     }
-    if settings.platform.geoip_available {
-        rules.push("GEOIP,CN,DIRECT".to_string());
-    }
+    // 平台必需项（Android 的 Play 国内缓存段）在两种模式下都直连。
     rules.extend(settings.platform.extra_direct_rules.iter().cloned());
     rules.push("MATCH,GAME".to_string());
     rules

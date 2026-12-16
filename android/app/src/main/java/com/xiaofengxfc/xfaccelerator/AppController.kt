@@ -610,7 +610,9 @@ object AppController {
         val cancelled = { connected || testEpoch.get() != epoch || connecting || restarting || recovering }
         val secret = MihomoManager.newSecret()
         try {
-            MihomoManager.start(MihomoConfig.build(nodes, 0, secret), 0, cancelled)
+            val ports = MihomoManager.choosePorts()
+            val config = MihomoConfig.build(nodes, 0, secret, ports = ports)
+            MihomoManager.start(config, 0, cancelled, ports)
         } catch (error: Exception) {
             if (connected || testEpoch.get() != epoch) runCatching { MihomoManager.stop() }
             throw error
@@ -1192,25 +1194,27 @@ object AppController {
                 return
             }
             // mihomo 只负责本地 SOCKS/HTTP 代理；TUN 转发交给 tun2socks。
+            val ports = MihomoManager.choosePorts()
             val config = MihomoConfig.build(
                 nodes,
                 0,
                 MihomoManager.newSecret(),
                 ruleMode = activeScope == "rule",
                 customRules = customRulesList(),
+                ports = ports,
             )
             if (stale()) {
                 connecting = false
                 return
             }
-            MihomoManager.start(config, 0) { stale() }
+            MihomoManager.start(config, 0, { stale() }, ports)
             if (stale()) {
                 cleanupStale()
                 return
             }
             coreVersion = MihomoManager.version()
             vpnTunFd = tunFd
-            startTunnel(tunFd)
+            startTunnel(tunFd, ports.mixedPort)
             if (stale()) {
                 cleanupStale()
                 return
@@ -1269,7 +1273,7 @@ object AppController {
         }
     }
 
-    private fun startTunnel(tunFd: Int) {
+    private fun startTunnel(tunFd: Int, socksPort: Int) {
         stopTunnel()
         val binary = java.io.File(appContext.applicationInfo.nativeLibraryDir, "libtun2socks.so")
         if (!binary.exists()) throw IllegalStateException("未找到 tun2socks：" + binary.absolutePath)
@@ -1280,7 +1284,7 @@ object AppController {
             binary.absolutePath,
             arrayOf(
                 "--device", "fd://3",
-                "--proxy", "socks5://127.0.0.1:7890",
+                "--proxy", "socks5://127.0.0.1:" + socksPort,
                 "--mtu", "1500",
                 "--loglevel", "info"
             ),
@@ -1594,14 +1598,16 @@ object AppController {
         stopTunnel()
         if (stale()) return
         runCatching { MihomoManager.stop() }
+        val ports = MihomoManager.choosePorts()
         val config = MihomoConfig.build(
             nodes,
             0,
             MihomoManager.newSecret(),
             ruleMode = activeScope == "rule",
             customRules = customRulesList(),
+            ports = ports,
         )
-        MihomoManager.start(config, 0) { stale() }
+        MihomoManager.start(config, 0, { stale() }, ports)
         if (stale()) {
             runCatching { MihomoManager.stop() }
             return
@@ -1613,7 +1619,7 @@ object AppController {
             runCatching { MihomoManager.stop() }
             return
         }
-        startTunnel(fd)
+        startTunnel(fd, ports.mixedPort)
         if (stale()) {
             stopTunnel()
             runCatching { MihomoManager.stop() }
@@ -1748,6 +1754,7 @@ object AppController {
                 MihomoManager.secret(),
                 ruleMode = activeScope == "rule",
                 customRules = customRulesList(),
+                ports = MihomoManager.activePorts(),
             )
         } catch (error: Exception) {
             log("应用新设置失败: " + (error.message ?: error.toString()), "error")
@@ -1763,6 +1770,47 @@ object AppController {
             else "全局代理设置已生效（连接保持）"
         )
     }
+
+    /**
+     * 已连接时原地切换全局/规则代理：只换规则与 DNS，保留内核、TUN、tun2socks 与连接计时。
+     * 返回 false 表示无法热切（未连接、正在自愈或内核拒绝），由服务回退到断开重建。
+     */
+    @Synchronized
+    fun hotSwitchScope(scope: String): Boolean {
+        val target = if (scope == "rule") "rule" else "global"
+        if (!connected || recovering || restarting) return false
+        if (activeScope == target) {
+            connecting = false
+            return true
+        }
+        val ports = MihomoManager.activePorts()
+        val config = try {
+            MihomoConfig.build(
+                nodes,
+                0,
+                MihomoManager.secret(),
+                ruleMode = target == "rule",
+                customRules = customRulesList(),
+                ports = ports,
+            )
+        } catch (error: Exception) {
+            log("热切换代理模式失败，准备重建连接: " + (error.message ?: error.toString()), "warn")
+            return false
+        }
+        if (!MihomoManager.reloadConfig(config)) {
+            log("热切换代理模式失败，准备重建连接", "warn")
+            return false
+        }
+        val previous = activeScope
+        activeScope = target
+        selected?.let { runCatching { MihomoManager.select("GAME", it) } }
+        connecting = false
+        log("已切换代理模式: " + scopeLabel(previous) + " → " + scopeLabel(target) + "（连接保持）")
+        return true
+    }
+
+    private fun scopeLabel(scope: String): String =
+        if (scope == "rule") "规则代理" else "全局代理"
 
     fun toggleFavorite(name: String): JSONObject {
         val target = name.trim()
