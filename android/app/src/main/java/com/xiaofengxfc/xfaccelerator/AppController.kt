@@ -170,7 +170,7 @@ object AppController {
      * 自愈线程是后台线程，跑完要几十秒，期间用户可能已经断开甚至重新连上；
      * 线程靠这个计数判断自己是否还有效，过期就什么都不做地退出。
      */
-    @Volatile private var connectGeneration = 0
+    private val connectGeneration = java.util.concurrent.atomic.AtomicInteger(0)
     /** 网络变化回调：换 Wi-Fi / 移动网络时重建隧道。 */
     private var networkCallback: android.net.ConnectivityManager.NetworkCallback? = null
 
@@ -227,17 +227,19 @@ object AppController {
 
     /** 把多条订阅的节点合并成一个列表，重名节点加后缀，避免互相覆盖。 */
     fun rebuildNodes() {
-        val seen = HashMap<String, Int>()
+        // 与电脑端/配置生成同一套保留名：节点叫 AUTO/GAME 会撞上内核分组，配置里被改成
+        // “AUTO #2”，界面若还拿原名去选路，选中的就是分组而不是那条线路。
+        val used = HashSet<String>()
+        used.add("AUTO")
+        used.add("GAME")
         val merged = ArrayList<ProxyNode>()
         val owners = HashMap<String, Int>()
         for (entry in subscriptions) {
             for (node in entry.nodes) {
                 // 机场的信息条目（剩余流量 / 套餐到期）不是线路：不进列表、不参与测速与选路。
                 if (isInfoEntry(node.name)) continue
-                val base = node.name.ifBlank { "未命名节点" }
-                val seenCount = seen[base] ?: 0
-                seen[base] = seenCount + 1
-                val name = if (seenCount == 0) base else base + " #" + (seenCount + 1)
+                val base = node.name.trim().ifBlank { "未命名节点" }
+                val name = reserveNodeName(base, used)
                 owners[name] = entry.id
                 merged.add(node.copy(name = name, proxy = node.proxy + ("name" to name)))
             }
@@ -501,10 +503,11 @@ object AppController {
                 log("订阅已更新，当前连接已断开，请重新连接", "info")
             } else {
                 // 未连接时也可能还留着按旧节点拉起的测速内核：不停掉的话新节点的测速会打到旧配置上。
-                runCatching { MihomoManager.stop() }
+                stopTestCoreWhenIdle()
             }
             startAutoLoop()
             log("订阅导入成功: " + result.nodes.size + " 个节点 (" + result.format + ")，当前共 " + subscriptions.size + " 个订阅 / " + nodes.size + " 个节点" + if (result.errors.isNotEmpty()) "，" + result.errors.size + " 条解析失败" else "")
+            if (!wasConnected) requestScheduledRound(400)
             return statusJson()
         } catch (error: Exception) {
             lastError = error.message ?: error.toString()
@@ -552,9 +555,10 @@ object AppController {
             stopCurrentSession()
             lastError = "订阅已删除，当前连接已断开，请重新连接"
         } else {
-            runCatching { MihomoManager.stop() }
+            stopTestCoreWhenIdle()
         }
         log("已删除订阅: " + target.name + "，剩余 " + subscriptions.size + " 个订阅 / " + nodes.size + " 个节点")
+        if (!wasConnected && nodes.isNotEmpty()) requestScheduledRound(400)
         return statusJson()
     }
 
@@ -589,13 +593,28 @@ object AppController {
         log("连接失败: $message", "error")
     }
 
+    @Synchronized
     private fun ensureTestCore() {
+        // 与 connectVpn/disconnect 同锁：等锁期间若已经连上，这里绝不能再起临时内核
+        // 把连接内核的配置顶掉。
+        if (connected) throw IllegalStateException("已连接，无需测速内核")
         if (connecting || restarting || recovering) throw IllegalStateException("正在连接，请稍后")
         if (busy != null && busy != "test") throw IllegalStateException("有任务正在进行，请稍后")
-        if (MihomoManager.running && !connected) return
         if (nodes.isEmpty()) throw IllegalStateException("请先导入订阅")
+        if (MihomoManager.running) {
+            if (MihomoManager.isAlive()) return
+            // 临时测速内核被系统杀掉时 running 标志还是 true，不重启的话之后每次探测都失败。
+            runCatching { MihomoManager.stop() }
+        }
+        val epoch = testEpoch.get()
+        val cancelled = { connected || testEpoch.get() != epoch || connecting || restarting || recovering }
         val secret = MihomoManager.newSecret()
-        MihomoManager.start(MihomoConfig.build(nodes, 0, secret), 0)
+        try {
+            MihomoManager.start(MihomoConfig.build(nodes, 0, secret), 0, cancelled)
+        } catch (error: Exception) {
+            if (connected || testEpoch.get() != epoch) runCatching { MihomoManager.stop() }
+            throw error
+        }
         coreVersion = MihomoManager.version()
         log("测速内核已启动")
     }
@@ -718,6 +737,9 @@ object AppController {
             if (!quiet) throw error
             return statusJson()
         } finally {
+            // 退到后台且未连接：这一轮测完就把临时测速内核停掉，别让它在后台常驻耗电。
+            // 先停内核再放开 testing：期间不会有新的测速/连接线程同时拉起内核。
+            if (!appVisible) stopTestCoreIfBackground(ignoreTesting = true)
             testing = false
             if (!quiet && busy == "test") setBusy(null)
         }
@@ -781,7 +803,7 @@ object AppController {
         avg: Int,
         note: String = "自动选路",
         from: String? = selected,
-    ) {
+    ): Boolean {
         val center = selected
         if (connected) {
             // 切换失败就不能改状态：否则界面显示走新线路、内核其实还在旧线路上，
@@ -790,7 +812,7 @@ object AppController {
                 MihomoManager.select("GAME", name)
             } catch (error: Exception) {
                 log("切换线路失败: " + (error.message ?: error.toString()), "error")
-                return
+                return false
             }
         }
         selected = name
@@ -804,6 +826,7 @@ object AppController {
         val detail = if (previous == name) "继续用 $name" else "$previous → $name"
         log("$note: $detail ($avg ms)", "switch")
         syncNotificationNode()
+        return true
     }
 
     /**
@@ -968,7 +991,56 @@ object AppController {
             probeCurrentNode()
             return
         }
+        // 启动预热/刚导入订阅时一条延迟都没有：全表测一遍。只测 40 条的话，
+        // 排在后面的更优线路要等好几轮（十几分钟）才会被发现。
+        if (latencies.isEmpty() && testedNodes.isEmpty()) {
+            testNodes(quiet = true)
+            return
+        }
         testBatch(quiet = true)
+    }
+
+    /** 订阅变更后停掉旧配置的临时测速内核；期间若已经连上/正在连接则绝不碰连接内核。 */
+    @Synchronized
+    private fun stopTestCoreWhenIdle() {
+        if (connected || connecting || restarting || recovering) return
+        runCatching { MihomoManager.stop() }
+    }
+
+    /**
+     * 退到后台且未连接时，把临时测速内核（若当前没在用）停掉。
+     * 与 connectVpn/disconnect 同锁串行：不会在连接刚拉起新内核时把它停掉；
+     * 可能阻塞到内核退出，调用方必须放在后台线程。
+     */
+    @Synchronized
+    private fun stopTestCoreIfBackground(ignoreTesting: Boolean = false) {
+        if (appVisible) return
+        if (connected || connecting || restarting || recovering) return
+        if (busy != null && busy != "test") return
+        if (testing && !ignoreTesting) return
+        runCatching { MihomoManager.stop() }
+    }
+
+    /**
+     * 稍后补一次调度测速。进前台、导入/删除订阅后调用：等点击触发的
+     * busy/连接状态收尾后再开测，别把内核配置抢成两份。
+     */
+    private fun requestScheduledRound(delayMs: Long = 600) {
+        Thread {
+            try {
+                Thread.sleep(delayMs)
+                var waited = 0L
+                while (waited < 5000L && (busy != null || connecting || restarting || recovering)) {
+                    Thread.sleep(200L)
+                    waited += 200L
+                }
+                if (testing || busy != null || connecting || restarting || recovering) return@Thread
+                if (!connected && !appVisible) return@Thread
+                if (nodes.isEmpty()) return@Thread
+                runScheduledRound()
+            } catch (_: Exception) {
+            }
+        }.apply { isDaemon = true; name = "xf-scheduled-round" }.start()
     }
 
     /**
@@ -1029,21 +1101,20 @@ object AppController {
         startAutoLoop()
         // 回到前台先补一次测速，避免看到上次退出时的旧延迟。
         // 连接/切节点正在进行时不要插进来：那会把内核配置抢成两份，测出来的延迟对不上线路。
-        Thread {
-            runCatching {
-                Thread.sleep(600)
-                if (testing || busy != null || connecting || restarting || recovering) return@runCatching
-                if (!connected && !appVisible) return@runCatching
-                runScheduledRound()
-            }
-        }.apply { isDaemon = true }.start()
+        requestScheduledRound(600)
     }
 
     fun onAppBackground() {
         appVisible = false
         // 已连接时不能停：用户切到后台后仍在加速，后台也要按间隔测速并自动切节点（G2）。
         // 未连接时后台本来就不测速（见 startAutoLoop 里的判断），停掉循环省电。
-        if (!connected) stopAutoLoop()
+        if (!connected) {
+            stopAutoLoop()
+            // 临时测速内核不会自己退出：退到后台时没有测速在跑就顺手停掉（后台线程，别卡主线程）。
+            Thread {
+                if (!appVisible) stopTestCoreIfBackground()
+            }.apply { isDaemon = true; name = "xf-idle-core" }.start()
+        }
     }
 
     private fun tcpPing(host: String, port: Int): Int? {
@@ -1068,16 +1139,28 @@ object AppController {
         }.apply { isDaemon = true }.start()
     }
 
-    fun connectVpn(tunFd: Int, scope: String = "global") {
+    @Synchronized
+    fun connectVpn(tunFd: Int, scope: String = "global", cancelled: () -> Boolean = { false }) {
+        // 服务在调用前已经停止/切模式：别再拉起内核，也别改任何状态。
+        if (cancelled()) return
         setBusy("connect")
         // 新连接开始：之前在跑的自愈线程一律作废。
-        connectGeneration += 1
+        val generation = connectGeneration.incrementAndGet()
         // 连接要独占内核：正在跑的测速（可能是临时测速内核）立刻作废，别和连接抢端口。
         testEpoch.incrementAndGet()
         cancelQuickConfirm()
         // 建连期间可能被停止/切模式打断（断开线程会再 +1）：每一步长操作之后都要核对，
         // 过期的这次不能再改状态，否则会出现"界面显示已加速、内核和 TUN 其实已经没了"。
-        val generation = connectGeneration
+        val stale = { generation != connectGeneration.get() || cancelled() }
+        fun cleanupStale() {
+            stopTunnel()
+            // 内核可能已经拉起来了：不停掉会留下一个占着端口的野内核。
+            runCatching { MihomoManager.stop() }
+            vpnTunFd = 0
+            connected = false
+            connectedAt = 0L
+            connecting = false
+        }
         connecting = true
         activeScope = if (scope == "rule") "rule" else "global"
         lastError = null
@@ -1104,6 +1187,10 @@ object AppController {
                 }
                 log("规则代理: " + layers.joinToString(" + ") + " 直连")
             }
+            if (stale()) {
+                connecting = false
+                return
+            }
             // mihomo 只负责本地 SOCKS/HTTP 代理；TUN 转发交给 tun2socks。
             val config = MihomoConfig.build(
                 nodes,
@@ -1112,12 +1199,22 @@ object AppController {
                 ruleMode = activeScope == "rule",
                 customRules = customRulesList(),
             )
-            MihomoManager.start(config, 0)
-            if (generation != connectGeneration) return
+            if (stale()) {
+                connecting = false
+                return
+            }
+            MihomoManager.start(config, 0) { stale() }
+            if (stale()) {
+                cleanupStale()
+                return
+            }
             coreVersion = MihomoManager.version()
             vpnTunFd = tunFd
             startTunnel(tunFd)
-            if (generation != connectGeneration) return
+            if (stale()) {
+                cleanupStale()
+                return
+            }
             connectedAt = System.currentTimeMillis()
             connected = true
             connecting = false
@@ -1158,21 +1255,17 @@ object AppController {
             startHealthLoop()
             watchNetwork()
         } catch (error: Exception) {
-            // 已经过期（期间用户断开或重新连接）：状态归新的那一次，这里什么都不碰。
-            if (generation != connectGeneration) return
-            stopTunnel()
-            // 内核可能已经拉起来了（失败发生在建隧道这一步）：不停掉会留下一个
-            // 占着端口的野内核，下次连接直接撞端口。
-            runCatching { MihomoManager.stop() }
-            connected = false
-            connectedAt = 0L
-            connecting = false
+            // 不管是否过期，这次可能拉起的隧道/内核都要收掉，失败了也不能留野进程。
+            cleanupStale()
+            // 已经过期（期间用户断开/切模式/重新连接）：状态归新的那一次，不报错误。
+            if (stale()) return
             lastError = error.message ?: error.toString()
             log("连接失败: " + lastError, "error")
             throw error
         } finally {
             if (busy == "connect") setBusy(null)
-            restarting = false
+            // 切模式期间连接代际已经被新连接/停止刷新：restarting 要留给新流程去清。
+            if (generation == connectGeneration.get()) restarting = false
         }
     }
 
@@ -1269,7 +1362,10 @@ object AppController {
     }
 
     /** 连接代际的只读快照：服务层在发起停止前记下它，收尾时据此判断这次停止是否已经过期。 */
-    fun generation(): Int = connectGeneration
+    fun generation(): Int = connectGeneration.get()
+
+    /** 立刻作废当前这一代连接（停止/切模式时先调用，正在连接或自愈的线程据此收手）。 */
+    fun nextGeneration(): Int = connectGeneration.incrementAndGet()
 
     /**
      * 只在自己这一代还有效时断开。
@@ -1280,7 +1376,7 @@ object AppController {
      */
     @Synchronized
     fun disconnectIfCurrent(expected: Int) {
-        if (expected != connectGeneration) return
+        if (expected != connectGeneration.get()) return
         disconnect()
     }
 
@@ -1299,14 +1395,13 @@ object AppController {
             // 轻则 tun2socks 起不来，重则读到系统复用给别的文件的 fd。
             vpnTunFd = 0
             // 让还在跑的自愈线程知道自己已经过期，别在断开后又把隧道建回来。
-            connectGeneration += 1
+            connectGeneration.incrementAndGet()
             testEpoch.incrementAndGet()
             connected = false
             connectedAt = 0L
             connecting = false
             activeScope = "global"
             recovering = false
-            restarting = false
             healthFailures = 0
             nodeFailures = 0
             recoverCount = 0
@@ -1454,8 +1549,8 @@ object AppController {
         Thread {
             // 记下发起恢复时的连接代际：重建要几十秒，期间用户可能已经断开或重新连接，
             // 那个线程必须自己放弃，否则会把新连接的隧道杀掉并把加速计时清零。
-            val generation = connectGeneration
-            val stale = { generation != connectGeneration }
+            val generation = connectGeneration.get()
+            val stale = { generation != connectGeneration.get() }
             var failure = ""
             try {
                 for (attempt in 1..RECOVER_ATTEMPTS) {
@@ -1492,6 +1587,7 @@ object AppController {
     }
 
     /** 重建内核与隧道；成功就恢复连接状态并清掉错误提示。 */
+    @Synchronized
     private fun rebuildTunnel(stale: () -> Boolean) {
         val fd = vpnTunFd
         if (fd <= 0) throw IllegalStateException("VPN 接口已失效")
@@ -1505,13 +1601,24 @@ object AppController {
             ruleMode = activeScope == "rule",
             customRules = customRulesList(),
         )
-        MihomoManager.start(config, 0)
-        if (stale()) return
+        MihomoManager.start(config, 0) { stale() }
+        if (stale()) {
+            runCatching { MihomoManager.stop() }
+            return
+        }
         coreVersion = MihomoManager.version()
         if (selected != null) runCatching { MihomoManager.select("GAME", selected!!) }
         // 建隧道前最后确认一次：这一步之后就不该再被上一轮的断开覆盖。
-        if (stale()) return
+        if (stale()) {
+            runCatching { MihomoManager.stop() }
+            return
+        }
         startTunnel(fd)
+        if (stale()) {
+            stopTunnel()
+            runCatching { MihomoManager.stop() }
+            return
+        }
         connected = true
         connectedAt = System.currentTimeMillis()
         healthFailures = 0
@@ -1564,11 +1671,13 @@ object AppController {
             cancelQuickConfirm()
             lastSwitchHold = null
             if (best != null && bestAvg != null) {
-                // switchTo 先切内核、成功后才写 selected：失败时界面不会和内核错位。
-                switchTo(best, bestAvg, note = "已切换为自动选择", from = previous)
-                if (selected == best) {
+                // switchTo 先切内核、成功后才写 selected：失败时界面不会和内核错位，
+                // 也不能把锁定状态清掉（用户点了自动选择但没切成功，仍应留在原线路）。
+                if (switchTo(best, bestAvg, note = "已切换为自动选择", from = previous)) {
                     prefs.selectedNode = best
                     prefs.pinnedNode = false
+                } else {
+                    throw IllegalStateException("切换线路失败")
                 }
             } else {
                 selected = null

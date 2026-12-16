@@ -174,6 +174,10 @@ pub fn recover_stale(data_dir: &Path) -> io::Result<bool> {
     let looks_like_ours = state.server.trim_start().starts_with("127.0.0.1:")
         || state.server.trim_start().starts_with("localhost:");
     if !state.enabled || !looks_like_ours {
+        // 备份已经对不上当前注册表：用户后来自己改了代理、或代理已经被关掉。
+        // 这份旧备份不能再留——下次连接不该拿它当“原始设置”，退出时更不能拿它
+        // 覆盖用户现在的配置。
+        let _ = fs::remove_file(&path);
         return Ok(false);
     }
     restore(data_dir)?;
@@ -194,8 +198,22 @@ pub fn restore(data_dir: &Path) -> io::Result<Option<ProxyState>> {
         if let Ok(serde_json::Value::Object(object)) = serde_json::from_str(text) {
             let mut failed = false;
             for name in ["ProxyEnable", "ProxyServer", "ProxyOverride"] {
-                let Some(serde_json::Value::Object(item)) = object.get(name) else {
+                let Some(entry) = object.get(name) else {
                     continue;
+                };
+                let item = match entry {
+                    serde_json::Value::Object(item) => item,
+                    // 备份里是 null：原来注册表里没有这个值，把我们写进去的删掉还原。
+                    serde_json::Value::Null => {
+                        let deleted = open(false).and_then(|key| key.delete_value(name));
+                        if let Err(error) = deleted {
+                            if error.kind() != io::ErrorKind::NotFound {
+                                failed = true;
+                            }
+                        }
+                        continue;
+                    }
+                    _ => continue,
                 };
                 let kind = item
                     .get("type")
@@ -224,6 +242,8 @@ pub fn restore(data_dir: &Path) -> io::Result<Option<ProxyState>> {
     }
     write_dword("ProxyEnable", 0)?;
     refresh();
+    // 备份文件内容坏了，留着它只会让每次退出都再关一次用户自己的代理。
+    let _ = fs::remove_file(&path);
     Ok(None)
 }
 

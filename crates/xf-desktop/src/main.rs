@@ -456,6 +456,11 @@ async fn run_headless(options: Options) {
         eprintln!("数据目录不存在，请先用旧版客户端导入订阅");
         std::process::exit(2);
     }
+    // 上次异常退出留下的系统代理备份：先还原，别让无界面连接把旧备份当成自己的。
+    if let Ok(true) = xf_win::proxy::recover_stale(store.data_dir()) {
+        store.append_app_log("[proxy] 检测到上次未还原的系统代理，已还原");
+        println!("已还原上次遗留的系统代理");
+    }
 
     let mut engine = Engine::new(store);
     println!(

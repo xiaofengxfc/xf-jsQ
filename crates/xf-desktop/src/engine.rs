@@ -941,17 +941,36 @@ impl Engine {
         // 系统代理模式才改注册表；TUN 模式由内核自己接管流量。
         if matches!(tunnel, TunnelMode::System) {
             let address = format!("127.0.0.1:{}", config_settings.mixed_port);
-            let _ = xf_win::proxy::backup(self.store.data_dir());
+            if let Err(error) = xf_win::proxy::backup(self.store.data_dir()) {
+                // 没备份就改注册表，失败时无法还回用户原来的代理设置。
+                let _ = core.stop().await;
+                let message = format!("备份系统代理设置失败: {error}");
+                self.push_log("error", &message);
+                return Err(message);
+            }
             match xf_win::proxy::apply(&address, xf_win::proxy::DEFAULT_BYPASS) {
                 Ok(_) => {
                     self.proxy_applied = true;
                     self.push_log("info", &format!("系统代理已指向 {address}"));
                 }
-                Err(error) => self.push_log("error", &format!("设置系统代理失败: {error}")),
+                Err(error) => {
+                    // 注册表可能已经写了一半：按刚做的备份还原，再把内核停掉，
+                    // 不能显示“已连接”却让浏览器继续走旧设置。
+                    let _ = xf_win::proxy::restore(self.store.data_dir());
+                    let _ = core.stop().await;
+                    let message = format!("设置系统代理失败: {error}");
+                    self.push_log("error", &message);
+                    return Err(message);
+                }
             }
         } else if self.proxy_applied {
             // 从系统代理切到 TUN：注册表里那一份要还原，否则流量还会被塞进旧端口。
-            let _ = xf_win::proxy::restore(self.store.data_dir());
+            if let Err(error) = xf_win::proxy::restore(self.store.data_dir()) {
+                self.push_log(
+                    "warn",
+                    &format!("还原系统代理失败（将保留备份下次再试）: {error}"),
+                );
+            }
             self.proxy_applied = false;
         }
         self.core = Some(core);
@@ -966,6 +985,9 @@ impl Engine {
         self.node_failures = 0;
         self.probe_failures = 0;
         self.last_probe_at = 0;
+        // 新连接从此刻的网卡状态重新取基线：断线期间换过网络（Wi-Fi 切有线等）
+        // 不该在连上后的第一拍被当成“运行中换网”再白重建一次。
+        self.network_fingerprint.clear();
         self.full_test_retry_at = 0;
         self.auto_busy_retreat_at = 0;
         self.retry_at = 0;
@@ -1076,6 +1098,7 @@ impl Engine {
         self.shared.publish_node(self.selected.as_deref());
         self.push_log("info", &format!("节点已刷新: {} 个", self.nodes.len()));
         if !was_connected {
+            self.start_test_after_reload().await;
             return;
         }
         // 内核里跑的还是旧那份配置：不重建的话界面显示新节点、实际流量仍走旧线路，
@@ -1091,6 +1114,23 @@ impl Engine {
         match self.connect_scoped(mode, target).await {
             Ok(()) => self.push_log("info", "已按新订阅重新连上"),
             Err(error) => self.push_log("error", &format!("按新订阅重建连接失败: {error}")),
+        }
+        self.start_test_after_reload().await;
+    }
+
+    /// 订阅导入/刷新/删除后立刻测一轮：节点延迟全部作废了，不测就只剩一列 `--`，
+    /// 自动选路也没有数据可用。已连接时按后台轮次测（尊重手动锁定），未连接时全表测。
+    async fn start_test_after_reload(&mut self) {
+        if self.nodes.is_empty() {
+            return;
+        }
+        let intent = if self.connected && self.settings.auto_select {
+            TestIntent::Refresh
+        } else {
+            TestIntent::MeasureOnly
+        };
+        if let Err(error) = self.start_test(intent).await {
+            self.push_log("warn", &format!("订阅更新后测速未能开始: {error}"));
         }
     }
 
@@ -1113,7 +1153,13 @@ impl Engine {
         if self.nodes.is_empty() {
             return Err("还没有节点，先导入订阅".to_string());
         }
-        if self.round.is_some() {
+        if let Some(round) = self.round.as_mut() {
+            // 后台/预热测速还在跑时用户点了「自动选择」：把这一轮改成 AutoPick，
+            // 下一批测完就按最快线路立即选，而不是等到整轮结束（MeasureOnly 从不选线）。
+            if matches!(intent, TestIntent::AutoPick) {
+                round.intent = TestIntent::AutoPick;
+                round.picked = false;
+            }
             return Ok(());
         }
         // 新一轮测速开始：上一次断开留下的取消标记不能把这一轮立刻掐掉。
@@ -2504,6 +2550,23 @@ mod tests {
         let _ = engine.auto_select().await;
         assert!(!engine.settings.pinned_node, "自动选择应解除锁定");
         assert!(engine.settings.selected_node.is_empty());
+    }
+
+    /// 预热/后台测速跑到一半时点「自动选择」：不能因为“已有一轮在跑”就直接返回，
+    /// 那一轮如果是 MeasureOnly 永远不选线，按钮看起来就是没反应。
+    #[tokio::test]
+    async fn auto_select_upgrades_an_in_progress_round() {
+        let mut engine = engine_with_nodes(&["香港 01", "日本 02"]);
+        let names = vec!["香港 01".to_string(), "日本 02".to_string()];
+        engine.round = Some(TestRound::new(names, 2, TestIntent::MeasureOnly));
+        engine.shared.begin_test(2);
+        engine
+            .start_test(TestIntent::AutoPick)
+            .await
+            .expect("应能接管这一轮");
+        let round = engine.round.as_ref().expect("原来的轮次还在");
+        assert_eq!(round.intent, TestIntent::AutoPick);
+        assert!(!round.picked, "下一批测完应马上选线");
     }
 
     /// 测速按批推进：上次测出延迟最低的排在最前面，首批测完就先选线。

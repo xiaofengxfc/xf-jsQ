@@ -91,6 +91,20 @@ data class SubscriptionEntry(
     val quota: SubscriptionQuota = SubscriptionQuota()
 )
 
+/**
+ * 节点名全局唯一，且不能和内核保留的分组名（AUTO / GAME）重名：
+ * 配置生成时 xf-core 会按同一规则改名，这里先改好，界面/内核/选路用的才是同一个名字。
+ */
+internal fun reserveNodeName(base: String, used: MutableSet<String>): String {
+    var name = base
+    var suffix = 1
+    while (!used.add(name)) {
+        suffix += 1
+        name = "$base #$suffix"
+    }
+    return name
+}
+
 object NodeStore {
     private fun file(context: Context) = File(context.filesDir, "nodes.json")
 

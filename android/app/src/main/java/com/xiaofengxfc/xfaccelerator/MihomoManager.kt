@@ -71,7 +71,8 @@ object MihomoManager {
      * 同时进 stop/spawn 会互相杀进程、撞端口，最后留下一个和配置对不上的野内核。
      */
     @Synchronized
-    fun start(config: String, tunFd: Int): Boolean {
+    fun start(config: String, tunFd: Int, cancelled: () -> Boolean = { false }): Boolean {
+        if (cancelled()) throw IllegalStateException("连接已取消")
         if (!::appContext.isInitialized) throw IllegalStateException("MihomoManager 未初始化")
         stop()
         killOrphanCores()
@@ -96,18 +97,21 @@ object MihomoManager {
         running = true
         startedAt = System.currentTimeMillis()
         mode = if (tunFd > 0) "vpn" else "test"
-        if (!waitReady(25000)) {
+        if (!waitReady(25000, cancelled)) {
             val tail = readLogTail(6).joinToString(" | ")
             stop()
+            // 用户中途停止/切模式：不要把它报成“内核启动超时”，这是正常取消。
+            if (cancelled()) throw IllegalStateException("连接已取消")
             throw IllegalStateException("内核启动超时" + if (tail.isNotBlank()) "（" + tail + "）" else "")
         }
         return true
     }
 
-    private fun waitReady(timeoutMs: Long): Boolean {
+    private fun waitReady(timeoutMs: Long, cancelled: () -> Boolean = { false }): Boolean {
         val deadline = System.currentTimeMillis() + timeoutMs
         var missingSince = 0L
         while (System.currentTimeMillis() < deadline) {
+            if (cancelled()) return false
             if (!isProcessAlive(pid)) {
                 // posix_spawn 返回后的一小段时间内 /proc/<pid> 可能还不可见，
                 // 不能立刻判定进程已退出，否则会秒报“内核启动超时”。

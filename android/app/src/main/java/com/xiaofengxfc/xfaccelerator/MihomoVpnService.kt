@@ -259,7 +259,8 @@ class MihomoVpnService : VpnService() {
         val epoch = scopeEpoch
         switching = true
         pendingScopeRequest = null
-        val generation = AppController.generation()
+        // 先作废旧连接的代际：正在连接/自愈中的线程立刻收手，不会和切模式后的新连接抢资源。
+        val generation = AppController.nextGeneration()
         stopGeneration = generation
         stopping = true
         val closing = vpnInterface
@@ -278,6 +279,9 @@ class MihomoVpnService : VpnService() {
             }
             // 这段等待里用户可能按了停止，或又点了另一个模式：前者作废，后者以最后一次为准。
             if (epoch != scopeEpoch || !switching || instance !== this) return@Thread
+            // disconnect() 会清掉 connected/connecting；切模式期间 restarting 必须保持，
+            // 否则界面会在这一秒闪成“未代理”并重新放开两个模式按钮。
+            AppController.restarting = true
             val next = pendingScopeRequest ?: scope
             pendingScopeRequest = null
             startRound(next)
@@ -296,6 +300,10 @@ class MihomoVpnService : VpnService() {
         switching = false
         pendingScopeRequest = null
         stopGeneration = -1
+        val roundEpoch = scopeEpoch
+        val stale = {
+            stopping || !started || scopeEpoch != roundEpoch || instance !== this
+        }
         enterForeground("正在连接…")
         Thread {
             try {
@@ -313,7 +321,7 @@ class MihomoVpnService : VpnService() {
                     ?: throw IllegalStateException("VPN 建立失败，请检查是否允许了 VPN 权限")
                 // 建接口期间用户可能已经按了停止：此时 stopVpn 拿到的 vpnInterface 还是 null，
                 // 没人会关这个 fd。继续往下走会留下一条没有人读的 TUN（整机断网），必须自己关掉。
-                if (stopping || !started) {
+                if (stale()) {
                     AppController.cancelConnecting()
                     runCatching { iface.close() }
                     return@Thread
@@ -322,10 +330,20 @@ class MihomoVpnService : VpnService() {
                 val tunFd = iface.detachFd()
                 vpnInterface = ParcelFileDescriptor.adoptFd(tunFd)
                 notifyState("connecting", "正在启动代理内核…")
-                AppController.connectVpn(tunFd, scope)
+                AppController.connectVpn(tunFd, scope) { stale() }
+                // 连接期间被停止/切模式/服务销毁：connectVpn 已自行收尾，不能再发「已连接」
+                // 广播或补一条驻留通知（以前会留下一张假“已连接”的通知）。
+                if (stale() || !AppController.connected) {
+                    AppController.cancelConnecting()
+                    return@Thread
+                }
                 scopeText = scopeLabel(scope)
                 notifyState("connected", notificationText(AppController.selected))
             } catch (error: Exception) {
+                if (stale()) {
+                    AppController.cancelConnecting()
+                    return@Thread
+                }
                 Log.e(TAG, "vpn start failed", error)
                 val message = error.message ?: error.toString()
                 AppController.failConnect(message)
@@ -349,8 +367,9 @@ class MihomoVpnService : VpnService() {
         // AppController.disconnect() 要等 tun2socks 与内核退出，最坏会同步阻塞约 3.7 秒。
         // onStartCommand / onDestroy 都跑在主线程（也就是 Compose 的 UI 线程），
         // 直接在这里等会让整个界面卡住、还可能 ANR：先把收尾丢到后台线程。
-        // 记下发起停止时的连接代际：收尾线程跑完时用它判断这期间用户有没有已经重新连上。
-        val generation = AppController.generation()
+        // 记下发起停止时的连接代际：先作废当前这一代（正在连接/自愈的线程立刻收手），
+        // 收尾线程再用新的代际判断这期间用户有没有已经重新连上。
+        val generation = AppController.nextGeneration()
         AppController.cancelConnecting()
         AppController.restarting = false
         scopeEpoch += 1
