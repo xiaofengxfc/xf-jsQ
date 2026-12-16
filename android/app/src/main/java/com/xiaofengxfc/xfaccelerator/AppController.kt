@@ -86,9 +86,10 @@ object AppController {
     }
 
     /** 探测单个节点：主目标不通就换备选目标，别把一个域名不可达当成节点挂了。 */
-    private fun probeDelay(name: String, timeoutMs: Int = 5000): Int {
+    private fun probeDelay(name: String, timeoutMs: Int = 5000, cancel: () -> Boolean = { false }): Int {
         var lastError: Exception? = null
         for (url in testTargets()) {
+            if (cancel()) throw IllegalStateException("测速已取消")
             try {
                 return MihomoManager.proxyDelay(name, url, timeoutMs)
             } catch (error: Exception) {
@@ -124,6 +125,11 @@ object AppController {
     @Volatile var lastTestAt: Long = 0L
         private set
     @Volatile private var testing = false
+    /**
+     * 测速轮次代号：连接/断开一开始就 +1，正在跑的测速据此尽快收手，
+     * 不再往新内核上写延迟，也不在连接建好后抢着选线或把内核换回临时测速配置。
+     */
+    private val testEpoch = java.util.concurrent.atomic.AtomicLong(0)
     @Volatile private var lastFullTestAt = 0L
     /** 后台批量测速的轮转游标：每轮从上次停下的位置继续，保证全表会被慢慢覆盖。 */
     @Volatile private var testBatchCursor = 0
@@ -410,6 +416,7 @@ object AppController {
     private fun ensureSelectedLatency() {
         val name = selected ?: return
         if (!connected || latencies.containsKey(name)) return
+        if (connecting || recovering || restarting || testing) return
         if (latencyProbeRunning) return
         val busyNow = System.currentTimeMillis()
         if (busyNow - lastLatencyProbeAt < 5000) return
@@ -540,7 +547,26 @@ object AppController {
         return importSubscription(target.url)
     }
 
+    /**
+     * 连接请求已发出（VPN 接口可能还在建立）：先占上「连接中」并作废正在跑的测速。
+     *
+     * 启动预热测速会拉起临时内核，连接也会拉起内核；两边各起一个就会抢同一组端口、
+     * 互相杀掉对方的进程，表现就是「内核启动超时」或连上后探测一直失败、测速跑不动。
+     */
+    fun beginConnect() {
+        connecting = true
+        testEpoch.incrementAndGet()
+        cancelQuickConfirm()
+    }
+
+    /** 连接在建起来之前被取消或失败：撤掉「连接中」，让后续测速/预热可以继续。 */
+    fun cancelConnecting() {
+        if (!connected) connecting = false
+    }
+
     private fun ensureTestCore() {
+        if (connecting || restarting || recovering) throw IllegalStateException("正在连接，请稍后")
+        if (busy != null && busy != "test") throw IllegalStateException("有任务正在进行，请稍后")
         if (MihomoManager.running && !connected) return
         if (nodes.isEmpty()) throw IllegalStateException("请先导入订阅")
         val secret = MihomoManager.newSecret()
@@ -551,6 +577,10 @@ object AppController {
 
     fun testNodes(quiet: Boolean = false, names: List<String> = emptyList()): JSONObject {
         if (!quiet && busy != null) throw IllegalStateException("有任务正在进行，请稍后")
+        if (!quiet && (connecting || restarting || recovering)) {
+            throw IllegalStateException("正在连接，请稍后")
+        }
+        if (quiet && (connecting || restarting || recovering)) return statusJson()
         // 静默轮与手动轮不能同时跑：两套线程池会互相覆盖延迟与进度，还各自选一次线。
         val started = synchronized(testStartLock) {
             if (testing) {
@@ -564,6 +594,8 @@ object AppController {
             if (quiet) return statusJson()
             throw IllegalStateException("测速正在进行，请稍后")
         }
+        // 在拉起测试内核之前记下轮次：连接一旦开始就会把代号 +1，这一轮必须立刻作废。
+        val epoch = testEpoch.get()
         // 新一轮测速开始：上一轮挂起的快速确认由这几拍探测取代。
         cancelQuickConfirm()
         selectionRound.incrementAndGet()
@@ -583,37 +615,50 @@ object AppController {
             if (nodes.isEmpty()) throw IllegalStateException("请先导入订阅")
             if (targets.isEmpty()) throw IllegalStateException("没有匹配的节点")
             if (!connected) ensureTestCore()
+            if (epoch != testEpoch.get() || connecting || restarting || recovering) {
+                throw IllegalStateException("测速已取消")
+            }
             val finished = java.util.concurrent.atomic.AtomicInteger(0)
             val alive = java.util.concurrent.atomic.AtomicInteger(0)
             // 这一轮测不通的节点：等整批跑完再结算是否真的不可用。
             val failedNames = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+            val cancelled = { epoch != testEpoch.get() }
             // 按「上次最快的在前」提交，全部任务一次铺满线程池：测速速度不变，
             // 每测完一批就选一次线——多节点订阅不必等整轮几十秒跑完才自动选择。
             val tasks = orderForTest(targets).map { node ->
                 executor.submit {
+                    if (cancelled()) return@submit
                     try {
                         // 延迟只采信内核的真实往返：同一机场多个节点常共用接入 IP，
                         // TCP 握手对所有节点几乎一样，拿它当延迟会选出走不通的线路。
                         // probeDelay 在同一个并发位里就会换备选目标补测：
                         // 以前是整批跑完再排队补测一遍，坏节点多时总耗时要翻倍。
-                        val delay = probeDelay(node.name, 5000)
-                        latencies[node.name] = Latency.merge(latencies[node.name], delay, tcpPing(node.server, node.port))
+                        val delay = probeDelay(node.name, 5000, cancel = cancelled)
+                        if (cancelled()) return@submit
+                        val entry = tcpPing(node.server, node.port)
+                        if (cancelled()) return@submit
+                        latencies[node.name] = Latency.merge(latencies[node.name], delay, entry)
                         failStreaks.remove(node.name)
                         alive.incrementAndGet()
                     } catch (_: Exception) {
                         // 先不动旧结果：一次没测通不等于不可用，等这一轮结束再结算。
-                        failedNames.add(node.name)
+                        if (!cancelled()) failedNames.add(node.name)
                     } finally {
-                        testedNodes.add(node.name)
-                        testProgress = TestProgress(true, finished.incrementAndGet(), total, alive.get(), startedAt)
-                        // 一批测完就先选一次线：同一时刻只让一个线程选，避免抢着切线路。
-                        if (finished.get() % TEST_CHUNK == 0) {
-                            synchronized(selectLock) { applyAutoSelection() }
+                        if (!cancelled()) {
+                            testedNodes.add(node.name)
+                            testProgress = TestProgress(true, finished.incrementAndGet(), total, alive.get(), startedAt)
+                            // 一批测完就先选一次线：同一时刻只让一个线程选，避免抢着切线路。
+                            if (finished.get() % TEST_CHUNK == 0) {
+                                synchronized(selectLock) { applyAutoSelection() }
+                            }
                         }
                     }
                 }
             }
             tasks.forEach { it.get() }
+            if (cancelled() || connecting || restarting || recovering) {
+                throw IllegalStateException("测速已取消")
+            }
             // 一轮里所有节点都没测通：问题在测速这一侧（目标不可达/刚重建内核/断网），
             // 不是这些节点全坏了，保留上一轮结果，不能刷成一屏「不可用」。
             if (total > 1 && alive.get() == 0) {
@@ -638,13 +683,18 @@ object AppController {
             testProgress = TestProgress(false, total, total, latencies.size, startedAt)
             return statusJson()
         } catch (error: Exception) {
+            if (epoch != testEpoch.get() || connecting || restarting || recovering) {
+                testProgress = testProgress?.copy(running = false)
+                if (!quiet) throw IllegalStateException("连接已开始，测速已取消")
+                return statusJson()
+            }
             lastError = error.message ?: error.toString()
             testProgress = testProgress?.copy(running = false)
             if (!quiet) throw error
             return statusJson()
         } finally {
             testing = false
-            if (!quiet) setBusy(null)
+            if (!quiet && busy == "test") setBusy(null)
         }
     }
 
@@ -807,6 +857,7 @@ object AppController {
     private fun probeCurrentNode(fromQuick: Boolean = false, token: Long? = null) {
         if (!fromQuick) cancelQuickConfirm()
         synchronized(probeLock) {
+            if (connecting || restarting || recovering) return
             if (fromQuick && (token == null || token != quickConfirmToken.get() || !connected)) {
                 return
             }
@@ -817,7 +868,10 @@ object AppController {
                 ?: return
             // 这一拍是一个新的探测轮次：确认按轮次计数，不受后台测速间隔限制。
             selectionRound.incrementAndGet()
-            val results = probeNodes((listOf(name) + candidateNames(2)).distinct())
+            val epoch = testEpoch.get()
+            val cancelled = { epoch != testEpoch.get() || connecting || restarting || recovering }
+            val results = probeNodes((listOf(name) + candidateNames(2)).distinct(), cancel = cancelled)
+            if (cancelled()) return
             val delay = results[name]
             if (delay == null) {
                 // 探测失败不改旧数据，下一轮再试。
@@ -857,10 +911,13 @@ object AppController {
     }
 
     /** 一批节点并发探测：返回 名字 → 延迟（没测通的记 null）。 */
-    private fun probeNodes(names: List<String>, timeoutMs: Int = 5000): Map<String, Int?> {
+    private fun probeNodes(names: List<String>, timeoutMs: Int = 5000, cancel: () -> Boolean = { false }): Map<String, Int?> {
         val tasks = names.map { name ->
             name to executor.submit(
-                java.util.concurrent.Callable { runCatching { probeDelay(name, timeoutMs) }.getOrNull() }
+                java.util.concurrent.Callable {
+                    if (cancel()) return@Callable null
+                    runCatching { probeDelay(name, timeoutMs, cancel) }.getOrNull()
+                }
             )
         }
         return tasks.associate { (name, task) -> name to runCatching { task.get() }.getOrNull() }
@@ -913,7 +970,7 @@ object AppController {
             try {
                 while (!Thread.currentThread().isInterrupted) {
                     Thread.sleep(seconds * 1000L)
-                    if (testing || busy != null || nodes.isEmpty()) continue
+                    if (testing || busy != null || connecting || restarting || recovering || nodes.isEmpty()) continue
                     // 已连接时后台也要刷新延迟；未连接时只在界面前台才测，避免空转耗电。
                     if (!connected && !appVisible) continue
                     try {
@@ -941,7 +998,7 @@ object AppController {
         Thread {
             runCatching {
                 Thread.sleep(600)
-                if (testing || busy != null) return@runCatching
+                if (testing || busy != null || connecting || restarting || recovering) return@runCatching
                 runScheduledRound()
             }
         }.apply { isDaemon = true }.start()
@@ -980,6 +1037,9 @@ object AppController {
         setBusy("connect")
         // 新连接开始：之前在跑的自愈线程一律作废。
         connectGeneration += 1
+        // 连接要独占内核：正在跑的测速（可能是临时测速内核）立刻作废，别和连接抢端口。
+        testEpoch.incrementAndGet()
+        cancelQuickConfirm()
         // 建连期间可能被停止/切模式打断（断开线程会再 +1）：每一步长操作之后都要核对，
         // 过期的这次不能再改状态，否则会出现"界面显示已加速、内核和 TUN 其实已经没了"。
         val generation = connectGeneration
@@ -1048,7 +1108,13 @@ object AppController {
             Thread {
                 runCatching {
                     Thread.sleep(1500)
-                    if (connected && !testing && busy == null) testBatch(quiet = true)
+                    // 建连前那轮被作废的测速可能刚收尾，等它退出 testing 再起新一轮。
+                    var waited = 0L
+                    while (connected && testing && waited < 20_000L) {
+                        Thread.sleep(250L)
+                        waited += 250L
+                    }
+                    if (connected && !testing && busy == null && !connecting) testBatch(quiet = true)
                 }
             }.apply { isDaemon = true }.start()
             // 连上以后要有人盯着：内核被杀、线路失效、切网络都要能自愈。
@@ -1068,7 +1134,7 @@ object AppController {
             log("连接失败: " + lastError, "error")
             throw error
         } finally {
-            setBusy(null)
+            if (busy == "connect") setBusy(null)
             restarting = false
         }
     }
@@ -1197,6 +1263,7 @@ object AppController {
             vpnTunFd = 0
             // 让还在跑的自愈线程知道自己已经过期，别在断开后又把隧道建回来。
             connectGeneration += 1
+            testEpoch.incrementAndGet()
             connected = false
             connectedAt = 0L
             connecting = false

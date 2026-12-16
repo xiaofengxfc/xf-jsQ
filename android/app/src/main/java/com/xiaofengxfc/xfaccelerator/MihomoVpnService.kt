@@ -285,6 +285,8 @@ class MihomoVpnService : VpnService() {
     }
 
     private fun startRound(scope: String) {
+        // 在建立 VPN 接口之前就占上「连接中」：这期间启动预热的测速线程不能再拉起临时内核。
+        AppController.beginConnect()
         started = true
         activeScope = scope
         // 新一轮启动：把上一轮可能残留的"正在停止"标记清掉，否则下面 establish 之后
@@ -312,6 +314,7 @@ class MihomoVpnService : VpnService() {
                 // 建接口期间用户可能已经按了停止：此时 stopVpn 拿到的 vpnInterface 还是 null，
                 // 没人会关这个 fd。继续往下走会留下一条没有人读的 TUN（整机断网），必须自己关掉。
                 if (stopping || !started) {
+                    AppController.cancelConnecting()
                     runCatching { iface.close() }
                     return@Thread
                 }
@@ -324,6 +327,7 @@ class MihomoVpnService : VpnService() {
                 notifyState("connected", notificationText(AppController.selected))
             } catch (error: Exception) {
                 Log.e(TAG, "vpn start failed", error)
+                AppController.cancelConnecting()
                 AppController.log("VPN 启动失败: " + (error.message ?: error.toString()), "error")
                 notifyState("error", error.message ?: error.toString())
                 stopVpn(silent = true)
@@ -346,6 +350,7 @@ class MihomoVpnService : VpnService() {
         // 直接在这里等会让整个界面卡住、还可能 ANR：先把收尾丢到后台线程。
         // 记下发起停止时的连接代际：收尾线程跑完时用它判断这期间用户有没有已经重新连上。
         val generation = AppController.generation()
+        AppController.cancelConnecting()
         scopeEpoch += 1
         switching = false
         pendingScopeRequest = null

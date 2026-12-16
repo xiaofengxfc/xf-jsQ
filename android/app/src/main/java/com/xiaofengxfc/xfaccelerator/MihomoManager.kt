@@ -16,7 +16,9 @@ object MihomoManager {
     private lateinit var appContext: Context
     private var dataDir: File? = null
     private var logFile: File? = null
+    @Volatile
     private var pid: Int = 0
+    @Volatile
     private var secret: String = ""
 
     @Volatile
@@ -64,6 +66,11 @@ object MihomoManager {
     /** 内核的数据目录：配置、core.log 与 geoip.metadb 都放在这里。 */
     fun dataDirPath(): File = dataDir ?: File(appContext.filesDir, "mihomo").apply { mkdirs() }
 
+    /**
+     * 启动内核。加锁：测速临时内核、连接内核、切断收尾可能来自不同线程，
+     * 同时进 stop/spawn 会互相杀进程、撞端口，最后留下一个和配置对不上的野内核。
+     */
+    @Synchronized
     fun start(config: String, tunFd: Int): Boolean {
         if (!::appContext.isInitialized) throw IllegalStateException("MihomoManager 未初始化")
         stop()
@@ -156,6 +163,7 @@ object MihomoManager {
         }
     }
 
+    @Synchronized
     fun stop() {
         val target = pid
         if (target > 0) {
@@ -192,6 +200,7 @@ object MihomoManager {
      * 原地重载规则配置：同一内核、同一组端口，不断开 TUN 与现有连接。
      * 失败只记日志并返回 false，调用方保留当前连接。
      */
+    @Synchronized
     fun reloadConfig(config: String): Boolean {
         if (!running) return false
         val dir = dataDir ?: return false

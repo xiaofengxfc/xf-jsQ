@@ -346,6 +346,8 @@ class XfUiState(
             PackageManager.PERMISSION_GRANTED
 
     private fun launchService(scopeName: String) {
+        // 先占上连接状态：服务拉起前的空窗里，启动预热的测速线程不能再拉起临时内核。
+        AppController.beginConnect()
         // 先把通知占位发出去：点下按钮到 onStartCommand 之间还隔着一次服务启动，
         // 冷启动或主线程忙时那点空窗肉眼可见。
         runCatching { MihomoVpnService.postConnecting(activity) }
@@ -358,6 +360,7 @@ class XfUiState(
             )
             message = "正在连接…"
         }.onFailure {
+            AppController.cancelConnecting()
             MihomoVpnService.cancelPreNotification(activity)
             message = "无法启动代理服务：${it.message}"
         }
