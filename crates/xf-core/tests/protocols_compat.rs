@@ -36,7 +36,7 @@ fn proxy_map(value: Value) -> Map<String, Value> {
 #[test]
 fn parses_hysteria2() {
     let node = parse_node_uri(
-        "hysteria2://pass123@1.2.3.4:443?sni=example.com&insecure=1&obfs=salamander&obfs-password=abc&up=50&down=200#HY2%20Test",
+        "hysteria2://pass123@1.2.3.4:443?sni=example.com&insecure=1&obfs=salamander&obfs-password=abc&mport=35000-39000&up=50&down=200#HY2%20Test",
         0,
     )
     .expect("应解析成功");
@@ -51,6 +51,7 @@ fn parses_hysteria2() {
     assert_eq!(flag(&node, "skip-cert-verify"), Some(true));
     assert_eq!(text(&node, "obfs").as_deref(), Some("salamander"));
     assert_eq!(text(&node, "obfs-password").as_deref(), Some("abc"));
+    assert_eq!(text(&node, "ports").as_deref(), Some("35000-39000"));
 }
 
 #[test]

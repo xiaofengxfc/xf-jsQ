@@ -583,13 +583,16 @@ fn parse_hysteria2(uri: &str, name: &str) -> Result<ParsedNode, ProtocolError> {
     }
     if let Some(obfs) = query_value(&query, "obfs") {
         put_str(&mut proxy, "obfs", obfs);
-    }
-    let obfs_password = query_value(&query, "obfs").and(query_value(&query, "obfs-password"));
-    if let Some(password) = obfs_password {
-        put_str(&mut proxy, "obfs-password", password);
+        if let Some(password) = query_value(&query, "obfs-password") {
+            put_str(&mut proxy, "obfs-password", password);
+        }
     }
     if let Some(fingerprint) = query_value(&query, "pinsha256") {
         put_str(&mut proxy, "fingerprint", fingerprint);
+    }
+    // 链路用的是端口跳跃：URI 里叫 mport，内核配置字段叫 ports；丢了它只会连固定端口超时。
+    if let Some(ports) = query_value(&query, "mport").or_else(|| query_value(&query, "ports")) {
+        put_str(&mut proxy, "ports", ports);
     }
     for key in ["up", "down"] {
         if let Some(raw) = query_value(&query, key) {
@@ -1074,8 +1077,49 @@ const SSR_OBFS: &[&str] = &[
     "tls1.2_ticket_fastauth",
 ];
 
+/// 内核认的端口跳跃范围：`35000-39000` 或 `35000,39000`，逗号分隔，允许首尾空格。
+/// 非法值会让内核拒绝整份配置，解不出来时只能丢掉这个字段。
+fn clean_port_ranges(value: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    for raw in value.split(',') {
+        let token = raw.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let valid = if let Some((start, end)) = token.split_once('-') {
+            match (start.trim().parse::<u16>(), end.trim().parse::<u16>()) {
+                (Ok(start), Ok(end)) => start >= 1 && start <= end,
+                _ => false,
+            }
+        } else {
+            matches!(token.parse::<u16>(), Ok(port) if port >= 1)
+        };
+        if !valid {
+            return None;
+        }
+        parts.push(token.to_string());
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(","))
+    }
+}
+
 /// hysteria2 的 obfs 只支持 salamander，且必须带 obfs-password。
 fn normalize_hysteria2(out: &mut ProxyMap) -> Result<(), String> {
+    // 部分 Clash 订阅只写 mport（端口跳跃范围）：内核只认 ports，不转换就会一直连 base port。
+    let from_ports = out.get("ports").map(value_to_string);
+    let from_mport = out.get("mport").map(value_to_string);
+    out.remove("ports");
+    out.remove("mport");
+    let ports = from_ports
+        .as_deref()
+        .and_then(clean_port_ranges)
+        .or_else(|| from_mport.as_deref().and_then(clean_port_ranges));
+    if let Some(ports) = ports {
+        put_str(out, "ports", ports);
+    }
     let obfs = out
         .get("obfs")
         .map(value_to_string)

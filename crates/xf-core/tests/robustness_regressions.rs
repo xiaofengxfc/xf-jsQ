@@ -238,6 +238,31 @@ fn hysteria2_obfs_requires_password() {
     assert!(sanitize_proxy(&proxy).is_err(), "不认识的 obfs 应被拒绝");
 }
 
+/// hysteria2 的端口跳跃在 Clash 条目里可能只写 mport：内核只认 ports，必须转过去。
+#[test]
+fn hysteria2_mport_becomes_ports() {
+    let mut proxy = Map::new();
+    proxy.insert("type".to_string(), Value::String("hysteria2".to_string()));
+    proxy.insert("server".to_string(), Value::String("1.2.3.4".to_string()));
+    proxy.insert("port".to_string(), json!(35000));
+    proxy.insert(
+        "mport".to_string(),
+        Value::String("35000-39000".to_string()),
+    );
+    proxy.insert("password".to_string(), Value::String("p".to_string()));
+    let cleaned = sanitize_proxy(&proxy).expect("应通过清洗");
+    assert_eq!(
+        cleaned.get("ports").and_then(Value::as_str),
+        Some("35000-39000")
+    );
+    assert!(cleaned.get("mport").is_none(), "内核不认的 mport 不应保留");
+
+    proxy.insert("mport".to_string(), Value::String("bad".to_string()));
+    let cleaned = sanitize_proxy(&proxy).expect("坏范围不能让整份配置失效");
+    assert!(cleaned.get("ports").is_none());
+    assert!(cleaned.get("mport").is_none());
+}
+
 /// `chacha20-poly1305` 是 `chacha20-ietf-poly1305` 的别名：内核只认后者。
 #[test]
 fn a_broken_number_does_not_drop_the_subscription_url() {
