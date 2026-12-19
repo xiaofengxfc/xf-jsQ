@@ -19,6 +19,21 @@ class AppPrefs(context: Context) {
         get() = prefs.getBoolean("autoSelect", true)
         set(value) = prefs.edit().putBoolean("autoSelect", value).apply()
 
+    /** 按间隔自动刷新订阅：默认开启，间隔默认一天一次。 */
+    var autoUpdateSubscription: Boolean
+        get() = prefs.getBoolean("autoUpdateSubscription", true)
+        set(value) = prefs.edit().putBoolean("autoUpdateSubscription", value).apply()
+
+    var subscriptionUpdateInterval: Int
+        get() = prefs.getInt("subscriptionUpdateInterval", DEFAULT_SUBSCRIPTION_UPDATE_INTERVAL_MINUTES)
+            .coerceIn(MIN_SUBSCRIPTION_UPDATE_INTERVAL_MINUTES, MAX_SUBSCRIPTION_UPDATE_INTERVAL_MINUTES)
+        set(value) = prefs.edit()
+            .putInt(
+                "subscriptionUpdateInterval",
+                value.coerceIn(MIN_SUBSCRIPTION_UPDATE_INTERVAL_MINUTES, MAX_SUBSCRIPTION_UPDATE_INTERVAL_MINUTES),
+            )
+            .apply()
+
     var selectedNode: String
         get() = prefs.getString("selectedNode", "") ?: ""
         set(value) = prefs.edit().putString("selectedNode", value).apply()

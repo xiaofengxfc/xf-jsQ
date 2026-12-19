@@ -9,6 +9,11 @@ use url::Url;
 
 pub const DEFAULT_TEST_URL: &str = "https://www.gstatic.com/generate_204";
 pub const DEFAULT_TUN_MTU: u32 = 9000;
+/// 自动更新订阅的默认间隔（分钟）：一天一次，既不会让节点过期太久，也不会频繁重连。
+pub const DEFAULT_SUBSCRIPTION_UPDATE_INTERVAL: u64 = 1440;
+/// 自动更新间隔下限/上限（分钟）：太频繁等于一直下载，太长等于没开。
+pub const MIN_SUBSCRIPTION_UPDATE_INTERVAL: u64 = 5;
+pub const MAX_SUBSCRIPTION_UPDATE_INTERVAL: u64 = 7 * 24 * 60;
 
 /// 老版本把 TUN MTU 写死成 1500（mihomo 自己的默认值是 9000）。
 /// 设置页从来没有 MTU 开关，所以文件里存着的 1500 只可能来自旧默认值。
@@ -20,6 +25,10 @@ pub struct Settings {
     pub subscription_url: String,
     pub mode: String,
     pub auto_select: bool,
+    /// 是否按间隔自动刷新订阅。
+    pub auto_update_subscription: bool,
+    /// 自动更新订阅的间隔（分钟）。
+    pub subscription_update_interval: u64,
     pub test_url: String,
     pub auto_interval: u64,
     pub samples: u32,
@@ -46,6 +55,8 @@ impl Default for Settings {
             // 普通用户没有管理员权限：默认走系统代理，TUN 需要在设置里主动选择并提权。
             mode: "system".to_string(),
             auto_select: true,
+            auto_update_subscription: true,
+            subscription_update_interval: DEFAULT_SUBSCRIPTION_UPDATE_INTERVAL,
             test_url: DEFAULT_TEST_URL.to_string(),
             auto_interval: 60,
             samples: 3,
@@ -136,6 +147,9 @@ impl Settings {
         if self.tun_mtu == LEGACY_TUN_MTU {
             self.tun_mtu = DEFAULT_TUN_MTU;
         }
+        if self.subscription_update_interval == 0 {
+            self.subscription_update_interval = DEFAULT_SUBSCRIPTION_UPDATE_INTERVAL;
+        }
         self.test_url = normalize_test_url(&self.test_url);
         // 「全局直连国内」「全量测速间隔」「严格全局」已移除：旧文件里的开关不再保留，也不再写回。
         self.extra.remove("splitChina");
@@ -155,6 +169,13 @@ impl Settings {
 
     pub fn control_port(&self) -> u16 {
         clamp_port(self.control_port, 9090)
+    }
+
+    pub fn subscription_update_interval_minutes(&self) -> u64 {
+        self.subscription_update_interval.clamp(
+            MIN_SUBSCRIPTION_UPDATE_INTERVAL,
+            MAX_SUBSCRIPTION_UPDATE_INTERVAL,
+        )
     }
 }
 

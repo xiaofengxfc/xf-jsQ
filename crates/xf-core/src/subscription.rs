@@ -113,6 +113,20 @@ pub fn info_entries(names: &[String]) -> Vec<String> {
     out
 }
 
+/// 这条订阅是否到了自动更新时间。
+///
+/// 导入时间缺失/损坏时按到期处理：旧版本写下的订阅至少会被自动刷新一次。
+/// 时间在未来（系统时钟回拨、服务器时钟超前）不算到期，避免刚导入就反复刷新。
+pub fn update_due(imported_at: &str, now_ms: i64, interval_minutes: u64) -> bool {
+    let interval_ms = interval_minutes
+        .max(crate::settings::MIN_SUBSCRIPTION_UPDATE_INTERVAL)
+        .saturating_mul(60_000) as i64;
+    match crate::usage::ms_from_iso(imported_at) {
+        Some(last) if last > 0 => now_ms.saturating_sub(last) >= interval_ms,
+        _ => true,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubscriptionError {
     pub line: String,

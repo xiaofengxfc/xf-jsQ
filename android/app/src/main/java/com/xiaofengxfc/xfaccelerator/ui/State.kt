@@ -61,6 +61,8 @@ data class StatusSnapshot(
     val favorites: List<String>,
     val coreVersion: String,
     val logs: List<LogRow>,
+    val autoUpdateSubscription: Boolean,
+    val subscriptionUpdateInterval: Int,
 )
 
 data class SubItem(
@@ -167,6 +169,8 @@ fun readStatus(): StatusSnapshot {
         // JSONObject.NULL 用 optString 会变成字面量 "null"，这里要当成未连接。
         coreVersion = core?.textOrNull("version").orEmpty(),
         logs = parseLogs(status.optJSONArray("logs")),
+        autoUpdateSubscription = settings?.optBoolean("autoUpdateSubscription", true) ?: true,
+        subscriptionUpdateInterval = settings?.optInt("subscriptionUpdateInterval", 1440) ?: 1440,
     )
 }
 
@@ -526,6 +530,15 @@ class XfUiState(
     }
 
     fun refreshSubscription(id: Int) {
+        if (busyLabel != null) {
+            message = "正在处理，请稍后"
+            return
+        }
+        val busy = snapshot?.busy
+        if (busy != null && busy != "test") {
+            message = "正在处理：$busy，请稍后"
+            return
+        }
         scope.launch {
             busyLabel = "正在刷新订阅…"
             val result = runCatching {
@@ -534,8 +547,31 @@ class XfUiState(
             busyLabel = null
             result
                 .onFailure { message = "刷新失败：${it.message}" }
-                .onSuccess { message = "订阅已刷新" }
+                .onSuccess { message = "订阅已刷新，正在重新测速" }
             refreshSubscriptions()
+            refreshSnapshot()
+        }
+    }
+
+    /** 自动更新订阅开关与间隔：只改偏好并落盘，不影响当前连接。 */
+    fun setSubscriptionAutoUpdate(enabled: Boolean) {
+        scope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    AppController.updateSettings(org.json.JSONObject().put("autoUpdateSubscription", enabled))
+                }
+            }.onFailure { message = "保存失败：${it.message}" }
+            refreshSnapshot()
+        }
+    }
+
+    fun setSubscriptionUpdateInterval(minutes: Int) {
+        scope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    AppController.updateSettings(org.json.JSONObject().put("subscriptionUpdateInterval", minutes))
+                }
+            }.onFailure { message = "保存失败：${it.message}" }
             refreshSnapshot()
         }
     }

@@ -184,6 +184,11 @@ object AppController {
     private var lastLatencyProbeAt = 0L
     @Volatile private var appVisible = false
     private var autoLoop: Thread? = null
+    /** 自动更新订阅的调度线程：独立于测速循环，测速被作废时它也不受影响。 */
+    private var subscriptionLoop: Thread? = null
+    @Volatile private var lastSubscriptionAutoAttemptAt = 0L
+    @Volatile private var lastSubscriptionAutoFailed = false
+    private const val SUBSCRIPTION_RETRY_DELAY_MS = 5 * 60_000L
 
     /** 当前测速循环实际使用的间隔：设置里改间隔后要据此判断是否需要重建循环。 */
     private var autoLoopSeconds = 0
@@ -264,6 +269,7 @@ object AppController {
         log("客户端已启动 v" + BuildConfig.VERSION_NAME)
         if (nodes.isNotEmpty()) log("已加载 " + nodes.size + " 个节点")
         initialized = true
+        startSubscriptionUpdateLoop()
     }
 
     /** 磁贴可能在界面之前被系统拉起，重复调用时只做第一次初始化。 */
@@ -525,6 +531,8 @@ object AppController {
                 "settings",
                 JSONObject()
                     .put("autoSelect", prefs.autoSelect)
+                    .put("autoUpdateSubscription", prefs.autoUpdateSubscription)
+                    .put("subscriptionUpdateInterval", prefs.subscriptionUpdateInterval)
                     .put("autoInterval", prefs.autoInterval)
                     // 设置页的测速地址输入框靠这一项回填；以前漏了它，输入框永远是空的，
                     // 用户一点保存就把自己填过的地址清成了空串。
@@ -668,49 +676,92 @@ object AppController {
         return true
     }
 
+    /**
+     * 开始一次订阅变更（导入/刷新/删除/自动更新）：
+     * 先占住 busy 并作废正在跑的测速，等它退出后再改订阅。
+     *
+     * 以前刷新遇到测速直接抛「正在测速，请稍后」，后台每 60 秒一轮测速时用户
+     * 经常点不动刷新；现在让刷新打断测速，改完订阅后再按新节点重新测。
+     */
+    private fun beginSubscriptionChange() {
+        synchronized(testStartLock) {
+            val current = busy
+            if (current != null && current != "test") {
+                throw IllegalStateException("有任务正在进行，请稍后")
+            }
+            if (connecting || restarting || recovering) {
+                throw IllegalStateException("正在连接，请稍后")
+            }
+            setBusy("subscription")
+            testEpoch.incrementAndGet()
+            cancelQuickConfirm()
+        }
+        val deadline = System.currentTimeMillis() + 20_000L
+        while (testing && System.currentTimeMillis() < deadline) {
+            Thread.sleep(50L)
+        }
+        if (testing) {
+            if (busy == "subscription") setBusy(null)
+            throw IllegalStateException("测速停止超时，请稍后重试")
+        }
+    }
+
+    private fun endSubscriptionChange() {
+        if (busy == "subscription") setBusy(null)
+    }
+
+    private fun subscriptionSnapshot(): List<SubscriptionEntry> =
+        synchronized(subscriptions) { ArrayList(subscriptions) }
+
+    /** 替换订阅列表并落盘、重建节点；旧延迟全部作废，下一轮按新节点重新测。 */
+    private fun installSubscriptions(next: List<SubscriptionEntry>) {
+        synchronized(subscriptions) {
+            subscriptions.clear()
+            subscriptions.addAll(next)
+        }
+        NodeStore.saveSubscriptions(appContext, subscriptions)
+        rebuildNodes()
+        latencies.clear()
+        // 「没测过的节点优先」靠这个集合判断：不清的话，换订阅后所有同名节点都算测过，
+        // 新订阅里那些从没测过的线路永远排在批次末尾。
+        testedNodes.clear()
+        testBatchCursor = 0
+        // 新订阅的节点一条延迟都没有：下一拍直接开新一轮测速（而不是等满 5 分钟间隔）。
+        lastFullTestAt = 0L
+    }
+
     fun importSubscription(url: String): JSONObject {
-        if (busy != null) throw IllegalStateException("有任务正在进行，请稍后")
-        // 测速进行中换订阅会把内核配置换掉，在飞的探测全部失败、进度也会被搅乱。
-        if (testing) throw IllegalStateException("正在测速，请稍后")
-        setBusy("subscription")
+        beginSubscriptionChange()
         lastError = null
+        var schedule = false
         try {
             val proxyPort = if (MihomoManager.running) MihomoManager.mixedPort() else null
             val result = SubscriptionParser.fetch(url, proxyPort)
             val clean = url.trim()
             // 同一个链接重复导入时覆盖原来那条，不堆出重复节点。
-            val index = subscriptions.indexOfFirst { it.url == clean }
-            val id = if (index >= 0) subscriptions[index].id else ((subscriptions.maxOfOrNull { it.id } ?: 0) + 1)
+            val before = subscriptionSnapshot()
+            val index = before.indexOfFirst { it.url == clean }
+            val id = if (index >= 0) before[index].id else ((before.maxOfOrNull { it.id } ?: 0) + 1)
             val entry = SubscriptionEntry(
                 id = id,
                 url = clean,
-                name = if (index >= 0) subscriptions[index].name else "订阅 " + id,
+                name = if (index >= 0) before[index].name else "订阅 " + id,
                 nodes = result.nodes,
                 format = result.format,
                 importedAt = result.importedAt,
                 quota = result.quota
             )
-            // 与 subscriptionsJson 的快照互斥，避免请求线程读到半更新的列表。
-            synchronized(subscriptions) {
-                if (index >= 0) subscriptions[index] = entry else subscriptions.add(entry)
-            }
-            rebuildNodes()
-            latencies.clear()
-            // 「没测过的节点优先」靠这个集合判断：不清的话，换订阅后所有同名节点都算测过，
-            // 新订阅里那些从没测过的线路永远排在批次末尾。
-            testedNodes.clear()
-            testBatchCursor = 0
-            // 新订阅的节点一条延迟都没有：下一拍直接开新一轮测速（而不是等满 5 分钟间隔）。
-            lastFullTestAt = 0L
+            val next = ArrayList(before)
+            if (index >= 0) next[index] = entry else next.add(entry)
             // 已连接时不能只清空选中：内核还在跑旧配置、旧线路，
             // 界面却显示「自动选择」，之后自动选路与手动选节点都会对不上而静默失败。
             // 先把连接断开，让用户重连到新节点列表。
             val wasConnected = connected
+            installSubscriptions(next)
             selected = null
             prefs.selectedNode = ""
             prefs.pinnedNode = false
             prefs.subscriptionUrl = clean
-            NodeStore.saveSubscriptions(appContext, subscriptions)
             if (wasConnected) {
                 // 必须走服务的停止路径：只调 disconnect() 会留下一个没有出口的 TUN（全机断网），
                 // 而且服务的 started 仍为 true，用户之后点连接会被当成"重复启动"直接忽略。
@@ -720,17 +771,20 @@ object AppController {
             } else {
                 // 未连接时也可能还留着按旧节点拉起的测速内核：不停掉的话新节点的测速会打到旧配置上。
                 stopTestCoreWhenIdle()
+                schedule = true
             }
             startAutoLoop()
             log("订阅导入成功: " + result.nodes.size + " 个节点 (" + result.format + ")，当前共 " + subscriptions.size + " 个订阅 / " + nodes.size + " 个节点" + if (result.errors.isNotEmpty()) "，" + result.errors.size + " 条解析失败" else "")
-            if (!wasConnected) requestScheduledRound(400)
             return statusJson()
         } catch (error: Exception) {
             lastError = error.message ?: error.toString()
             log("订阅导入失败: " + lastError, "error")
+            // 测速已经被本操作作废：只改了一半失败时也要把它补回来。
+            schedule = true
             throw error
         } finally {
-            setBusy(null)
+            endSubscriptionChange()
+            if (schedule && nodes.isNotEmpty()) requestScheduledRound(400)
         }
     }
 
@@ -751,36 +805,223 @@ object AppController {
     }
 
     fun removeSubscription(id: Int): JSONObject {
-        if (busy != null) throw IllegalStateException("有任务正在进行，请稍后")
-        if (testing) throw IllegalStateException("正在测速，请稍后")
-        val target = subscriptions.firstOrNull { it.id == id } ?: throw IllegalArgumentException("订阅不存在")
-        // 连接中删订阅：内核还跑着旧配置，界面却已经是新列表，之后选路会对着
-        // 内核里不存在的节点名发指令并静默失败（显示 A 线、实际走 B 线）。断开让用户重连。
-        val wasConnected = connected
-        synchronized(subscriptions) { subscriptions.remove(target) }
-        rebuildNodes()
-        latencies.clear()
-        testedNodes.clear()
-        testBatchCursor = 0
-        lastFullTestAt = 0L
-        selected = null
-        prefs.selectedNode = ""
-        prefs.pinnedNode = false
-        NodeStore.saveSubscriptions(appContext, subscriptions)
-        if (wasConnected) {
-            stopCurrentSession()
-            lastError = "订阅已删除，当前连接已断开，请重新连接"
-        } else {
-            stopTestCoreWhenIdle()
+        val target = subscriptionSnapshot().firstOrNull { it.id == id }
+            ?: throw IllegalArgumentException("订阅不存在")
+        beginSubscriptionChange()
+        lastError = null
+        var schedule = false
+        try {
+            // 连接中删订阅：内核还跑着旧配置，界面却已经是新列表，之后选路会对着
+            // 内核里不存在的节点名发指令并静默失败（显示 A 线、实际走 B 线）。断开让用户重连。
+            val wasConnected = connected
+            val next = subscriptionSnapshot().filterNot { it.id == id }
+            installSubscriptions(next)
+            selected = null
+            prefs.selectedNode = ""
+            prefs.pinnedNode = false
+            if (wasConnected) {
+                stopCurrentSession()
+                lastError = "订阅已删除，当前连接已断开，请重新连接"
+                log("订阅已删除，当前连接已断开，请重新连接", "warn")
+            } else {
+                stopTestCoreWhenIdle()
+                schedule = nodes.isNotEmpty()
+            }
+            log("已删除订阅: " + target.name + "，剩余 " + subscriptions.size + " 个订阅 / " + nodes.size + " 个节点")
+            return statusJson()
+        } catch (error: Exception) {
+            lastError = error.message ?: error.toString()
+            log("删除订阅失败: " + lastError, "error")
+            schedule = true
+            throw error
+        } finally {
+            endSubscriptionChange()
+            if (schedule && nodes.isNotEmpty()) requestScheduledRound(400)
         }
-        log("已删除订阅: " + target.name + "，剩余 " + subscriptions.size + " 个订阅 / " + nodes.size + " 个节点")
-        if (!wasConnected && nodes.isNotEmpty()) requestScheduledRound(400)
-        return statusJson()
     }
 
     fun refreshSubscription(id: Int): JSONObject {
-        val target = subscriptions.firstOrNull { it.id == id } ?: throw IllegalArgumentException("订阅不存在")
+        val target = subscriptionSnapshot().firstOrNull { it.id == id }
+            ?: throw IllegalArgumentException("订阅不存在")
+        // 刷新就是按原链接重新导入：新节点覆盖旧节点，并作废旧延迟后重新测速。
         return importSubscription(target.url)
+    }
+
+    /**
+     * 自动更新订阅循环：启动后每 30 秒看一次是否有到期的订阅。
+     * 真正的到期判断用订阅里记录的 importedAt，手动导入/刷新也会重新计时。
+     */
+    private fun startSubscriptionUpdateLoop() {
+        if (subscriptionLoop?.isAlive == true) return
+        subscriptionLoop = Thread {
+            try {
+                Thread.sleep(8_000L)
+                while (!Thread.currentThread().isInterrupted) {
+                    runCatching { maybeAutoUpdateSubscriptions() }
+                    Thread.sleep(30_000L)
+                }
+            } catch (_: InterruptedException) {
+            }
+        }.apply { isDaemon = true; name = "xf-subscription-auto" }
+        subscriptionLoop?.start()
+    }
+
+    private fun maybeAutoUpdateSubscriptions() {
+        if (!prefs.autoUpdateSubscription) return
+        // 未连接且退到后台时不联网刷新，省电。
+        if (!appVisible && !connected) return
+        val current = busy
+        if (current != null && current != "test") return
+        if (connecting || restarting || recovering) return
+        val now = System.currentTimeMillis()
+        if (lastSubscriptionAutoFailed && now - lastSubscriptionAutoAttemptAt < SUBSCRIPTION_RETRY_DELAY_MS) return
+        val snapshot = subscriptionSnapshot()
+        if (snapshot.isEmpty()) return
+        val interval = prefs.subscriptionUpdateInterval
+        val due = snapshot.filter { it.url.isNotBlank() && subscriptionUpdateDue(it.importedAt, now, interval) }
+        if (due.isEmpty()) return
+        autoUpdateSubscriptions(snapshot, due)
+    }
+
+    private fun autoUpdateSubscriptions(all: List<SubscriptionEntry>, due: List<SubscriptionEntry>) {
+        try {
+            beginSubscriptionChange()
+        } catch (_: Exception) {
+            return
+        }
+        var schedule = false
+        try {
+            lastSubscriptionAutoAttemptAt = System.currentTimeMillis()
+            val proxyPort = if (MihomoManager.running) MihomoManager.mixedPort() else null
+            val next = ArrayList(all)
+            var updated = 0
+            var unchanged = 0
+            var anyChanged = false
+            val failures = ArrayList<String>()
+            for (entry in due) {
+                try {
+                    val result = SubscriptionParser.fetch(entry.url, proxyPort)
+                    val replacement = entry.copy(
+                        nodes = result.nodes,
+                        format = result.format,
+                        importedAt = result.importedAt,
+                        quota = result.quota,
+                    )
+                    val index = next.indexOfFirst { it.id == entry.id }
+                    if (index < 0) continue
+                    if (sameSubscriptionNodes(entry.nodes, replacement.nodes)) {
+                        unchanged++
+                    } else {
+                        anyChanged = true
+                    }
+                    next[index] = replacement
+                    updated++
+                } catch (error: Exception) {
+                    failures.add(
+                        entry.name.ifBlank { "订阅 " + entry.id } +
+                            "（" + (error.message ?: error.toString()) + "）",
+                    )
+                }
+            }
+            if (updated > 0) {
+                if (anyChanged) {
+                    applyAutoSubscriptionReplacement(next)
+                    log(
+                        "订阅已自动更新: " + updated + " 条" +
+                            (if (unchanged > 0) "（其中 " + unchanged + " 条节点未变化）" else "") +
+                            (if (failures.isNotEmpty()) "，" + failures.size + " 条失败" else "") +
+                            "，当前 " + nodes.size + " 个节点",
+                    )
+                } else {
+                    // 只有流量/到期信息变了：不碰节点、延迟、连接与测速，只更新列表和落盘。
+                    synchronized(subscriptions) {
+                        subscriptions.clear()
+                        subscriptions.addAll(next)
+                    }
+                    NodeStore.saveSubscriptions(appContext, subscriptions)
+                    rebuildNodes()
+                    log("自动更新订阅: " + updated + " 条已检查，节点未变化，已更新流量/到期信息")
+                }
+                schedule = true
+            }
+            if (failures.isNotEmpty()) {
+                lastSubscriptionAutoFailed = true
+                log("自动更新订阅失败: " + failures.joinToString("、"), "warn")
+            } else {
+                lastSubscriptionAutoFailed = false
+            }
+        } catch (error: Exception) {
+            lastSubscriptionAutoFailed = true
+            log("自动更新订阅异常: " + (error.message ?: error.toString()), "warn")
+        } finally {
+            endSubscriptionChange()
+            if ((schedule || lastSubscriptionAutoFailed) && nodes.isNotEmpty()) requestScheduledRound(400)
+        }
+    }
+
+    /**
+     * 自动更新拿到新节点后应用：未连接只换列表；已连接优先热重载内核保持隧道不断，
+     * 热重载失败才退回停止连接并提示用户重连。
+     */
+    private fun applyAutoSubscriptionReplacement(next: List<SubscriptionEntry>) {
+        val wasConnected = connected
+        val previousSelected = selected
+        val previousPinned = prefs.pinnedNode
+        installSubscriptions(next)
+        val keepSelected = previousSelected?.takeIf { name -> nodes.any { it.name == name } }
+        if (!wasConnected) {
+            selected = keepSelected
+            if (keepSelected == null) {
+                prefs.selectedNode = ""
+                prefs.pinnedNode = false
+            } else {
+                prefs.selectedNode = keepSelected
+            }
+            stopTestCoreWhenIdle()
+            log(
+                "订阅已自动更新（未连接）: " + nodes.size + " 个节点" +
+                    (if (keepSelected != null) "，保留线路 " + keepSelected else ""),
+            )
+            return
+        }
+        val fallback = bestNode() ?: nodes.firstOrNull()?.name
+        val newSelected = keepSelected ?: fallback
+        val config = try {
+            MihomoConfig.build(
+                nodes,
+                0,
+                MihomoManager.secret(),
+                ruleMode = activeScope == "rule",
+                customRules = customRulesList(),
+                ports = MihomoManager.activePorts(),
+            )
+        } catch (error: Exception) {
+            log("自动更新订阅后生成配置失败: " + (error.message ?: error.toString()), "warn")
+            null
+        }
+        if (config != null && MihomoManager.reloadConfig(config)) {
+            selected = newSelected
+            prefs.selectedNode = newSelected ?: ""
+            if (previousPinned && keepSelected == null) prefs.pinnedNode = false
+            switchGuard.reset()
+            selectionRound.incrementAndGet()
+            cancelQuickConfirm()
+            lastSwitchHold = null
+            if (newSelected != null) {
+                runCatching { MihomoManager.select("GAME", newSelected) }
+                    .onFailure { log("自动更新订阅后选线失败: " + (it.message ?: it.toString()), "error") }
+            }
+            syncNotificationNode()
+            log("订阅已自动更新，连接保持: " + nodes.size + " 个节点，当前线路 " + (newSelected ?: "自动选择"))
+            return
+        }
+        // 热重载失败：退回整条断开，提示用户重连，避免界面与内核配置错位。
+        selected = null
+        prefs.selectedNode = ""
+        prefs.pinnedNode = false
+        stopCurrentSession()
+        lastError = "订阅已自动更新，请重新连接"
+        log("订阅已自动更新，但热重载失败，当前连接已断开，请重新连接", "warn")
     }
 
     /**
@@ -844,16 +1085,19 @@ object AppController {
         }
         if (quiet && (connecting || restarting || recovering)) return statusJson()
         // 静默轮与手动轮不能同时跑：两套线程池会互相覆盖延迟与进度，还各自选一次线。
+        // 订阅变更期间（busy=subscription）也不许开新测速：否则会对着旧节点白测一轮。
         val started = synchronized(testStartLock) {
-            if (testing) {
+            if (testing || busy == "subscription") {
                 false
             } else {
                 testing = true
+                if (!quiet) setBusy("test")
                 true
             }
         }
         if (!started) {
             if (quiet) return statusJson()
+            if (busy == "subscription") throw IllegalStateException("订阅正在更新，请稍后")
             throw IllegalStateException("测速正在进行，请稍后")
         }
         // 在拉起测试内核之前记下轮次：连接一旦开始就会把代号 +1，这一轮必须立刻作废。
@@ -861,7 +1105,6 @@ object AppController {
         // 新一轮测速开始：上一轮挂起的快速确认由这几拍探测取代。
         cancelQuickConfirm()
         selectionRound.incrementAndGet()
-        if (!quiet) setBusy("test")
         lastError = null
         val startedAt = System.currentTimeMillis()
         // names 为空表示全表测速（手动点「测速」）；后台轮传的是这一批的候选。
@@ -1332,6 +1575,7 @@ object AppController {
     fun onAppForeground() {
         appVisible = true
         startAutoLoop()
+        startSubscriptionUpdateLoop()
         // 回到前台先补一次测速，避免看到上次退出时的旧延迟。
         // 连接/切节点正在进行时不要插进来：那会把内核配置抢成两份，测出来的延迟对不上线路。
         requestScheduledRound(600)
@@ -1993,6 +2237,14 @@ object AppController {
     fun updateSettings(body: JSONObject): JSONObject {
         val previousRules = prefs.customRules
         if (body.has("autoSelect")) prefs.autoSelect = body.optBoolean("autoSelect", prefs.autoSelect)
+        if (body.has("autoUpdateSubscription")) {
+            prefs.autoUpdateSubscription = body.optBoolean("autoUpdateSubscription", prefs.autoUpdateSubscription)
+            log("自动更新订阅: " + if (prefs.autoUpdateSubscription) "已开启" else "已关闭")
+        }
+        if (body.has("subscriptionUpdateInterval")) {
+            prefs.subscriptionUpdateInterval = body.optInt("subscriptionUpdateInterval", prefs.subscriptionUpdateInterval)
+            log("订阅自动更新间隔: " + prefs.subscriptionUpdateInterval + " 分钟")
+        }
         if (body.has("subscriptionUrl")) prefs.subscriptionUrl = body.optString("subscriptionUrl", prefs.subscriptionUrl)
         if (body.has("githubToken")) prefs.githubToken = body.optString("githubToken", prefs.githubToken)
         if (body.has("testUrl")) prefs.testUrl = body.optString("testUrl", prefs.testUrl)

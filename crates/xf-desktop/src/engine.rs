@@ -158,6 +158,8 @@ pub struct SharedStatus {
     /// 用户刚点了建连、连接任务还没拿到引擎锁：预热/后台测速据此让路，
     /// 别在用户点击后又起一轮临时内核把人堵在等待接口就绪上。
     connect_pending: AtomicBool,
+    /// 订阅正在下载/落盘：期间不让新的测速轮次起来，免得旧节点刚被换掉又开测。
+    reload_pending: AtomicBool,
 }
 
 impl SharedStatus {
@@ -204,6 +206,20 @@ impl SharedStatus {
     /// 新一轮连接/测速开始前清掉取消标记。
     pub fn clear_cancel(&self) {
         self.cancel.store(false, Ordering::SeqCst);
+    }
+
+    /// 订阅变更开始：先打断当前测速，并拦住期间新起的测速轮次。
+    pub fn begin_reload(&self) {
+        self.reload_pending.store(true, Ordering::SeqCst);
+        self.cancel.store(true, Ordering::SeqCst);
+    }
+
+    pub fn end_reload(&self) {
+        self.reload_pending.store(false, Ordering::SeqCst);
+    }
+
+    pub fn reload_pending(&self) -> bool {
+        self.reload_pending.load(Ordering::SeqCst)
     }
 
     /// 用户点了建连：让正在跑的预热测速立刻让路，直到连接任务收尾。
@@ -1241,6 +1257,11 @@ impl Engine {
     }
 
     /// 实际在用的本地代理端口（内核因端口被占换过端口时，和设置里的值不同）。
+    /// 是否有一轮测速正在推进（诊断/自检用）。
+    pub fn test_in_progress(&self) -> bool {
+        self.round.is_some()
+    }
+
     pub fn active_port(&self) -> u16 {
         if self.active_mixed_port > 0 {
             self.active_mixed_port
@@ -1265,6 +1286,9 @@ impl Engine {
         self.round = None;
         self.shared.end_test();
         self.stop_temp_core().await;
+        // 节点已经换成新的一份：放开测速拦截，下面按新节点重新测。
+        self.shared.end_reload();
+        self.shared.clear_cancel();
         if let Some(selected) = self.selected.clone() {
             if !self.nodes.iter().any(|node| node.name == selected) {
                 self.selected = None;
@@ -1313,6 +1337,24 @@ impl Engine {
         }
     }
 
+    /// 订阅变更失败/无需重载时的收尾：放开测速拦截，并把被打断的测速补回来。
+    pub async fn cancel_reload(&mut self) {
+        self.shared.end_reload();
+        self.shared.clear_cancel();
+        if self.round.is_none() && !self.nodes.is_empty() && !self.shared.connect_pending() {
+            let intent = if self.connected && self.settings.auto_select {
+                TestIntent::Refresh
+            } else {
+                TestIntent::MeasureOnly
+            };
+            if let Err(error) = self.start_test(intent).await {
+                if !error.contains("取消") && !error.contains("正在更新") {
+                    self.push_log("warn", &format!("恢复测速未能开始: {error}"));
+                }
+            }
+        }
+    }
+
     /// 并发测一整轮速（命令行/诊断用）：起轮后一直推进到结束，返回测通了多少个节点。
     ///
     /// 界面不走这条：`start_test` 起一轮就返回，由常驻循环一拍测一批推进——
@@ -1331,6 +1373,9 @@ impl Engine {
     pub async fn start_test(&mut self, intent: TestIntent) -> Result<(), String> {
         if self.nodes.is_empty() {
             return Err("还没有节点，先导入订阅".to_string());
+        }
+        if self.shared.reload_pending() {
+            return Err("订阅正在更新，请稍后".to_string());
         }
         if let Some(round) = self.round.as_mut() {
             // 后台/预热测速还在跑时用户点了「自动选择」：把这一轮改成 AutoPick，
@@ -2187,6 +2232,10 @@ impl Engine {
             self.step_test_round().await;
         }
         let testing = self.round.is_some();
+        // 订阅正在更新：旧轮次已被取消，这期间不要叠加轻量探测或新的全量测速。
+        if self.shared.reload_pending() {
+            return "reload";
+        }
         if !self.connected {
             self.shared.clear_traffic();
             // 断开后系统代理还原失败：按节奏重试，别让用户一直被指向死端口。
@@ -2903,6 +2952,31 @@ mod tests {
         assert!(result.is_err());
         assert!(engine.target.is_rule(), "失败后仍应保留规则代理目标");
         assert!(!engine.connected);
+    }
+
+    /// 订阅更新期间不许新开测速；节点重载后要放开拦截。
+    #[tokio::test]
+    async fn reload_pending_blocks_new_tests_until_nodes_are_reloaded() {
+        let mut engine = engine_with_nodes(&["香港 01"]);
+        engine.shared.begin_reload();
+        let blocked = engine
+            .start_test(TestIntent::MeasureOnly)
+            .await
+            .expect_err("订阅更新期间不应起测速");
+        assert!(blocked.contains("订阅正在更新"), "{blocked}");
+        assert_eq!(engine.tick(now_ms()).await, "reload");
+        engine.reload_nodes().await;
+        assert!(!engine.shared.reload_pending(), "节点重载后应放开拦截");
+        // 这个测试数据目录没有内核，所以这里只会报内核缺失；重点是不能还报「订阅正在更新」。
+        let after = engine.start_test(TestIntent::MeasureOnly).await;
+        assert!(
+            after
+                .as_ref()
+                .err()
+                .map(|error| !error.contains("订阅正在更新"))
+                .unwrap_or(true),
+            "{after:?}"
+        );
     }
 
     /// 建临时数据目录，塞进几个节点，得到一个可以直接断言选路结果的引擎。

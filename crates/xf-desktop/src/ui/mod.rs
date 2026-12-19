@@ -166,6 +166,9 @@ pub struct XfApp {
     pub sub_rename_id: Option<u32>,
     pub sub_rename_input: String,
     sub_busy_prev: bool,
+    /// 订阅自动更新设置（界面即时反映，落盘由引擎负责）。
+    pub auto_update_subscription: bool,
+    pub subscription_update_interval: u64,
 
     pub port_input: String,
     pub tun_mode: bool,
@@ -237,6 +240,8 @@ impl XfApp {
             sub_rename_id: None,
             sub_rename_input: String::new(),
             sub_busy_prev: false,
+            auto_update_subscription: settings.auto_update_subscription,
+            subscription_update_interval: settings.subscription_update_interval_minutes(),
             log_source: LogSource::App,
             log_only_errors: false,
             update_state: UpdateState::Idle,
@@ -257,6 +262,7 @@ impl XfApp {
 
         app.spawn_tick_loop();
         app.spawn_startup_test();
+        app.spawn_auto_subscription_update();
         app.reload_subs();
         app
     }
@@ -326,6 +332,135 @@ impl XfApp {
                 if !error.contains("取消") {
                     guard.push_log("warn", &format!("启动测速未能开始: {error}"));
                 }
+            }
+        });
+    }
+
+    /// 定时检查订阅是否到期并自动刷新：节点没变就只更新流量/到期信息，
+    /// 不打断当前连接；节点变了才按刷新流程重载并重测。
+    fn spawn_auto_subscription_update(&self) {
+        let engine = self.engine.clone();
+        let shared = self.shared.clone();
+        let store = self.store.clone();
+        let sub_busy = self.sub_busy.clone();
+        self.runtime.spawn(async move {
+            let mut retry_at: i64 = 0;
+            // 启动后稍等一会儿再检查：先让启动预热测速把窗口画出来。
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            loop {
+                let settings = store.load_settings();
+                if !settings.auto_update_subscription {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    continue;
+                }
+                let now = now_ms();
+                if now < retry_at {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    continue;
+                }
+                let interval = settings.subscription_update_interval_minutes();
+                let due = store.load_subscriptions().into_iter().any(|entry| {
+                    !entry.url.trim().is_empty()
+                        && xf_core::subscription::update_due(&entry.imported_at, now, interval)
+                });
+                if !due {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    continue;
+                }
+                if sub_busy
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_err()
+                {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    continue;
+                }
+                // 自动更新也走同一套互斥：先让正在跑的测速收手，期间不放新的测速进来。
+                shared.begin_reload();
+                let outcomes = crate::subscriptions::refresh_due(&store, now, interval).await;
+                let mut updated = 0usize;
+                let mut unchanged = 0usize;
+                let mut changed = false;
+                let mut failed: Vec<String> = Vec::new();
+                for outcome in outcomes {
+                    match outcome.result {
+                        Ok(report) => {
+                            updated += 1;
+                            if report.nodes_changed {
+                                changed = true;
+                            } else {
+                                unchanged += 1;
+                            }
+                        }
+                        Err(error) => failed.push(format!("{}（{}）", outcome.name, error)),
+                    }
+                }
+                {
+                    let mut guard = engine.lock().await;
+                    if changed {
+                        guard.reload_nodes().await;
+                        let summary = format!(
+                            "自动更新订阅: {} 条已更新{}",
+                            updated,
+                            if failed.is_empty() {
+                                String::new()
+                            } else {
+                                format!("，{} 条失败: {}", failed.len(), failed.join("、"))
+                            }
+                        );
+                        guard.push_log(if failed.is_empty() { "info" } else { "warn" }, &summary);
+                        notify_status(summary, !failed.is_empty());
+                    } else {
+                        guard.cancel_reload().await;
+                        if updated > 0 {
+                            let summary = format!(
+                                "自动更新订阅: {} 条已检查，节点未变化（其中 {} 条仅更新流量信息）",
+                                updated, unchanged
+                            );
+                            guard.push_log("info", &summary);
+                            notify_status(summary, false);
+                        }
+                        if !failed.is_empty() {
+                            let summary = format!("自动更新订阅失败: {}", failed.join("、"));
+                            guard.push_log("warn", &summary);
+                            notify_status(summary, true);
+                        }
+                    }
+                }
+                if !failed.is_empty() {
+                    // 失败的订阅 5 分钟后再试，别每半分钟就打一次接口。
+                    retry_at = now + 5 * 60_000;
+                } else {
+                    retry_at = 0;
+                }
+                sub_busy.store(false, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        });
+    }
+
+    /// 修改自动更新订阅设置：立即落盘，自动更新任务下一拍按新设置执行。
+    pub fn set_auto_subscription_update(&mut self, enabled: bool, interval_minutes: u64) {
+        let interval = interval_minutes.clamp(
+            xf_core::settings::MIN_SUBSCRIPTION_UPDATE_INTERVAL,
+            xf_core::settings::MAX_SUBSCRIPTION_UPDATE_INTERVAL,
+        );
+        self.auto_update_subscription = enabled;
+        self.subscription_update_interval = interval;
+        let engine = self.engine.clone();
+        self.runtime.spawn(async move {
+            let mut guard = engine.lock().await;
+            guard.settings.auto_update_subscription = enabled;
+            guard.settings.subscription_update_interval = interval;
+            match guard.store.save_settings(&guard.settings) {
+                Ok(()) => guard.push_log(
+                    "info",
+                    &format!(
+                        "自动更新订阅: {}，间隔 {}",
+                        if enabled { "已开启" } else { "已关闭" },
+                        interval_label(interval)
+                    ),
+                ),
+                Err(error) => notify_call(format!("保存订阅自动更新设置失败: {error}"), true),
             }
         });
     }
@@ -457,6 +592,10 @@ impl XfApp {
         if self.busy() {
             return;
         }
+        if self.shared.reload_pending() {
+            self.toast("订阅正在更新，请稍后再测速", true);
+            return;
+        }
         // 手动测速是新的操作：清掉上一次断开时留下的取消标记。
         self.shared.clear_cancel();
         let engine = self.engine.clone();
@@ -526,17 +665,24 @@ impl XfApp {
     }
 
     pub fn import_subscription(&mut self) {
-        if self.sub_busy.load(Ordering::SeqCst) {
+        if self
+            .sub_busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
             return;
         }
         let url = self.sub_url.trim().to_string();
         if url.is_empty() {
+            self.sub_busy.store(false, Ordering::SeqCst);
             self.sub_message = Some(("请先填写订阅链接".to_string(), true));
             return;
         }
-        self.sub_busy.store(true, Ordering::SeqCst);
         self.sub_message = Some(("正在导入…".to_string(), false));
+        // 先打断正在跑的测速：否则它会继续探测旧节点、占着引擎锁，刷新得排队等一整批。
+        self.shared.begin_reload();
         let engine = self.engine.clone();
+        let shared = self.shared.clone();
         let busy = self.sub_busy.clone();
         let store = self.store.clone();
         self.runtime.spawn(async move {
@@ -561,10 +707,14 @@ impl XfApp {
                     None
                 }
                 Err(error) => {
+                    let mut guard = engine.lock().await;
+                    guard.push_log("error", &format!("导入失败: {error}"));
+                    guard.cancel_reload().await;
                     notify_status(format!("导入失败: {error}"), true);
                     Some(error)
                 }
             };
+            shared.end_reload();
             busy.store(false, Ordering::SeqCst);
             if let Some(error) = outcome {
                 notify_call(format!("导入失败: {error}"), true);
@@ -573,12 +723,18 @@ impl XfApp {
     }
 
     pub fn refresh_subscription(&mut self, id: u32) {
-        if self.sub_busy.load(Ordering::SeqCst) {
+        if self
+            .sub_busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
             return;
         }
-        self.sub_busy.store(true, Ordering::SeqCst);
         self.sub_message = Some(("正在刷新…".to_string(), false));
+        // 刷新与测速不能抢同一套内核配置：先取消当前测速轮次，下完新订阅再按新节点重测。
+        self.shared.begin_reload();
         let engine = self.engine.clone();
+        let shared = self.shared.clone();
         let busy = self.sub_busy.clone();
         let store = self.store.clone();
         self.runtime.spawn(async move {
@@ -592,10 +748,14 @@ impl XfApp {
                     notify_status(text, false);
                 }
                 Err(error) => {
+                    let mut guard = engine.lock().await;
+                    guard.push_log("error", &format!("刷新失败: {error}"));
+                    guard.cancel_reload().await;
                     notify_status(format!("刷新失败: {error}"), true);
                     notify_call(format!("刷新失败: {error}"), true);
                 }
             }
+            shared.end_reload();
             busy.store(false, Ordering::SeqCst);
         });
     }
@@ -621,13 +781,18 @@ impl XfApp {
     }
 
     pub fn remove_subscription(&mut self, id: u32, name: String) {
-        if self.sub_busy.load(Ordering::SeqCst) {
-            return;
-        }
         // 删除也要占住 sub_busy：否则删完列表不重读（看着像没删掉），
         // 再点一次就会报"这条订阅已经不在了"。
-        self.sub_busy.store(true, Ordering::SeqCst);
+        if self
+            .sub_busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        self.shared.begin_reload();
         let engine = self.engine.clone();
+        let shared = self.shared.clone();
         let busy = self.sub_busy.clone();
         let store = self.store.clone();
         self.runtime.spawn(async move {
@@ -641,10 +806,14 @@ impl XfApp {
                     notify_status(text, false);
                 }
                 Err(error) => {
+                    let mut guard = engine.lock().await;
+                    guard.push_log("error", &format!("删除失败: {error}"));
+                    guard.cancel_reload().await;
                     notify_status(format!("删除失败: {error}"), true);
                     notify_call(format!("删除失败: {error}"), true);
                 }
             }
+            shared.end_reload();
             busy.store(false, Ordering::SeqCst);
         });
     }
@@ -1330,6 +1499,15 @@ impl XfApp {
             }
         });
         ui.add_space(16.0);
+    }
+}
+
+/// 自动更新间隔的短标签：界面上统一显示成小时/分钟。
+pub fn interval_label(minutes: u64) -> String {
+    if minutes >= 60 && minutes % 60 == 0 {
+        format!("{} 小时", minutes / 60)
+    } else {
+        format!("{minutes} 分钟")
     }
 }
 

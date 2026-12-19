@@ -1,6 +1,7 @@
 package com.xiaofengxfc.xfaccelerator.ui
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -25,6 +26,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.xiaofengxfc.xfaccelerator.BuildConfig
@@ -130,6 +132,15 @@ fun SettingsScreen(state: XfUiState) {
                                         color = TextMuted,
                                     )
                                 }
+                                val updated = formatSubscriptionUpdateTime(sub.importedAt)
+                                if (updated.isNotEmpty()) {
+                                    Spacer(Modifier.height(2.dp))
+                                    Text(
+                                        "上次更新 $updated",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = TextFaint,
+                                    )
+                                }
                                 if (editingSubscriptionId == sub.id) {
                                     Spacer(Modifier.height(10.dp))
                                     XfTextField(
@@ -194,6 +205,47 @@ fun SettingsScreen(state: XfUiState) {
                         }
                     }
                 }
+            }
+        }
+
+        // ---------------------------------------------------------- 自动更新订阅
+        item {
+            SectionCard {
+                val enabled = snapshot?.autoUpdateSubscription ?: true
+                val interval = snapshot?.subscriptionUpdateInterval ?: 1440
+                SettingSwitchRow(
+                    title = "自动更新订阅",
+                    hint = if (enabled) {
+                        "每 ${formatSubscriptionInterval(interval)}自动检查并刷新；节点未变化时保持当前连接"
+                    } else {
+                        "已关闭：只在手动点「刷新」时更新订阅"
+                    },
+                    checked = enabled,
+                    onCheckedChange = { state.setSubscriptionAutoUpdate(it) },
+                )
+                Spacer(Modifier.height(12.dp))
+                Hint("更新间隔")
+                Spacer(Modifier.height(8.dp))
+                val options = listOf(
+                    30 to "30 分钟",
+                    60 to "1 小时",
+                    360 to "6 小时",
+                    720 to "12 小时",
+                    1440 to "24 小时",
+                )
+                val rows = options.chunked(3)
+                rows.forEachIndexed { index, row ->
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        row.forEach { (minutes, label) ->
+                            IntervalChip(label, interval == minutes) {
+                                state.setSubscriptionUpdateInterval(minutes)
+                            }
+                        }
+                    }
+                    if (index < rows.lastIndex) Spacer(Modifier.height(8.dp))
+                }
+                Spacer(Modifier.height(8.dp))
+                Hint("到点且订阅已到期时自动刷新；正在测速会先停掉当前测速，下完新节点再重新测速。")
             }
         }
 
@@ -283,6 +335,27 @@ fun SettingsScreen(state: XfUiState) {
                 }
             }
         }
+    }
+}
+
+private fun formatSubscriptionInterval(minutes: Int): String =
+    if (minutes >= 60 && minutes % 60 == 0) "${minutes / 60} 小时" else "$minutes 分钟"
+
+@Composable
+private fun IntervalChip(text: String, active: Boolean, onClick: () -> Unit) {
+    Surface(
+        modifier = Modifier.clickable(onClick = onClick),
+        color = if (active) PrimarySoft else Surface,
+        shape = RoundedCornerShape(10.dp),
+        border = BorderStroke(1.dp, if (active) Primary else Border),
+    ) {
+        Text(
+            text,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            style = MaterialTheme.typography.labelMedium,
+            color = if (active) PrimaryDark else TextMuted,
+            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+        )
     }
 }
 

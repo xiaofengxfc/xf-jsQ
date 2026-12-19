@@ -1,7 +1,10 @@
 //! settings.json 兼容性：这里锁住的是 0.7.5 的真实文件格式，
 //! 改动这些断言之前先确认新版不需要再读老文件。
 
-use xf_core::settings::{normalize_test_url, Settings, DEFAULT_TEST_URL, DEFAULT_TUN_MTU};
+use xf_core::settings::{
+    normalize_test_url, Settings, DEFAULT_SUBSCRIPTION_UPDATE_INTERVAL, DEFAULT_TEST_URL,
+    DEFAULT_TUN_MTU, MAX_SUBSCRIPTION_UPDATE_INTERVAL, MIN_SUBSCRIPTION_UPDATE_INTERVAL,
+};
 
 /// 取自 0.7.5 实际写出的文件，只把订阅地址换成了示例域名。
 ///
@@ -187,6 +190,43 @@ fn removed_full_test_interval_setting_is_ignored_and_dropped() {
         .as_object()
         .expect("对象")
         .contains_key("fullTestInterval"));
+}
+
+#[test]
+fn auto_subscription_update_defaults_and_round_trip() {
+    let defaults = Settings::parse(LEGACY_SETTINGS);
+    assert!(defaults.auto_update_subscription);
+    assert_eq!(
+        defaults.subscription_update_interval,
+        DEFAULT_SUBSCRIPTION_UPDATE_INTERVAL
+    );
+    // 老文件回写后带上新字段，读回来保持一致。
+    let custom =
+        Settings::parse(r#"{"autoUpdateSubscription": false, "subscriptionUpdateInterval": 60}"#);
+    assert!(!custom.auto_update_subscription);
+    assert_eq!(custom.subscription_update_interval_minutes(), 60);
+    let rewritten = Settings::parse(&custom.to_json_pretty());
+    assert!(!rewritten.auto_update_subscription);
+    assert_eq!(rewritten.subscription_update_interval, 60);
+}
+
+#[test]
+fn subscription_update_interval_is_clamped() {
+    // 0 / 负数按迁移规则回落默认值，其余越界值夹到上下限。
+    assert_eq!(
+        Settings::parse(r#"{"subscriptionUpdateInterval": 0}"#).subscription_update_interval,
+        DEFAULT_SUBSCRIPTION_UPDATE_INTERVAL
+    );
+    assert_eq!(
+        Settings::parse(r#"{"subscriptionUpdateInterval": 1}"#)
+            .subscription_update_interval_minutes(),
+        MIN_SUBSCRIPTION_UPDATE_INTERVAL
+    );
+    assert_eq!(
+        Settings::parse(r#"{"subscriptionUpdateInterval": 999999}"#)
+            .subscription_update_interval_minutes(),
+        MAX_SUBSCRIPTION_UPDATE_INTERVAL
+    );
 }
 
 #[test]

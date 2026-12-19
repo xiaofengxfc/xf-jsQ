@@ -3,7 +3,9 @@
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use xf_core::protocols::Origin;
-use xf_core::subscription::{looks_like_clash_yaml, parse_subscription, SubscriptionFormat};
+use xf_core::subscription::{
+    looks_like_clash_yaml, parse_subscription, update_due, SubscriptionFormat,
+};
 
 const NOW_MS: i64 = 1_766_000_000_123;
 
@@ -144,6 +146,26 @@ fn empty_or_unusable_content_is_an_error() {
         error.message
     );
     assert!(error.message.contains("不支持的协议"), "{}", error.message);
+}
+
+#[test]
+fn auto_update_due_follows_import_time_and_interval() {
+    let imported = "2025-12-17T19:33:20.123Z";
+    let hour = 60;
+    // 刚导入不到一小时：不刷新。
+    assert!(!update_due(imported, NOW_MS + 30 * 60_000, hour));
+    // 满一小时：到期。
+    assert!(update_due(imported, NOW_MS + 60 * 60_000, hour));
+    // 超过一天：肯定到期。
+    assert!(update_due(imported, NOW_MS + 25 * 60 * 60_000, 24 * hour));
+    // 缺失/损坏的时间按到期处理，旧数据至少会被自动刷新一次。
+    assert!(update_due("", NOW_MS, hour));
+    assert!(update_due("not a date", NOW_MS, hour));
+    // 时间在未来（时钟回拨）不算到期，避免刚导入就被反复刷新。
+    assert!(!update_due(imported, NOW_MS - 60_000, hour));
+    // 间隔低于下限时按 5 分钟算。
+    assert!(!update_due(imported, NOW_MS + 60_000, 0));
+    assert!(update_due(imported, NOW_MS + 5 * 60_000, 0));
 }
 
 #[test]

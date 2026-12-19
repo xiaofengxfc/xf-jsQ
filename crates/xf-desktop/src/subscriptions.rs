@@ -15,6 +15,38 @@ pub struct ImportReport {
     /// 是同一链接重新导入（覆盖），而不是新增。
     pub replaced: bool,
     pub errors: Vec<SubscriptionError>,
+    /// 节点集合有没有变化：自动更新时只变了流量/到期信息就不用重连与重测。
+    pub nodes_changed: bool,
+}
+
+/// 一次自动更新里单条订阅的结果：失败只影响这一条，不拖住其它订阅。
+pub struct RefreshOutcome {
+    pub name: String,
+    pub result: Result<ImportReport, String>,
+}
+
+/// 刷新到期的订阅（自动更新用）：逐条下载、落盘，返回每条的结果。
+pub async fn refresh_due(
+    store: &DataStore,
+    now_ms: i64,
+    interval_minutes: u64,
+) -> Vec<RefreshOutcome> {
+    let entries = store.load_subscriptions();
+    let mut outcomes = Vec::new();
+    for entry in entries {
+        if entry.url.trim().is_empty() {
+            continue;
+        }
+        if !xf_core::subscription::update_due(&entry.imported_at, now_ms, interval_minutes) {
+            continue;
+        }
+        let result = refresh(store, entry.id).await;
+        outcomes.push(RefreshOutcome {
+            name: entry.name,
+            result,
+        });
+    }
+    outcomes
 }
 
 /// 按链接导入：链接已存在时覆盖那一份，节点跟着换新。
@@ -89,9 +121,9 @@ fn persist(
         .iter()
         .find(|entry| entry.url == url)
         .map(|entry| entry.id);
-    let existing_name = entries
-        .iter()
-        .find(|entry| entry.url == url)
+    let existing_entry = entries.iter().find(|entry| entry.url == url).cloned();
+    let existing_name = existing_entry
+        .as_ref()
         .map(|entry| entry.name.clone())
         .filter(|name| !name.trim().is_empty());
     let id = existing.unwrap_or_else(|| {
@@ -102,6 +134,10 @@ fn persist(
             .unwrap_or(0)
             .saturating_add(1)
     });
+    let nodes_changed = match existing_entry.as_ref() {
+        Some(previous) => !same_nodes(&previous.nodes, &subscription.nodes),
+        None => true,
+    };
     let entry = SubscriptionEntry {
         id,
         url: url.to_string(),
@@ -122,7 +158,24 @@ fn persist(
         entry,
         replaced: existing.is_some(),
         errors: subscription.errors,
+        nodes_changed,
     })
+}
+
+/// 节点集合是否完全一致：名称、协议、地址、端口与代理参数都比。
+/// 只用来决定自动更新要不要重载节点；节点没变就不该打断正在跑的连接和测速。
+fn same_nodes(
+    before: &[xf_core::protocols::ProxyNode],
+    after: &[xf_core::protocols::ProxyNode],
+) -> bool {
+    before.len() == after.len()
+        && before.iter().zip(after).all(|(left, right)| {
+            left.name == right.name
+                && left.kind == right.kind
+                && left.server == right.server
+                && left.port == right.port
+                && left.proxy == right.proxy
+        })
 }
 
 /// 订阅名默认取域名：比「订阅 3」有意义，用户在列表里一眼能认出来源。
@@ -135,5 +188,32 @@ fn host_name(url: &str) -> String {
         "订阅".to_string()
     } else {
         host.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_nodes;
+    use xf_core::subscription::parse_subscription;
+
+    fn nodes(text: &str) -> Vec<xf_core::protocols::ProxyNode> {
+        parse_subscription(text, "", 1_766_000_000_000)
+            .expect("应解析成功")
+            .nodes
+    }
+
+    #[test]
+    fn identical_subscriptions_compare_equal() {
+        let yaml = "proxies:\n  - name: A\n    type: trojan\n    server: 1.1.1.1\n    port: 443\n    password: p\n";
+        assert!(same_nodes(&nodes(yaml), &nodes(yaml)));
+    }
+
+    #[test]
+    fn renamed_or_changed_nodes_are_detected() {
+        let before = "proxies:\n  - name: A\n    type: trojan\n    server: 1.1.1.1\n    port: 443\n    password: p\n";
+        let renamed = "proxies:\n  - name: B\n    type: trojan\n    server: 1.1.1.1\n    port: 443\n    password: p\n";
+        let moved = "proxies:\n  - name: A\n    type: trojan\n    server: 1.1.1.2\n    port: 443\n    password: p\n";
+        assert!(!same_nodes(&nodes(before), &nodes(renamed)));
+        assert!(!same_nodes(&nodes(before), &nodes(moved)));
     }
 }

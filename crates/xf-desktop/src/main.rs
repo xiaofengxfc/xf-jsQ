@@ -41,6 +41,8 @@ struct Options {
     check_update: bool,
     install_update: Option<String>,
     parse_subscription: Option<String>,
+    verify_refresh: bool,
+    auto_update_subscriptions: bool,
     bench: bool,
     capture: Option<PathBuf>,
     /// 由「以管理员重启」拉起的实例：启动时要等上一个实例放开单实例锁。
@@ -62,6 +64,8 @@ fn parse_args() -> Options {
         check_update: false,
         install_update: None,
         parse_subscription: None,
+        verify_refresh: false,
+        auto_update_subscriptions: false,
         bench: false,
         capture: None,
         elevated: false,
@@ -130,6 +134,14 @@ fn parse_args() -> Options {
                 if let Some(value) = args.next() {
                     options.parse_subscription = Some(value);
                 }
+            }
+            "--verify-refresh" => {
+                options.verify_refresh = true;
+                options.headless = true;
+            }
+            "--auto-update-subscriptions" => {
+                options.auto_update_subscriptions = true;
+                options.headless = true;
             }
             "--bench" => {
                 options.bench = true;
@@ -204,6 +216,8 @@ async fn main() {
              \n  --select <节点名> 连上后切换到指定节点\n\
              \n  --set-port <端口> 改本地代理端口并重新建连\n\
              \n  --no-measure     连上后不测速\n\
+             \n  --verify-refresh 自检：测速进行中刷新订阅，确认不会互相卡死\n\
+             \n  --auto-update-subscriptions 自检：按当前设置执行一次到期订阅自动更新\n\
              \n  --capture <目录>  界面自检：把五个页面各截一张图后退出（开发用）\n\
              \n  --help, -h       显示本帮助",
             env!("CARGO_PKG_VERSION")
@@ -495,6 +509,95 @@ async fn run_headless(options: Options) {
         std::process::exit(1);
     }
     println!("已连接，代理端口可用");
+
+    if options.verify_refresh {
+        let store = engine.store.clone();
+        let target = store.load_subscriptions().into_iter().next();
+        let Some(entry) = target else {
+            eprintln!("刷新测速冲突自检: 失败（没有订阅）");
+            let _ = engine.disconnect().await;
+            std::process::exit(1);
+        };
+        // 先起一轮测速（不推进，留待常驻循环），再模拟界面点刷新：开始刷新前要先作废当前测速。
+        let started = engine.start_test(engine::TestIntent::MeasureOnly).await;
+        let shared = engine.shared.clone();
+        shared.begin_reload();
+        let refreshed = subscriptions::refresh(&store, entry.id).await;
+        match refreshed {
+            Ok(report) => {
+                engine.reload_nodes().await;
+                let expected = engine.store.load_nodes().len();
+                let ok = started.is_ok()
+                    && engine.test_in_progress()
+                    && expected > 0
+                    && engine.nodes.len() == expected
+                    && !report.entry.nodes.is_empty();
+                println!(
+                    "刷新测速冲突自检: {}（开始测速={}，刷新后节点={}，新一轮测速={}）",
+                    if ok { "通过" } else { "失败" },
+                    if started.is_ok() { "是" } else { "否" },
+                    engine.nodes.len(),
+                    if engine.test_in_progress() {
+                        "已启动"
+                    } else {
+                        "未启动"
+                    }
+                );
+                if !ok {
+                    let _ = engine.disconnect().await;
+                    std::process::exit(1);
+                }
+            }
+            Err(error) => {
+                engine.cancel_reload().await;
+                eprintln!("刷新测速冲突自检: 失败（刷新失败: {error}）");
+                let _ = engine.disconnect().await;
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if options.auto_update_subscriptions {
+        let store = engine.store.clone();
+        let settings = store.load_settings();
+        let interval = settings.subscription_update_interval_minutes();
+        let outcomes = subscriptions::refresh_due(&store, engine::now_ms(), interval).await;
+        if outcomes.is_empty() {
+            println!("自动更新订阅自检: 没有到期的订阅");
+        } else {
+            let mut updated = 0usize;
+            let mut changed = false;
+            let mut failed = 0usize;
+            for outcome in &outcomes {
+                match &outcome.result {
+                    Ok(report) => {
+                        updated += 1;
+                        if report.nodes_changed {
+                            changed = true;
+                        }
+                    }
+                    Err(error) => {
+                        failed += 1;
+                        eprintln!("自动更新订阅失败: {}（{error}）", outcome.name);
+                    }
+                }
+            }
+            if changed {
+                engine.reload_nodes().await;
+            }
+            println!(
+                "自动更新订阅自检: 到期 {} 条，成功 {} 条，节点变化 {}，失败 {} 条",
+                outcomes.len(),
+                updated,
+                if changed { "是" } else { "否" },
+                failed
+            );
+            if failed > 0 {
+                let _ = engine.disconnect().await;
+                std::process::exit(1);
+            }
+        }
+    }
 
     if options.measure {
         match engine.measure_all().await {

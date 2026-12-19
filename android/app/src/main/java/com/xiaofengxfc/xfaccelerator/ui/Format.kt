@@ -1,5 +1,6 @@
 package com.xiaofengxfc.xfaccelerator.ui
 
+import com.xiaofengxfc.xfaccelerator.parseSubscriptionImportedAt
 import java.util.Locale
 
 /// 00:12:34 形式的已加速时长。
@@ -60,6 +61,13 @@ fun networkLabel(type: String): String = when (type.lowercase()) {
     "none", "offline" -> "离线"
     "unknown", "" -> "未知网络"
     else -> type
+}
+
+/// 订阅导入/刷新时间（UTC ISO）显示成本地月-日 时:分；解析不了就不显示。
+fun formatSubscriptionUpdateTime(text: String): String {
+    val ms = parseSubscriptionImportedAt(text) ?: return ""
+    val format = java.text.SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
+    return format.format(java.util.Date(ms))
 }
 
 /// 订阅名：旧数据没有 name 字段时用域名代替「订阅 1」。

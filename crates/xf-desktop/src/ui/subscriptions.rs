@@ -1,6 +1,6 @@
 //! 订阅页：导入、刷新、删除。
 
-use super::{truncate, XfApp};
+use super::{interval_label, truncate, XfApp};
 use crate::theme::*;
 use eframe::egui;
 use egui::{Color32, RichText};
@@ -56,6 +56,48 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui) {
                     .color(if *error { DANGER } else { MUTED }),
             );
         }
+    });
+
+    ui.add_space(12.0);
+
+    card(ui, 16.0, |ui| {
+        ui.horizontal(|ui| {
+            section_title(ui, "自动更新订阅");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                hint(
+                    ui,
+                    &if app.auto_update_subscription {
+                        format!(
+                            "每 {}自动检查并刷新",
+                            interval_label(app.subscription_update_interval)
+                        )
+                    } else {
+                        "已关闭".to_string()
+                    },
+                );
+            });
+        });
+        ui.add_space(4.0);
+        hint(
+            ui,
+            "到点自动刷新所有订阅；节点没有变化时只更新流量与到期信息，不打断当前连接。",
+        );
+        ui.add_space(10.0);
+        let mut enabled = app.auto_update_subscription;
+        if toggle_chip(ui, "自动更新", &mut enabled).clicked() {
+            app.set_auto_subscription_update(enabled, app.subscription_update_interval);
+        }
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::Vec2::new(8.0, 8.0);
+            ui.label(RichText::new("更新间隔").size(12.0).color(MUTED));
+            for minutes in [30u64, 60, 360, 720, 1440] {
+                let mut active = app.subscription_update_interval == minutes;
+                if toggle_chip(ui, &interval_label(minutes), &mut active).clicked() {
+                    app.set_auto_subscription_update(app.auto_update_subscription, minutes);
+                }
+            }
+        });
     });
 
     ui.add_space(12.0);
@@ -194,7 +236,7 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui) {
         card(ui, 16.0, |ui| {
             hint(
                 ui,
-                "刷新会重新下载节点并覆盖这一条：节点名变了以后，之前锁定的线路会自动回到自动选择。",
+                "刷新会重新下载节点并覆盖这一条：刷新与测速撞上时会先停掉当前测速，下完新节点再重新测速；节点名变了以后，之前锁定的线路会自动回到自动选择。",
             );
         });
     }
