@@ -207,7 +207,15 @@ object MihomoManager {
             val stat = File("/proc/" + target + "/stat").readText()
             !stat.contains(") Z ")
         } catch (_: Exception) {
-            false
+            // 正式包在部分系统上读不到 /proc/<pid>/stat（SELinux 限制）。
+            // 以前这里直接返回 false：刚拉起的内核会被判成「已退出」，waitReady 1.5 秒后
+            // 就把新内核停掉并报「内核启动超时」——启动代理时好时坏就出在这里。
+            // 退回 waitpid(WNOHANG)：返回 0 表示仍在运行。
+            try {
+                NativeProcess.reap(target) == 0
+            } catch (_: Exception) {
+                false
+            }
         }
     }
 

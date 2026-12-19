@@ -5,10 +5,10 @@ use xf_core::latency::BACKUP_TEST_URLS;
 use xf_core::session::{
     auto_round_plan, core_exit_action, decisive_lead, fastest_node, full_test_not_before,
     health_gap_is_wake, merge_latency, merge_probe_failure, network_busy, pick_recovery_node,
-    pick_switch_target, probe_urls, should_run_full_test, test_order, worth_switching, AutoRound,
-    CoreExitAction, DeadNodes, HealthCounter, NodeLatency, RecoverAction, RecoverReason,
-    RecoveryState, SwitchGuard, SwitchHold, FULL_TEST_FLOOR_MS, NETWORK_BUSY_BYTES_PER_SEC,
-    SWITCH_BACKOFF_MS, SWITCH_COOLDOWN_MS,
+    pick_switch_target, probe_urls, should_run_full_test, switch_waits_for_idle, test_order,
+    worth_switching, AutoRound, CoreExitAction, DeadNodes, HealthCounter, NodeLatency,
+    RecoverAction, RecoverReason, RecoveryState, SwitchGuard, SwitchHold, FULL_TEST_FLOOR_MS,
+    NETWORK_BUSY_BYTES_PER_SEC, SWITCH_BACKOFF_MS, SWITCH_COOLDOWN_MS,
 };
 
 const MINUTE: i64 = 60_000;
@@ -100,6 +100,16 @@ fn traffic_rate_decides_whether_the_proxy_is_busy() {
     assert!(!network_busy(4096, 700, NETWORK_BUSY_BYTES_PER_SEC));
     // 窗口为 0 时不判忙，避免除零。
     assert!(!network_busy(1024 * 1024, 0, NETWORK_BUSY_BYTES_PER_SEC));
+}
+
+#[test]
+fn auto_switch_waits_while_the_user_is_downloading() {
+    // 正在下载/看视频：自动换线先等着，等流量停了再换。
+    assert!(switch_waits_for_idle(1024 * 1024, 10));
+    // 空闲：可以正常评估换线。
+    assert!(!switch_waits_for_idle(4096, 700));
+    // 采样窗口为 0（刚连上还没采样）：按空闲处理。
+    assert!(!switch_waits_for_idle(1024 * 1024, 0));
 }
 
 #[test]

@@ -93,6 +93,15 @@ pub fn network_busy(delta_bytes: u64, elapsed_ms: u64, threshold_bytes_per_sec: 
     rate >= threshold_bytes_per_sec as f64
 }
 
+/// 自动换线前的流量判断：代理上正跑着明显流量（下载 / 视频）时先别换线。
+///
+/// 换线不会拆掉已经建立的连接，但浏览器、播放器会不停新建连接——它们会落到
+/// 另一条出口上，正在进行的下载与视频就断在这里。等流量安静下来再换，手动选
+/// 节点是用户的明确动作，不归这条管。
+pub fn switch_waits_for_idle(delta_bytes: u64, elapsed_ms: u64) -> bool {
+    network_busy(delta_bytes, elapsed_ms, NETWORK_BUSY_BYTES_PER_SEC)
+}
+
 /// 心跳间隔突然变得很长：系统睡眠/唤醒后旧连接多半已经失效，要立刻校验。
 pub fn health_gap_is_wake(gap_ms: i64) -> bool {
     gap_ms > SLEEP_GAP_MS

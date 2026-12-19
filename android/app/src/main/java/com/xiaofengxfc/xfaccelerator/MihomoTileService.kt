@@ -118,6 +118,10 @@ class MihomoTileService : TileService() {
 
     override fun onClick() {
         super.onClick()
+        // 进程被系统回收后点磁贴：系统可能直接回调 onClick 而不先走 onStartListening，
+        // 这里必须自己补一次初始化，否则 nodes / prefs 还是空的（会误报「还没有订阅」，
+        // 或者在建连时撞上未初始化的 lateinit）。
+        AppController.ensureInit(applicationContext)
         // 锁屏时点磁贴必须先解锁，否则后面的授权页会被系统挡住。
         // unlockAndRun 是 Android 14 才加的 API，低版本直接执行（minSdk 28）。
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -128,6 +132,8 @@ class MihomoTileService : TileService() {
     }
 
     private fun toggle() {
+        // 解锁后 / 从后台冷启动时再兜一次：初始化只做一次，重复调用无副作用。
+        AppController.ensureInit(applicationContext)
         if (AppController.nodes.isEmpty()) {
             // 没有订阅连不上，直接把 App 打开让用户导入，磁贴副标题同时给出原因。
             toast("还没有节点订阅，正在打开应用")

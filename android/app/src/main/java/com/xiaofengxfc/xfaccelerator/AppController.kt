@@ -39,6 +39,11 @@ object AppController {
     private const val TEST_BATCH_SIZE = 40
     /** 后台批量测速间隔（秒）：不再提供设置项，固定 5 分钟一轮。 */
     private const val FULL_TEST_INTERVAL_SECONDS = 300
+    /**
+     * 代理上正在传输的速率达到这个值就算"用户在用"（下载 / 视频）：
+     * 这一轮不探测当前线路、也不自动换线，免得把正在跑的内容掐断。
+     */
+    private const val BUSY_BYTES_PER_SECOND = 300L * 1024L
 
     /**
      * 当前线路连续探测失败多少轮才整体重建。
@@ -83,6 +88,42 @@ object AppController {
         // 缺协议或非 http(s) 的目标内核一定测不通，直接用备选目标，别让一次笔误把节点全测成不可用。
         val usable = primary.startsWith("http://") || primary.startsWith("https://")
         return (if (usable) listOf(primary) else emptyList()) + fallbackTestUrls.filter { it != primary }
+    }
+
+    /**
+     * 采样代理上的实际流量速率（两次 /connections 的累计值相减）。
+     *
+     * 心跳每 10 秒调一次：正在下载 / 看视频的链路上，5 秒的延迟探测排在流量后面很容易
+     * 超时，被当成「当前线路探测失败」就会标死换线甚至重建——用户手里的内容直接断掉。
+     */
+    private fun sampleTrafficRate() {
+        val now = System.currentTimeMillis()
+        val payload = try {
+            JSONObject(MihomoManager.request("/connections", timeoutMs = 900))
+        } catch (_: Exception) {
+            return
+        }
+        val down = payload.optLong("downloadTotal", 0L)
+        val up = payload.optLong("uploadTotal", 0L)
+        val elapsed = now - rateAt
+        if (rateAt > 0 && elapsed > 0) {
+            val delta = (down - rateDown).coerceAtLeast(0L) + (up - rateUp).coerceAtLeast(0L)
+            trafficBps = delta * 1000L / elapsed
+        }
+        rateAt = now
+        rateDown = down
+        rateUp = up
+    }
+
+    /** 代理上是否正跑着明显流量（下载 / 视频）：跑着就先别探测、别自动换线。 */
+    private fun trafficBusy(): Boolean = trafficBps >= BUSY_BYTES_PER_SECOND
+
+    /** 连接/断开时清掉上一次的速率采样，别把旧速率带进新连接。 */
+    private fun resetTrafficRate() {
+        trafficBps = 0L
+        rateAt = 0L
+        rateDown = 0L
+        rateUp = 0L
     }
 
     /** 探测单个节点：主目标不通就换备选目标，别把一个域名不可达当成节点挂了。 */
@@ -185,6 +226,11 @@ object AppController {
     private var downloadTotal = 0L
     private var uploadTotal = 0L
     private var connectionCount = 0
+    /** 代理上的实时速率（字节/秒）：心跳每 10 秒采样一次 /connections 的累计值求差。 */
+    @Volatile private var trafficBps = 0L
+    private var rateAt = 0L
+    private var rateDown = 0L
+    private var rateUp = 0L
 
     fun init(context: Context) {
         appContext = context.applicationContext
@@ -752,6 +798,16 @@ object AppController {
         if (!prefs.autoSelect || prefs.pinnedNode) return
         val best = bestNode() ?: return
         if (best == selected) return
+        if (connected && trafficBusy()) {
+            // 正在下载 / 看视频：先不换线。换线后新建的连接（播放器、浏览器的后续请求）
+            // 会落到另一条出口上，当前内容就断在这里——等流量停下来下一轮再换。
+            val key = "busy:" + best
+            if (lastSwitchHold != key) {
+                lastSwitchHold = key
+                log("暂不自动换线（正在传输数据，等流量停了再换）：候选 " + best)
+            }
+            return
+        }
         val bestLatency = latencies[best] ?: return
         // 稳定策略按综合分比（抖动与丢包也算进去）；日志里仍然显示真实延迟。
         val bestScore = bestLatency.score.roundToInt()
@@ -908,6 +964,7 @@ object AppController {
         if (!fromQuick) cancelQuickConfirm()
         synchronized(probeLock) {
             if (connecting || restarting || recovering) return
+            if (connected && trafficBusy()) return
             if (fromQuick && (token == null || token != quickConfirmToken.get() || !connected)) {
                 return
             }
@@ -939,6 +996,10 @@ object AppController {
             latencies[name] = Latency.merge(latencies[name], delay)
             testedNodes.add(name)
             lastTestAt = System.currentTimeMillis()
+            // 这一轮探通了就说明线路可用：把两路失败计数一起清零，
+            // 否则前面心跳留下的 1 次失败会被下一次偶发抖动凑成"连续两次"而换线。
+            nodeFailures = 0
+            healthFailures = 0
             for ((other, value) in results) {
                 if (other == name) continue
                 if (value == null) {
@@ -1166,6 +1227,8 @@ object AppController {
         connecting = true
         activeScope = if (scope == "rule") "rule" else "global"
         lastError = null
+        // 新连接从零开始采样：上一条连接留下的速率不能用来判断"现在忙不忙"。
+        resetTrafficRate()
         try {
             if (nodes.isEmpty()) throw IllegalStateException("还没有导入节点订阅")
             // 没测速时 bestNode() 是空的，直接退回第一条，连接不该依赖测速结果。
@@ -1401,6 +1464,7 @@ object AppController {
             // 让还在跑的自愈线程知道自己已经过期，别在断开后又把隧道建回来。
             connectGeneration.incrementAndGet()
             testEpoch.incrementAndGet()
+            resetTrafficRate()
             connected = false
             connectedAt = 0L
             connecting = false
@@ -1454,7 +1518,12 @@ object AppController {
 
     private fun healthCheck() {
         if (!connected || recovering || connecting || restarting) return
+        // 先采样一次速率（顺便续上两次采样的基线）。正在下载 / 看视频时这一轮不探测：
+        // 探测排在流量后面超时会被算成「当前线路探测失败」，接着标死换线甚至重建连接——
+        // 用户正在看的内容、正在跑的下载就断在这一下。等流量停下来下一拍再探。
+        sampleTrafficRate()
         if (testing || busy != null) return
+        if (trafficBusy()) return
 
         if (!MihomoManager.isAlive() || MihomoManager.version() == null) {
             healthFailures += 1
@@ -1504,7 +1573,9 @@ object AppController {
     /** 切到实测延迟最低的另一条可用线路。 */
     private fun switchToHealthyNode(): Boolean {
         val next = latencies.entries
-            .filter { it.key != selected && it.value.avg > 0 }
+            // 分数作废（无穷大）的线路刚没测通，不能拿它当救援目标；名字还在节点表里才行。
+            .filter { it.key != selected && it.value.avg > 0 && it.value.score.isFinite() }
+            .filter { entry -> nodes.any { it.name == entry.key } }
             .minByOrNull { it.value.score } ?: return false
         return try {
             MihomoManager.select("GAME", next.key)
@@ -1630,6 +1701,7 @@ object AppController {
         healthFailures = 0
         nodeFailures = 0
         lastError = null
+        resetTrafficRate()
         log("自动恢复成功")
     }
 

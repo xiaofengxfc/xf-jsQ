@@ -172,6 +172,10 @@ class MihomoVpnService : VpnService() {
 
     override fun onCreate() {
         super.onCreate()
+        // 服务可能由磁贴/系统在进程刚被拉起时直接启动（没有界面、也不一定走过
+        // TileService.onStartListening）：先确保 AppController 与内核路径已初始化，
+        // 否则 connectVpn 读 prefs / nodes 会撞上未初始化，启动直接失败。
+        AppController.ensureInit(applicationContext)
         instance = this
         ensureChannel(this, getSystemService(NotificationManager::class.java))
     }

@@ -858,6 +858,17 @@ impl Engine {
         self.round = None;
         self.shared.end_test();
         self.stop_temp_core().await;
+        // 先把上一次的内核停掉、把残留内核清掉，再去挑端口。
+        // 反过来的话旧内核还占着默认端口，挑端口只会挑到备选（甚至全被判忙直接报
+        // 「没有可用的本地端口」）——重启一次端口就悄悄变了，系统代理和已建立的
+        // 转发还指着旧的。这里先清理干净，端口也就能回到用户设置的那一组。
+        if let Some(mut old) = self.core.take() {
+            let _ = old.stop().await;
+        }
+        let killed = reap_stale(&exe, None);
+        if !killed.is_empty() {
+            self.push_log("info", &format!("清理残留内核进程: {killed:?}"));
+        }
         let mut config_settings = settings_for_target(&self.settings, &target, &self.secret);
         // 有 GeoIP / GeoSite 库时再补 IP 级与更全的域名兜底；缺库时只用本地域名清单——
         // 缺库时那条规则会让内核当场去下载数据，启动直接卡到超时。
@@ -911,15 +922,7 @@ impl Engine {
             ),
         );
 
-        // 上一次异常退出可能留下没被回收的内核：它占着端口，新内核会绑定失败。
-        if let Some(mut old) = self.core.take() {
-            let _ = old.stop().await;
-        }
-        let killed = reap_stale(&exe, None);
-        if !killed.is_empty() {
-            self.push_log("info", &format!("清理残留内核进程: {killed:?}"));
-        }
-
+        // 上一次异常退出可能留下没被回收的内核：上面已经先清掉了（占着端口会让新内核绑不上）。
         let mut core = CoreProcess::spawn(&exe, self.store.data_dir(), &self.store.config_path())
             .map_err(|error| format!("拉起内核失败: {error}"))?;
         self.push_log("info", &format!("内核已启动 pid={}", core.pid()));
@@ -1605,6 +1608,15 @@ impl Engine {
         let current_score = current.as_deref().and_then(|name| self.score_of(name));
         // 日志和界面仍然显示真实延迟，不显示分数。
         let best_ms = self.latency_of(&best).unwrap_or(best_score);
+        if self.connected && self.traffic_busy() {
+            // 正在下载/看视频：换线会让新建的连接（播放器、浏览器的后续请求）落到
+            // 另一条出口上，当前的内容就断在这里。等流量停下来再换。
+            self.log_busy_hold(&best, best_ms);
+            if self.quick_confirm_at.is_none() {
+                self.quick_confirm_at = Some(now_ms() + QUICK_CONFIRM_DELAY_MS);
+            }
+            return Ok(current);
+        }
         if !self.connected {
             // 没连着时换线只是改偏好：没有正在跑的对局可拆，但也别为几毫秒反复改。
             if !worth_switching(current_score, best_score) {
@@ -1683,6 +1695,22 @@ impl Engine {
         );
     }
 
+    /// 正在传输数据而暂缓自动换线：同一候选只记一次，别每 8 秒刷一行。
+    fn log_busy_hold(&mut self, candidate: &str, best_avg: f64) {
+        let key = format!("busy:{candidate}");
+        if self.last_switch_hold.as_deref() == Some(key.as_str()) {
+            return;
+        }
+        self.last_switch_hold = Some(key);
+        self.push_log(
+            "info",
+            &format!(
+                "暂不自动换线（正在传输数据，等流量停了再换）：候选 {} 为 {best_avg:.0}ms",
+                short_name(candidate)
+            ),
+        );
+    }
+
     /// 把线路写进内核的 GAME 组，并落盘/发布。
     ///
     /// 未连接时只记偏好（下次建连直接用它）：这时候没有真正的内核分组可切，
@@ -1753,6 +1781,12 @@ impl Engine {
 
     /// 一次健康检查：内核接口 + 当前线路。
     pub async fn health_check(&mut self) -> HealthOutcome {
+        // 代理上正跑着下载/视频：这一轮不探当前线路。5 秒的探测排在流量后面超时，
+        // 会被算成「当前线路探测失败」，接着标死、换线甚至重建连接——用户正在看的
+        // 内容/下载就断在这一下。等流量安静下来下一拍再探。
+        if self.traffic_busy() {
+            return HealthOutcome::Healthy;
+        }
         let Some(client) = self.client.as_ref().cloned() else {
             return HealthOutcome::Failed;
         };
@@ -1779,6 +1813,12 @@ impl Engine {
                 HealthOutcome::Healthy
             }
             Err(error) => {
+                // 用户点了停止/退出把探测打断了：这不是线路故障，不能算失败次数、
+                // 更不能把节点标死或换线——否则「停止代理」的那几秒里日志会多一条
+                // 「当前线路探测失败」，还可能把记录下来的线路判死。
+                if self.shared.test_cancelled() {
+                    return HealthOutcome::Failed;
+                }
                 self.node_failures += 1;
                 self.push_log(
                     "warn",
@@ -2061,6 +2101,17 @@ impl Engine {
         )
     }
 
+    /// 代理上此刻是否有明显流量（下载 / 视频）。
+    ///
+    /// `sample_traffic` 每秒把上下行速率写进共享状态，这里直接读它，不再多打一次接口。
+    /// 有流量的时候**不探测当前线路、也不自动换线**：5 秒的探测排在下载后面很容易超时，
+    /// 误判成"当前线路挂了"就会换线或重建，正在进行的浏览与下载直接断掉。
+    fn traffic_busy(&self) -> bool {
+        let rate =
+            self.shared.down_bps.load(Ordering::SeqCst) + self.shared.up_bps.load(Ordering::SeqCst);
+        rate >= xf_core::session::NETWORK_BUSY_BYTES_PER_SEC
+    }
+
     /// 轻量轮：当前线路 + 两条最优候选，同一批并发探测。
     ///
     /// 以前是先探当前线路、通了之后再串行探候选：一拍里引擎锁要占满两轮超时时间，
@@ -2069,6 +2120,11 @@ impl Engine {
     ///
     /// 当前线路连续 `NODE_FAILURE_THRESHOLD` 次没测通才标死并换一条能用的。
     async fn probe_current(&mut self) -> bool {
+        // 链路上正跑着流量（下载/视频）：这一轮先不探。探测排在下载后面超时会被当成
+        // "当前线路探测失败"，接着就标死、换线，把用户手里的下载掐断。
+        if self.traffic_busy() {
+            return true;
+        }
         let Some(client) = self.client.as_ref().cloned() else {
             return false;
         };
@@ -2855,5 +2911,75 @@ mod tests {
                 .any(|line| line.line.contains("暂不自动换线")),
             "暂缓换线要写进日志，用户才知道不是没测"
         );
+    }
+
+    /// 代理上正跑着下载/视频时不能自动换线：换线会让后续新建的连接换出口，
+    /// 正在看的浏览内容/下载就断在这里。等流量停下来（下一拍）再评估。
+    #[tokio::test]
+    async fn auto_switch_waits_while_traffic_is_flowing() {
+        let mut engine = engine_with_nodes(&["香港 01", "日本 02"]);
+        engine.latencies = vec![latency("香港 01", 200.0), latency("日本 02", 60.0)];
+        engine.selected = Some("香港 01".to_string());
+        engine.connected = true;
+        engine.selection_round = 2;
+        // 正在下载：共享状态里每秒采样出来的速率已经过阈值。
+        engine.shared.down_bps.store(
+            xf_core::session::NETWORK_BUSY_BYTES_PER_SEC,
+            Ordering::SeqCst,
+        );
+
+        let kept = engine
+            .auto_pick_if_worth(false)
+            .await
+            .expect("流量忙时不该真的去切");
+        assert_eq!(kept.as_deref(), Some("香港 01"), "有流量就不能换线");
+        assert_eq!(engine.selected.as_deref(), Some("香港 01"));
+        assert!(
+            engine
+                .logs
+                .iter()
+                .any(|line| line.line.contains("正在传输数据")),
+            "要写清是等流量停了再换"
+        );
+        assert!(
+            engine.quick_confirm_at.is_some(),
+            "挂一次复查：流量停下来后能尽快换过去"
+        );
+        // 同一候选只记一条「暂缓换线」，不能每拍刷屏。
+        let before = engine.logs.len();
+        let _ = engine.auto_pick_if_worth(false).await.expect("重复判定");
+        assert_eq!(engine.logs.len(), before, "同一原因不重复写日志");
+
+        // 流量停了：同一候选回到正常判定流程（这一轮还差一次确认，所以不会真的去切）。
+        engine.shared.down_bps.store(0, Ordering::SeqCst);
+        let attempted = engine.auto_pick_if_worth(false).await;
+        assert!(
+            attempted.is_ok(),
+            "流量停止后应回到正常判定，不该再被拦住: {attempted:?}"
+        );
+        assert_eq!(attempted.unwrap().as_deref(), Some("香港 01"));
+    }
+
+    /// 版本同样要保护：当前线路在传输数据时不探测。
+    /// 5 秒的探测排在下载后面很容易超时，被算成「当前线路探测失败」就会标死换线。
+    #[tokio::test]
+    async fn current_line_probe_is_skipped_while_traffic_is_flowing() {
+        let mut engine = engine_with_nodes(&["香港 01", "日本 02"]);
+        engine.connected = true;
+        engine.selected = Some("香港 01".to_string());
+        engine.shared.down_bps.store(
+            xf_core::session::NETWORK_BUSY_BYTES_PER_SEC,
+            Ordering::SeqCst,
+        );
+        // 连内核客户端都没有：真的去探测会立刻返回 false。
+        assert!(engine.probe_current().await, "流量忙时按健康处理、不计数");
+        assert_eq!(engine.probe_failures, 0);
+        assert!(engine.health_check().await == HealthOutcome::Healthy);
+        assert_eq!(engine.node_failures, 0);
+
+        // 空闲（速率为 0）时照常探测：没有客户端才是失败。
+        engine.shared.down_bps.store(0, Ordering::SeqCst);
+        assert!(!engine.probe_current().await);
+        assert!(engine.health_check().await == HealthOutcome::Failed);
     }
 }
