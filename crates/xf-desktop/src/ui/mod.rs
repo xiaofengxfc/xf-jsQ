@@ -1498,12 +1498,16 @@ impl eframe::App for XfApp {
         // 由独立线程处理（见 tray::TrayHost），不依赖窗口隐藏后的界面帧。
         let close_requested = ctx.input(|input| input.viewport().close_requested());
         if crate::tray::take_show_sync() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
         if close_requested && !self.closing_now {
             if self.tray.is_some() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                // 先最小化再隐藏：单纯隐藏时 eframe 会给隐藏窗口反复排重绘，事件循环空转烧满
+                // 一个核，托盘「退出」投递的 WM_QUIT 也会被这轮 PeekMessage 吃掉。
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             } else if !self.quit_when_idle {
                 // 没有托盘：点 × 直接退出前必须先断开代理，否则系统代理会指向死端口。

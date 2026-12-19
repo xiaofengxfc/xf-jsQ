@@ -30,6 +30,11 @@ pub fn show_main_window(hwnd: isize) {
 }
 
 /// 让指定线程的消息循环退出（用于优雅退出并释放托盘图标与窗口资源）。
+///
+/// 只投一次 `WM_QUIT` 并不可靠：winit 的 Windows 事件循环会用 `PeekMessageW`
+/// 批量派发线程消息，投递时若正赶上这一轮，`WM_QUIT` 会被当成普通消息取走丢弃，
+/// 循环随后继续阻塞在 `GetMessageW`。这里在后台线程里反复重投，
+/// 直到进程退出（调用方另有强制退出兜底）。
 pub fn exit_message_loop(thread_id: u32) {
     if thread_id == 0 {
         return;
@@ -37,4 +42,12 @@ pub fn exit_message_loop(thread_id: u32) {
     unsafe {
         PostThreadMessageW(thread_id, WM_QUIT, 0, 0);
     }
+    std::thread::spawn(move || {
+        for _ in 0..50 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            unsafe {
+                PostThreadMessageW(thread_id, WM_QUIT, 0, 0);
+            }
+        }
+    });
 }

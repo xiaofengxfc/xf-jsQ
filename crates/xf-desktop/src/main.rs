@@ -405,6 +405,9 @@ fn run_ui(options: Options) {
     let ui_store = store.clone();
     let native_options = eframe::NativeOptions {
         viewport,
+        // 不用 run_and_return：它在 Windows 上退出后会再跑一轮清理用的 run_on_demand，
+        // 没有新消息就一直卡在 GetMessageW，托盘「退出」要等鼠标移过窗口才真正结束进程。
+        run_and_return: false,
         ..Default::default()
     };
     let result = eframe::run_native(
