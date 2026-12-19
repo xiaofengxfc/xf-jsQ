@@ -53,6 +53,12 @@ pub fn open_file(file_path: &str, args: &str) -> bool {
     shell_execute("open", file_path, args)
 }
 
+/// 在资源管理器里定位并选中这个文件（下载日志后把文件直接亮给用户）。
+pub fn reveal_in_folder(file_path: &str) -> bool {
+    let args = format!("/select,\"{}\"", file_path.replace('"', ""));
+    shell_execute("open", "explorer.exe", &args)
+}
+
 fn shell_execute(verb: &str, file_path: &str, args: &str) -> bool {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;

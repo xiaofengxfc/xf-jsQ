@@ -16,8 +16,9 @@ use xf_core::protocols::ProxyNode;
 use xf_core::session::{
     auto_round_plan, core_exit_action, decisive_lead, merge_latency, merge_probe_failure,
     network_busy, pick_switch_target, plan_test_batch, probe_urls, test_order, worth_switching,
-    AutoRound, CoreExitAction, DeadNodes, HealthCounter, NodeLatency, RecoverAction, RecoverReason,
-    RecoveryState, SwitchGuard, SwitchHold, NODE_FAILURE_THRESHOLD,
+    AutoRound, CoreExitAction, DataErrorBurst, DataErrorWatch, DeadNodes, HealthCounter,
+    NodeLatency, RecoverAction, RecoverReason, RecoveryState, SwitchGuard, SwitchHold,
+    DATA_ERROR_WINDOW_MS, NODE_FAILURE_THRESHOLD,
 };
 use xf_core::settings::Settings;
 use xf_core::usage::UsageStats;
@@ -99,8 +100,8 @@ struct TestRound {
     /// 首批条数：测到这个数就先选一次线路。
     quick: usize,
     measured: usize,
-    /// 这一遍没测通的节点：只用于日志，备选目标已经在同一批里试过了。
-    failed: Vec<String>,
+    /// 这一遍没测通的节点与原因：只用于日志，备选目标已经在同一批里试过了。
+    failed: Vec<(String, String)>,
     /// 首批已经选过线，后面只做「明显更快才换」的补选。
     picked: bool,
     intent: TestIntent,
@@ -154,6 +155,9 @@ pub struct SharedStatus {
     /// 正在进行的测速要放弃：点「停止加速」或退出时靠它立刻收手，
     /// 否则界面得等一整轮测速（178 个节点时一两分钟）跑完才能拿到引擎锁。
     cancel: AtomicBool,
+    /// 用户刚点了建连、连接任务还没拿到引擎锁：预热/后台测速据此让路，
+    /// 别在用户点击后又起一轮临时内核把人堵在等待接口就绪上。
+    connect_pending: AtomicBool,
 }
 
 impl SharedStatus {
@@ -200,6 +204,20 @@ impl SharedStatus {
     /// 新一轮连接/测速开始前清掉取消标记。
     pub fn clear_cancel(&self) {
         self.cancel.store(false, Ordering::SeqCst);
+    }
+
+    /// 用户点了建连：让正在跑的预热测速立刻让路，直到连接任务收尾。
+    pub fn request_connect(&self) {
+        self.connect_pending.store(true, Ordering::SeqCst);
+        self.cancel.store(true, Ordering::SeqCst);
+    }
+
+    pub fn clear_connect_pending(&self) {
+        self.connect_pending.store(false, Ordering::SeqCst);
+    }
+
+    fn connect_pending(&self) -> bool {
+        self.connect_pending.load(Ordering::SeqCst)
     }
 
     fn test_cancelled(&self) -> bool {
@@ -346,6 +364,10 @@ pub struct Engine {
     quick_confirm_at: Option<i64>,
     /// 上一次「暂缓换线」的日志内容：同一原因只记一次，别每分钟刷一行。
     last_switch_hold: Option<String>,
+    /// 已经处理到的内核日志序号：只分析新产生的行，不会把旧错误反复算一遍。
+    last_core_log_seq: u64,
+    /// 内核报告的数据面故障（如 hy2 的 too many open streams）：测速正常不等于真能上网。
+    data_errors: DataErrorWatch,
 }
 
 /// 判定"网络正忙"之后的撤退时长。
@@ -421,11 +443,20 @@ fn geosite_available(store: &DataStore) -> bool {
     xf_net::geosite::file_looks_valid(&store.data_dir().join(xf_net::geosite::GEOSITE_FILE))
 }
 
+/// 一条节点的探测结果：除了延迟还带着失败原因。
+///
+/// 自动选路只看延迟；日志和界面要把"为什么不通"写清楚（超时、被拒绝、节点配置错误…），
+/// 否则用户只看到一句「当前线路探测失败」，完全没法判断是节点问题还是本机网络问题。
+struct NodeProbe {
+    latency: NodeLatency,
+    error: Option<String>,
+}
+
 /// 一发一个节点的探测：主目标不通就地换备选目标。
 ///
 /// 抽成自由函数是因为它要被并发池反复调用，闭包捕获会让借用关系纠缠不清。
 fn spawn_probe(
-    tasks: &mut JoinSet<NodeLatency>,
+    tasks: &mut JoinSet<NodeProbe>,
     client: &CoreClient,
     url: &str,
     fallbacks: &[String],
@@ -437,7 +468,12 @@ fn spawn_probe(
     let fallbacks = fallbacks.to_vec();
     let name = name.to_string();
     tasks.spawn(async move {
-        let mut value = client.proxy_delay(&name, &url, timeout_ms).await.ok();
+        let mut value = None;
+        let mut last_error = String::new();
+        match client.proxy_delay(&name, &url, timeout_ms).await {
+            Ok(delay) => value = Some(delay),
+            Err(error) => last_error = error.to_string(),
+        }
         // 主目标不通就地换备选目标：排队等整轮测完再补一遍，总耗时会翻倍。
         if value.is_none() {
             for fallback in &fallbacks {
@@ -451,8 +487,18 @@ fn spawn_probe(
             }
         }
         match value {
-            Some(delay) => NodeLatency::sample(name, delay as f64),
-            None => NodeLatency::unmeasured(name),
+            Some(delay) => NodeProbe {
+                latency: NodeLatency::sample(name, delay as f64),
+                error: None,
+            },
+            None => NodeProbe {
+                latency: NodeLatency::unmeasured(name),
+                error: Some(if last_error.is_empty() {
+                    "主目标与备选目标都没测通".to_string()
+                } else {
+                    last_error
+                }),
+            },
         }
     });
 }
@@ -474,7 +520,7 @@ async fn measure_batch(
     timeout_ms: u64,
     shared: Option<&SharedStatus>,
     fallback_urls: &[String],
-) -> Vec<NodeLatency> {
+) -> Vec<NodeProbe> {
     let mut results = Vec::with_capacity(names.len());
     let cancelled = || {
         shared
@@ -492,34 +538,83 @@ async fn measure_batch(
     }
     let concurrency = MEASURE_CONCURRENCY.min(names.len()).max(1);
     let mut queue = names.iter();
-    let mut tasks: JoinSet<NodeLatency> = JoinSet::new();
+    let mut tasks: JoinSet<NodeProbe> = JoinSet::new();
     for _ in 0..concurrency {
         let Some(name) = queue.next() else { break };
         spawn_probe(&mut tasks, client, url, fallback_urls, name, timeout_ms);
     }
-    while let Some(joined) = tasks.join_next().await {
-        if let Ok(item) = joined {
-            if let Some(shared) = shared {
-                if counting() {
-                    shared.tested.fetch_add(1, Ordering::SeqCst);
-                    if item.avg.is_some() {
-                        shared.alive.fetch_add(1, Ordering::SeqCst);
-                    }
-                }
-            }
-            results.push(item);
-        }
-        // 点「停止加速」时立刻收手：剩下的节点还在等超时，不 abort 的话
-        // 界面要等最慢的那条（十几秒）跑完才拿得到引擎锁。
+    // 用户点了加速/停止：不能等最慢的那条探测超时（最多十几秒）才把引擎锁让出来。
+    // 每 50ms 看一次取消标记，一有就立刻 abort 所有在飞的探测。
+    let cancel_wait = wait_cancelled(shared);
+    tokio::pin!(cancel_wait);
+    loop {
         if cancelled() {
             tasks.abort_all();
             break;
         }
-        if let Some(name) = queue.next() {
-            spawn_probe(&mut tasks, client, url, fallback_urls, name, timeout_ms);
+        tokio::select! {
+            joined = tasks.join_next() => {
+                match joined {
+                    Some(Ok(item)) => {
+                        if let Some(shared) = shared {
+                            if counting() {
+                                shared.tested.fetch_add(1, Ordering::SeqCst);
+                                if item.latency.avg.is_some() {
+                                    shared.alive.fetch_add(1, Ordering::SeqCst);
+                                }
+                            }
+                        }
+                        results.push(item);
+                    }
+                    // 任务被取消/panic：当作这条节点没有结果，别中断整批。
+                    Some(Err(_)) => {}
+                    None => break,
+                }
+                if let Some(name) = queue.next() {
+                    spawn_probe(&mut tasks, client, url, fallback_urls, name, timeout_ms);
+                }
+            }
+            _ = &mut cancel_wait => {
+                tasks.abort_all();
+                break;
+            }
         }
     }
     results
+}
+
+/// 等到取消标记被置上；没有共享状态时永远等待。
+async fn wait_cancelled(shared: Option<&SharedStatus>) {
+    match shared {
+        Some(status) => {
+            while !status.test_cancelled() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// 日志里的错误原因只留一行：内核/HTTP 报错常带换行和重复 URL。
+fn short_error(error: &str) -> String {
+    let single: String = error
+        .chars()
+        .map(|item| {
+            if item == '\n' || item == '\r' {
+                ' '
+            } else {
+                item
+            }
+        })
+        .collect();
+    let trimmed = single.trim();
+    const MAX: usize = 90;
+    if trimmed.chars().count() <= MAX {
+        trimmed.to_string()
+    } else {
+        let head: String = trimmed.chars().take(MAX - 1).collect();
+        format!("{head}…")
+    }
 }
 
 /// 日志里只留一小截节点名：一行里塞几十个全名没有可读性。
@@ -635,6 +730,8 @@ impl Engine {
             selection_round: 0,
             quick_confirm_at: None,
             last_switch_hold: None,
+            last_core_log_seq: 0,
+            data_errors: DataErrorWatch::default(),
         };
         engine.push_log(
             "info",
@@ -653,8 +750,9 @@ impl Engine {
     }
 
     pub fn push_log(&mut self, level: &str, line: &str) {
-        // 时间用本地钟点：界面上的日志要和用户自己的手表对得上，UTC 会差 8 小时。
-        let at = xf_core::usage::local_datetime(now_ms());
+        // 时间用本地钟点并带毫秒：界面上的日志要和用户自己的手表对得上，
+        // 同一秒里的「点击 → 建连 → 选线」也要排得出先后。
+        let at = xf_core::usage::local_datetime_ms(now_ms());
         self.store
             .append_app_log(&format!("[{at}] [{level}] {line}"));
         self.logs.push(LogLine {
@@ -662,7 +760,7 @@ impl Engine {
             level: level.to_string(),
             line: line.to_string(),
         });
-        if self.logs.len() > 400 {
+        if self.logs.len() > 1000 {
             self.logs.remove(0);
         }
     }
@@ -743,6 +841,9 @@ impl Engine {
         tunnel: TunnelMode,
         target: AccelTarget,
     ) -> Result<(), String> {
+        // 用户点了建连：后台正在跑的那轮测速立刻作废，别让建连排在几十秒的测速后面。
+        // 这里在拿到引擎锁后立即复位，后续建连流程不受影响。
+        self.shared.clear_cancel();
         if self.connected
             && self.mode == tunnel
             && self.reload_for_target(tunnel, target.clone()).await?
@@ -831,6 +932,22 @@ impl Engine {
         if self.nodes.is_empty() {
             return Err("没有可用节点，请先导入订阅".to_string());
         }
+        // 建连耗时与每一步的用时都写进日志：用户报「点了要等很久」时能直接看出
+        // 是等旧内核退出、等接口就绪，还是卡在系统代理。
+        let started = std::time::Instant::now();
+        self.push_log(
+            "info",
+            &format!(
+                "开始建连: {} / {}，节点 {} 个",
+                target.label(),
+                if tunnel.tun_enabled() {
+                    "TUN"
+                } else {
+                    "系统代理"
+                },
+                self.nodes.len()
+            ),
+        );
         // 记住这次请求的模式：连接可能在任意一步失败（端口、内核、系统代理），
         // 自动恢复/重试必须沿用用户选的目标，不能因为 disconnect 清回全局就悄悄降级。
         self.target = target.clone();
@@ -857,6 +974,7 @@ impl Engine {
         // 上一轮测速（可能是未连接时拉起的临时内核）一律作废：内核与节点都要换新。
         self.round = None;
         self.shared.end_test();
+        self.data_errors.reset();
         self.stop_temp_core().await;
         // 先把上一次的内核停掉、把残留内核清掉，再去挑端口。
         // 反过来的话旧内核还占着默认端口，挑端口只会挑到备选（甚至全被判忙直接报
@@ -915,17 +1033,28 @@ impl Engine {
         self.push_log(
             "info",
             &format!(
-                "配置就绪: 代理端口 {}，控制端口 {}，规则 {} 条",
+                "配置就绪: {}，代理端口 {}，控制端口 {}，DNS 端口 {}，规则 {} 条（用时 {}ms）",
+                target.label(),
                 config_settings.mixed_port,
                 config_settings.control_port,
-                built.config.rules.len()
+                config_settings.dns_port,
+                built.config.rules.len(),
+                started.elapsed().as_millis()
             ),
         );
 
         // 上一次异常退出可能留下没被回收的内核：上面已经先清掉了（占着端口会让新内核绑不上）。
         let mut core = CoreProcess::spawn(&exe, self.store.data_dir(), &self.store.config_path())
             .map_err(|error| format!("拉起内核失败: {error}"))?;
-        self.push_log("info", &format!("内核已启动 pid={}", core.pid()));
+        self.push_log(
+            "info",
+            &format!(
+                "内核已启动 pid={}，可执行文件 {}（用时 {}ms）",
+                core.pid(),
+                exe.display(),
+                started.elapsed().as_millis()
+            ),
+        );
         let client = CoreClient::new(config_settings.control_port, &self.secret);
         let ready = client.wait_ready(READY_TIMEOUT, || core.alive()).await;
         match ready {
@@ -935,15 +1064,18 @@ impl Engine {
                     .logs()
                     .iter()
                     .rev()
-                    .take(5)
+                    .take(10)
                     .map(|item| item.line.clone())
                     .collect::<Vec<_>>()
                     .join(" | ");
                 let _ = core.stop().await;
-                return Err(format!("内核启动失败: {error}（{tail}）"));
+                return Err(format!("内核启动失败: {error}（内核输出: {tail}）"));
             }
         }
-        self.push_log("info", "内核接口就绪");
+        self.push_log(
+            "info",
+            &format!("内核接口就绪（用时 {}ms）", started.elapsed().as_millis()),
+        );
         // GAME 组的第一个成员是 AUTO 分组，内核默认就落在它上面——也就是订阅里的第一条，
         // 不是用户选的那条。必须显式选一次具体线路，否则界面显示 A、实际走 B。
         let chosen = self.initial_node();
@@ -1018,25 +1150,42 @@ impl Engine {
         self.selection_round = 0;
         self.quick_confirm_at = None;
         self.last_switch_hold = None;
+        self.data_errors.reset();
         self.shared.end_test();
         self.shared.clear_traffic();
         self.traffic_totals = None;
         self.last_traffic_at = 0;
         match self.client.as_ref() {
-            Some(client) => {
-                self.core_version = client.version().await.ok().and_then(|value| {
-                    value
+            Some(client) => match client.version().await {
+                Ok(value) => {
+                    self.core_version = value
                         .get("version")
                         .and_then(|item| item.as_str())
-                        .map(|item| item.to_string())
-                });
-            }
+                        .map(|item| item.to_string());
+                    if let Some(version) = self.core_version.clone() {
+                        self.push_log("info", &format!("内核版本: {version}"));
+                    }
+                }
+                Err(error) => {
+                    self.core_version = None;
+                    self.push_log("warn", &format!("读取内核版本失败: {error}"));
+                }
+            },
             None => self.core_version = None,
         }
         self.refresh_network_label();
         self.publish_state();
         // 连上就记账：进程被强杀时靠 since 在下一次启动补账。
         let _ = xf_core::usage::mark_session_start_at(&self.store.usage_path(), now_ms());
+        self.push_log(
+            "info",
+            &format!(
+                "建连完成: {} / 当前线路 {}，总用时 {}ms",
+                self.target.label(),
+                self.selected.as_deref().unwrap_or("自动选择"),
+                started.elapsed().as_millis()
+            ),
+        );
         Ok(())
     }
 
@@ -1050,7 +1199,15 @@ impl Engine {
     /// 用户看到的是"一直在自动恢复，最后放弃"。
     fn initial_node(&self) -> Option<String> {
         let now = now_ms();
-        if !self.settings.pinned_node {
+        if self.settings.pinned_node {
+            // 用户手动锁定的线路优先级最高：哪怕它刚被数据面故障标过失效，
+            // 也是他自己明确选的，不能悄悄换成别的节点。
+            if let Some(name) = self.selected.clone() {
+                if node_allowed(&name, &self.nodes) {
+                    return Some(name);
+                }
+            }
+        } else {
             let usable: Vec<NodeLatency> = self
                 .latencies
                 .iter()
@@ -1184,6 +1341,12 @@ impl Engine {
             }
             return Ok(());
         }
+        // 用户刚点了建连（连接任务还在等引擎锁）：这轮预热测速直接作废，
+        // 别把取消标记清掉又拉起临时内核，让用户白等一轮等待接口就绪。
+        // 仅凭取消标记不行：上一次断开留下的取消不该拦住订阅更新后的测速。
+        if self.shared.connect_pending() && !matches!(intent, TestIntent::AutoPick) {
+            return Err("测速已取消".to_string());
+        }
         // 新一轮测速开始：上一次断开留下的取消标记不能把这一轮立刻掐掉。
         self.shared.clear_cancel();
         self.ensure_test_client().await?;
@@ -1268,10 +1431,11 @@ impl Engine {
         )
         .await;
         for item in results.drain(..) {
-            if item.avg.is_none() {
-                round.failed.push(item.name.clone());
+            if item.latency.avg.is_none() {
+                let detail = item.error.clone().unwrap_or_else(|| "未知原因".to_string());
+                round.failed.push((item.latency.name.clone(), detail));
             }
-            self.record_latency(item);
+            self.record_latency(item.latency);
         }
         // 首批测完就先选线：等全部节点测完再选，多出来的时间纯粹是在空等。
         if round.intent.selects() && !round.picked && round.measured >= round.quick {
@@ -1307,7 +1471,7 @@ impl Engine {
                 .failed
                 .iter()
                 .take(3)
-                .map(|name| short_name(name))
+                .map(|(name, error)| format!("{}（{}）", short_name(name), short_error(error)))
                 .collect();
             self.push_log(
                 "warn",
@@ -1317,6 +1481,13 @@ impl Engine {
                     shown.join("、")
                 ),
             );
+            // 失败原因单独再记一条：节点名太长时前一条会被截断，排查要看到完整报错。
+            if let Some((name, error)) = round.failed.first() {
+                self.push_log(
+                    "warn",
+                    &format!("节点不通示例 {}: {error}", short_name(name)),
+                );
+            }
         }
         // 后面补测的节点里如果明显更快才换：只快几毫秒不值得让新连接换出口。
         if round.intent.selects() {
@@ -1411,7 +1582,11 @@ impl Engine {
         let mut core = CoreProcess::spawn(&exe, self.store.data_dir(), &path)
             .map_err(|error| format!("拉起测速内核失败: {error}"))?;
         let client = CoreClient::new(config_settings.control_port, &self.secret);
-        if let Err(error) = client.wait_ready(READY_TIMEOUT, || core.alive()).await {
+        let shared = self.shared.clone();
+        if let Err(error) = client
+            .wait_ready_cancelled(READY_TIMEOUT, || core.alive(), || shared.test_cancelled())
+            .await
+        {
             let _ = core.stop().await;
             return Err(format!("测速内核启动失败: {error}"));
         }
@@ -1474,6 +1649,21 @@ impl Engine {
                     .partial_cmp(&right.avg.unwrap_or(f64::INFINITY))
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
+    }
+
+    /// 当前可选的最快线路：跳过最近被判失效的节点（例如数据面一直报错的 hy2）。
+    ///
+    /// 自动选路不能只看分数：刚被换走的死节点延迟还是最低的，不排除的话
+    /// 下一轮又把它选回来，用户看到的就是「自动切换来切换去都上不了网」。
+    fn fastest_usable_node(&self) -> Option<String> {
+        let now = now_ms();
+        let usable: Vec<NodeLatency> = self
+            .latencies
+            .iter()
+            .filter(|row| !self.dead.is_dead(&row.name, now))
+            .cloned()
+            .collect();
+        xf_core::session::fastest_node(&usable)
     }
 
     /// 改设置：落盘，然后按新设置重建内核。
@@ -1553,7 +1743,7 @@ impl Engine {
         if respect_pin && self.settings.pinned_node && self.selected.is_some() {
             return Ok(self.selected.clone());
         }
-        let best = xf_core::session::fastest_node(&self.latencies);
+        let best = self.fastest_usable_node();
         let Some(name) = best.clone() else {
             return Ok(None);
         };
@@ -1592,7 +1782,7 @@ impl Engine {
         if respect_pin && self.settings.pinned_node && self.selected.is_some() {
             return Ok(self.selected.clone());
         }
-        let Some(best) = xf_core::session::fastest_node(&self.latencies) else {
+        let Some(best) = self.fastest_usable_node() else {
             return Ok(None);
         };
         let current = self.selected.clone();
@@ -1719,12 +1909,34 @@ impl Engine {
         if self.connected {
             let client = self
                 .client
-                .as_ref()
+                .clone()
                 .ok_or_else(|| "内核未启动".to_string())?;
             client
                 .select("GAME", name)
                 .await
-                .map_err(|error| format!("切换节点失败: {error}"))?;
+                .map_err(|error| format!("切换节点 {name} 失败: {error}"))?;
+            // 确认内核真的切过去了：返回成功但分组仍指向旧线路（或 AUTO）时，
+            // 界面显示新节点、实际流量还走旧节点，用户看到的就是「切了节点不能上网」。
+            match client.selection("GAME").await {
+                Ok(Some(current)) if current != name => {
+                    return Err(format!("内核选线未生效: 期望 {name}，实际为 {current}"));
+                }
+                Err(error) => {
+                    self.push_log(
+                        "warn",
+                        &format!("读取内核当前线路失败（切换结果未核对）: {error}"),
+                    );
+                }
+                _ => {}
+            }
+            // 已建立的连接还挂在旧节点上：不关掉的话浏览器继续用旧长连接，
+            // 切了节点也打不开网页。关闭后应用重新建连就会直接走新节点。
+            if let Err(error) = client.close_connections().await {
+                self.push_log(
+                    "warn",
+                    &format!("关闭旧连接失败（切换线路后请稍候重试）: {error}"),
+                );
+            }
         }
         self.selected = Some(name.to_string());
         self.settings.selected_node = name.to_string();
@@ -1790,8 +2002,8 @@ impl Engine {
         let Some(client) = self.client.as_ref().cloned() else {
             return HealthOutcome::Failed;
         };
-        if client.version().await.is_err() {
-            self.push_log("error", "内核接口无响应");
+        if let Err(error) = client.version().await {
+            self.push_log("error", &format!("内核接口无响应: {error}"));
             return self.register_failure();
         }
         // 没有选中记录（例如刚刷新过订阅）时退到第一条：宁可探测一条近似线路，
@@ -1834,7 +2046,7 @@ impl Engine {
                     return HealthOutcome::Failed;
                 }
                 self.node_failures = 0;
-                self.dead.mark(&name, now_ms());
+                self.mark_node_dead_with_peers(&name, now_ms());
                 // 先换一条能用的线路，比整体重建便宜得多（重建要断网十秒）。
                 if self.switch_node().await {
                     self.health.reset();
@@ -1856,14 +2068,19 @@ impl Engine {
         timeout_ms: u64,
     ) -> Result<u64, String> {
         let urls = probe_urls(&self.settings.test_url, &BACKUP_TEST_URLS);
+        let shared = self.shared.clone();
         let mut last_error = String::from("探测失败");
         for url in urls {
-            // 退出/断开时探测要立刻收手：这里每换一个目标最多要等 9 秒，
+            // 退出/断开/点建连时探测要立刻收手：这里每换一个目标最多要等 9 秒，
             // 三个目标串起来会把断开任务堵在引擎锁外面（窗口 8 秒后强关，代理就留住了）。
             if self.shared.test_cancelled() {
                 return Err("探测已取消".to_string());
             }
-            match client.proxy_delay(name, &url, timeout_ms).await {
+            let outcome = tokio::select! {
+                result = client.proxy_delay(name, &url, timeout_ms) => result,
+                _ = wait_cancelled(Some(shared.as_ref())) => return Err("探测已取消".to_string()),
+            };
+            match outcome {
                 Ok(delay) => return Ok(delay),
                 Err(error) => last_error = error.to_string(),
             }
@@ -1909,6 +2126,50 @@ impl Engine {
                 false
             }
         }
+    }
+
+    /// 标记当前节点失效，并把同服务器同端口的别名一起标上。
+    ///
+    /// 订阅里同一台机器常有多个名字（「新加坡1/2/3/4 | 高速专线-hy2」），
+    /// 只标一个的话自动选路马上跳到它的别名，再次撞上同一台机器的流上限。
+    fn mark_node_dead_with_peers(&mut self, name: &str, now: i64) {
+        self.dead.mark(name, now);
+        let Some(node) = self.nodes.iter().find(|item| item.name == name) else {
+            return;
+        };
+        let server = node.server.clone();
+        let port = node.port;
+        let peers: Vec<String> = self
+            .nodes
+            .iter()
+            .filter(|item| item.server == server && item.port == port)
+            .map(|item| item.name.clone())
+            .collect();
+        for peer in peers {
+            self.dead.mark(&peer, now);
+        }
+    }
+
+    /// 看一眼内核新产生的日志：连续出现 GAME 出站失败就判当前节点数据面不可用。
+    ///
+    /// 延迟探测只开一条流，测不出「服务端流上限 / 并发连接全失败」这类问题；
+    /// 真实流量失败只写在内核日志里，不盯住它就会一直挂在一条打不开网页的线路上。
+    fn check_core_data_errors(&mut self, now: i64) -> Option<DataErrorBurst> {
+        let lines = self
+            .core
+            .as_ref()
+            .map(|core| core.logs_since(self.last_core_log_seq))
+            .unwrap_or_default();
+        let mut burst = None;
+        for item in lines {
+            self.last_core_log_seq = self.last_core_log_seq.max(item.seq);
+            // 找到一次故障后仍然把这一批读完：游标要推进到最后一行，
+            // 否则下一拍会把同一批旧节点的报错算到刚切过去的新节点头上。
+            if burst.is_none() {
+                burst = self.data_errors.record(now, &item.line);
+            }
+        }
+        burst
     }
 
     fn core_alive(&mut self) -> bool {
@@ -1959,7 +2220,35 @@ impl Engine {
             self.handle_core_exit(now).await;
             return "core-exit";
         }
-        if now - self.last_health_at >= HEALTH_INTERVAL_MS {
+        // 内核日志里连续出现走 GAME 的出站失败（too many open streams / 超时等）：
+        // 延迟探测可能还是通的，但真实浏览已经打不开，必须当作当前线路失效处理。
+        if let Some(burst) = self.check_core_data_errors(now) {
+            let name = self
+                .selected
+                .clone()
+                .or_else(|| self.nodes.first().map(|node| node.name.clone()))
+                .unwrap_or_else(|| "当前线路".to_string());
+            self.push_log(
+                "error",
+                &format!(
+                    "节点 {} 数据面异常: {} 条连接失败（{} 秒内），最近错误: {}；正在自动换线",
+                    short_name(&name),
+                    burst.count,
+                    DATA_ERROR_WINDOW_MS / 1000,
+                    short_error(&burst.sample)
+                ),
+            );
+            self.mark_node_dead_with_peers(&name, now);
+            if self.switch_node().await {
+                self.data_errors.reset();
+                self.health.reset();
+                return "data-error-switch";
+            }
+            self.push_log("warn", "没有可替换的备选线路，正在重建连接");
+            self.recover(RecoverReason::Line, now).await;
+            return "data-error-recover";
+        }
+        if !testing && now - self.last_health_at >= HEALTH_INTERVAL_MS {
             self.last_health_at = now;
             match self.health_check().await {
                 HealthOutcome::Healthy => {}
@@ -2156,42 +2445,47 @@ impl Engine {
             &targets[1..],
         )
         .await;
-        let mut current: Option<NodeLatency> = None;
+        let mut current: Option<NodeProbe> = None;
         for item in results {
-            if item.name == name {
+            if item.latency.name == name {
                 current = Some(item);
                 continue;
             }
             // 候选探不通不改写旧数据：一次失败说明不了什么，换线仍然只看当前线路。
-            if item.avg.is_some() {
-                self.record_latency(item);
+            if item.latency.avg.is_some() {
+                self.record_latency(item.latency);
             }
         }
         let Some(current) = current else {
             return false;
         };
-        if current.avg.is_some() {
+        if current.latency.avg.is_some() {
             // 轻量探测能通就说明线路可用：把两路失败计数与「需要重建」计数一起清掉。
             // 否则心跳侧早先的失败会继续累计，线路明明能用也会被整体重建一次。
             self.node_failures = 0;
             self.probe_failures = 0;
             self.health.reset();
             self.recovery.settle_stable(now_ms());
-            self.record_latency(current);
+            self.record_latency(current.latency);
             return true;
         }
         // 轻量轮与心跳各算各的连续失败：同一拍里两路各超时一次不算"连续两次"。
         self.probe_failures += 1;
+        let detail = current
+            .error
+            .unwrap_or_else(|| "主目标与备选目标都没测通".to_string());
         self.push_log(
             "warn",
             &format!(
-                "当前线路探测失败 {}/{}: 主目标与备选目标都没测通",
-                self.probe_failures, NODE_FAILURE_THRESHOLD
+                "当前线路探测失败 {}/{}: {}",
+                self.probe_failures,
+                NODE_FAILURE_THRESHOLD,
+                short_error(&detail)
             ),
         );
         if self.probe_failures >= NODE_FAILURE_THRESHOLD {
             self.probe_failures = 0;
-            self.dead.mark(&name, now_ms());
+            self.mark_node_dead_with_peers(&name, now_ms());
             self.switch_node().await;
         }
         false
@@ -2199,11 +2493,13 @@ impl Engine {
 
     /// 分数最低的几条候选线路，供轻量轮做同一时刻的对照。
     fn best_candidates(&self, limit: usize) -> Vec<String> {
+        let now = now_ms();
         let mut rows: Vec<&NodeLatency> = self
             .latencies
             .iter()
             .filter(|row| row.avg.is_some())
             .filter(|row| Some(row.name.as_str()) != self.selected.as_deref())
+            .filter(|row| !self.dead.is_dead(&row.name, now))
             .collect();
         rows.sort_by(|left, right| {
             left.score
@@ -2218,7 +2514,7 @@ impl Engine {
 
     /// 换到实测可用、延迟最低的另一条线路；没有就不动（交回上层整体重建）。
     async fn switch_node(&mut self) -> bool {
-        let Some(client) = self.client.as_ref().cloned() else {
+        let Some(client) = self.client.clone() else {
             return false;
         };
         let target = pick_switch_target(
@@ -2230,8 +2526,13 @@ impl Engine {
         let Some(name) = target else {
             return false;
         };
-        if client.select("GAME", &name).await.is_err() {
+        if let Err(error) = client.select("GAME", &name).await {
+            self.push_log("error", &format!("切换线路 {name} 失败: {error}"));
             return false;
+        }
+        // 同样把旧连接关掉：旧节点已经判定不可用，继续挂着只会让页面一直转圈。
+        if let Err(error) = client.close_connections().await {
+            self.push_log("warn", &format!("关闭旧连接失败: {error}"));
         }
         let from = self.selected.clone();
         self.selected = Some(name.clone());
@@ -2242,7 +2543,17 @@ impl Engine {
         self.switch_guard.record_switch(from.as_deref(), now_ms());
         self.quick_confirm_at = None;
         self.last_switch_hold = None;
-        self.push_log("switch", &format!("当前线路不可用，已切换到 {name}"));
+        let ms = self.latency_of(&name).unwrap_or(0.0);
+        self.push_log(
+            "switch",
+            &format!(
+                "当前线路不可用，已切换到 {name}（{ms:.0}ms）{}",
+                match from.as_deref() {
+                    Some(old) => format!("，原线路 {old}"),
+                    None => String::new(),
+                }
+            ),
+        );
         true
     }
 
@@ -2298,14 +2609,35 @@ impl Engine {
 
     /// 内核自己退出了：按十分钟内的退出次数决定重启还是放弃。
     async fn handle_core_exit(&mut self, now: i64) {
+        let tail = self
+            .core_logs()
+            .iter()
+            .rev()
+            .take(3)
+            .map(|item| item.line.clone())
+            .collect::<Vec<_>>()
+            .join(" | ");
         match core_exit_action(&mut self.core_restarts, now) {
             CoreExitAction::Stop => {
-                self.push_log("error", "内核反复退出，已停止自动重启，请检查日志");
+                self.push_log(
+                    "error",
+                    &format!(
+                        "内核反复退出（10 分钟内 {} 次），已停止自动重启，请检查日志。最近内核输出: {}",
+                        self.core_restarts.len(),
+                        if tail.is_empty() { "（无）" } else { &tail }
+                    ),
+                );
                 self.health.reset();
                 let _ = self.disconnect().await;
             }
             CoreExitAction::Restart => {
-                self.push_log("error", "内核意外退出，正在自动重启");
+                self.push_log(
+                    "error",
+                    &format!(
+                        "内核意外退出，正在自动重启。最近内核输出: {}",
+                        if tail.is_empty() { "（无）" } else { &tail }
+                    ),
+                );
                 let mode = self.mode;
                 let target = self.target.clone();
                 let _ = self.disconnect().await;
@@ -2514,8 +2846,8 @@ mod tests {
         assert_eq!(shared.connected_since(), None);
     }
 
-    /// 日志时间必须是本地钟点：以前写的是 UTC ISO，比本地慢 8 小时，
-    /// 用户拿日志对时间永远对不上现场。
+    /// 日志时间必须是本地钟点（带毫秒）：以前写的是 UTC ISO，比本地慢 8 小时，
+    /// 用户拿日志对时间永远对不上现场；毫秒用于看清同一秒里的先后顺序。
     #[test]
     fn log_time_is_local_wall_clock() {
         let mut engine = engine_with_nodes(&["香港 01"]);
@@ -2525,7 +2857,7 @@ mod tests {
             .last()
             .map(|item| item.at.clone())
             .unwrap_or_default();
-        assert_eq!(at.len(), "2026-12-11 11:27:40".len(), "{at}");
+        assert_eq!(at.len(), "2026-12-11 11:27:40.123".len(), "{at}");
         assert!(
             at.contains(' ') && !at.contains('T') && !at.contains('Z'),
             "{at}"
@@ -2981,5 +3313,45 @@ mod tests {
         engine.shared.down_bps.store(0, Ordering::SeqCst);
         assert!(!engine.probe_current().await);
         assert!(engine.health_check().await == HealthOutcome::Failed);
+    }
+
+    /// 数据面故障要连带同服务器同端口的别名一起标失效，自动选路也要跳过它们：
+    /// 否则自动选路马上又跳回同一台机器的另一个名字，页面继续打不开。
+    #[test]
+    fn marking_a_data_plane_failure_covers_server_peers_and_auto_pick() {
+        let mut engine = engine_with_nodes(&["香港 01", "香港 02", "日本 03"]);
+        engine.nodes[1].port = engine.nodes[0].port;
+        engine.latencies = vec![
+            latency("香港 01", 30.0),
+            latency("香港 02", 40.0),
+            latency("日本 03", 150.0),
+        ];
+        engine.selected = Some("香港 01".to_string());
+        engine.mark_node_dead_with_peers("香港 01", now_ms());
+        assert!(
+            engine.dead.is_dead("香港 02", now_ms()),
+            "同机别名应一起失效"
+        );
+        assert!(!engine.dead.is_dead("日本 03", now_ms()));
+        assert_eq!(
+            engine.fastest_usable_node().as_deref(),
+            Some("日本 03"),
+            "自动选路不能再把同机别名选回来"
+        );
+    }
+
+    /// 取消标记要被 measure_batch 的等待逻辑立刻看到：点加速/停止不用等探测超时。
+    #[tokio::test]
+    async fn waiting_for_cancel_returns_as_soon_as_the_flag_is_set() {
+        let shared = Arc::new(SharedStatus::default());
+        shared.cancel_test();
+        let started = std::time::Instant::now();
+        tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            wait_cancelled(Some(shared.as_ref())),
+        )
+        .await
+        .expect("取消后应立即返回");
+        assert!(started.elapsed() < std::time::Duration::from_millis(500));
     }
 }

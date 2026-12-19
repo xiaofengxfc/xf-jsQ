@@ -4,10 +4,11 @@
 use xf_core::latency::BACKUP_TEST_URLS;
 use xf_core::session::{
     auto_round_plan, core_exit_action, decisive_lead, fastest_node, full_test_not_before,
-    health_gap_is_wake, merge_latency, merge_probe_failure, network_busy, pick_recovery_node,
-    pick_switch_target, probe_urls, should_run_full_test, switch_waits_for_idle, test_order,
-    worth_switching, AutoRound, CoreExitAction, DeadNodes, HealthCounter, NodeLatency,
-    RecoverAction, RecoverReason, RecoveryState, SwitchGuard, SwitchHold, FULL_TEST_FLOOR_MS,
+    health_gap_is_wake, is_data_plane_error, merge_latency, merge_probe_failure, network_busy,
+    pick_recovery_node, pick_switch_target, probe_urls, should_run_full_test,
+    switch_waits_for_idle, test_order, worth_switching, AutoRound, CoreExitAction, DataErrorWatch,
+    DeadNodes, HealthCounter, NodeLatency, RecoverAction, RecoverReason, RecoveryState,
+    SwitchGuard, SwitchHold, DATA_ERROR_LIMIT, DATA_ERROR_WINDOW_MS, FULL_TEST_FLOOR_MS,
     NETWORK_BUSY_BYTES_PER_SEC, SWITCH_BACKOFF_MS, SWITCH_COOLDOWN_MS,
 };
 
@@ -514,4 +515,80 @@ fn a_decisive_lead_asks_for_an_early_confirmation_probe() {
     assert!(!decisive_lead(Some(100.0), 75.0));
     // 没有当前线路/没有可用对照时不抢跑。
     assert!(!decisive_lead(None, 60.0));
+}
+
+// ---------------------------------------------------------------- 数据面故障
+
+#[test]
+fn data_plane_errors_only_count_game_outbound_failures() {
+    assert!(is_data_plane_error(
+        "[warning] [TCP] dial GAME (match Match/) 127.0.0.1:1 --> x:443 error: too many open streams"
+    ));
+    assert!(is_data_plane_error(
+        "[warning] [TCP] dial GAME mihomo --> 1.1.1.1:443 error: context deadline exceeded"
+    ));
+    // 直连失败是本地网络/目标站点自己的问题，不能拿来判节点不可用。
+    assert!(!is_data_plane_error(
+        "[warning] [TCP] dial DIRECT (match DomainSuffix/cn) 127.0.0.1:1 --> x:80 error: i/o timeout"
+    ));
+    // 普通信息行不算。
+    assert!(!is_data_plane_error("[info] [TCP] x using GAME[香港 01]"));
+}
+
+#[test]
+fn a_burst_of_data_plane_errors_warns_once_with_the_real_reason() {
+    let mut watch = DataErrorWatch::default();
+    let line = "[warning] [TCP] dial GAME (match Match/) 127.0.0.1:1 --> x:443 error: too many open streams";
+    for index in 0..DATA_ERROR_LIMIT - 1 {
+        assert!(
+            watch.record(1_000 + index as i64, line).is_none(),
+            "还没到阈值不该报故障"
+        );
+    }
+    assert_eq!(watch.count(), DATA_ERROR_LIMIT - 1);
+    let burst = watch
+        .record(1_000 + DATA_ERROR_LIMIT as i64, line)
+        .expect("达到阈值应报故障");
+    assert_eq!(burst.count, DATA_ERROR_LIMIT);
+    assert!(
+        burst.sample.contains("too many open streams"),
+        "{}",
+        burst.sample
+    );
+    // 报过一次后窗口清空：同一批错误不会连续触发换线。
+    assert_eq!(watch.count(), 0);
+}
+
+#[test]
+fn stale_data_plane_errors_age_out_of_the_window() {
+    let mut watch = DataErrorWatch::default();
+    let line = "[warning] [TCP] dial GAME (match Match/) 127.0.0.1:1 --> x:443 error: i/o timeout";
+    for index in 0..DATA_ERROR_LIMIT - 1 {
+        assert!(watch.record(1_000, line).is_none());
+        let _ = index;
+    }
+    // 隔了超过窗口时间再来一条：旧记录已经淡出，不该凑成一次故障。
+    assert!(watch
+        .record(1_000 + DATA_ERROR_WINDOW_MS + 1, line)
+        .is_none());
+    assert_eq!(watch.count(), 1);
+}
+
+#[test]
+fn rescue_switch_skips_lines_whose_score_was_invalidated() {
+    let mut dead = DeadNodes::default();
+    let mut broken = latency("香港 01", Some(50.0));
+    broken.score = f64::INFINITY;
+    let nodes = vec![broken, latency("日本 02", Some(80.0))];
+    assert_eq!(
+        pick_switch_target(Some("美国 03"), &nodes, &dead, 0),
+        Some("日本 02".to_string()),
+        "分数作废说明这一轮没测通，不能当作救援目标"
+    );
+    dead.mark("日本 02", 0);
+    assert_eq!(
+        pick_switch_target(Some("美国 03"), &nodes, &dead, 0),
+        None,
+        "剩下的候选分数无效时宁可不动，交给上层整体重建"
+    );
 }

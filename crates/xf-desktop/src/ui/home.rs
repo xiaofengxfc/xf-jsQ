@@ -68,6 +68,8 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                     ui.label(bold(
                         if !ready {
                             "正在读取引擎状态…"
+                        } else if busy {
+                            "正在启动代理，请稍候…"
                         } else if node_count == 0 {
                             "还没有导入订阅"
                         } else {
@@ -79,7 +81,11 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
                     ui.add_space(3.0);
                     ui.label(
                         RichText::new(if ready {
-                            format!("节点 {node_count} 个 · {net}")
+                            if busy {
+                                "正在清理后台测速并拉起内核…".to_string()
+                            } else {
+                                format!("节点 {node_count} 个 · {net}")
+                            }
                         } else {
                             "正在加载本地数据".to_string()
                         })

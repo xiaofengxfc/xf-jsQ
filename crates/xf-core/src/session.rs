@@ -254,6 +254,90 @@ impl DeadNodes {
     }
 }
 
+// ---------------------------------------------------------------- 数据面故障
+
+/// 节点「测速能通、实际用起来不通」的窗口。
+///
+/// hysteria2 等节点可能出现 `/proxies/<name>/delay` 测速正常，但真实浏览时内核
+/// 连续报 `too many open streams` / `context deadline exceeded`：延迟测试只开一条流，
+/// 测不出服务端的并发流上限。这类故障只在内核日志里，应用必须盯住它并换走，
+/// 否则用户看到的就是「自动切换了节点，但完全打不开网页」。
+pub const DATA_ERROR_WINDOW_MS: i64 = 15_000;
+/// 窗口内这么多条 GAME 出站错误就判当前节点数据面不可用。
+pub const DATA_ERROR_LIMIT: usize = 8;
+
+/// 内核日志里这一行是不是「走 GAME 的流量出不去」。
+///
+/// 只看 `dial GAME` 的出站失败：直连（DIRECT）失败是本地网络或目标站点自己的问题，
+/// 不能拿来判节点；慢节点偶发一两条超时也要容忍，所以判定还要靠窗口内的条数。
+pub fn is_data_plane_error(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    if !lower.contains("dial game") {
+        return false;
+    }
+    [
+        "too many open streams",
+        "too many streams",
+        "stream limit",
+        "context deadline exceeded",
+        "i/o timeout",
+        "connect error",
+        "connection reset",
+        "broken pipe",
+        "read: connection refused",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+/// 窗口内连续的数据面失败达到阈值时给出的摘要（用于日志与告警）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DataErrorBurst {
+    pub count: usize,
+    pub sample: String,
+}
+
+/// 盯住内核日志里的数据面错误：同一节点在短窗口内连续失败就报一次。
+///
+/// 只记时间戳和最后一条错误原文：日志是给用户看和报障的，必须写清到底是哪种失败
+/// （`too many open streams` 与 `i/o timeout` 的处置完全不同）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DataErrorWatch {
+    events: Vec<i64>,
+    last_line: String,
+}
+
+impl DataErrorWatch {
+    pub fn reset(&mut self) {
+        self.events.clear();
+        self.last_line.clear();
+    }
+
+    /// 记一行内核日志。返回 `Some` 表示窗口内已形成故障，调用方应该换线。
+    pub fn record(&mut self, now: i64, line: &str) -> Option<DataErrorBurst> {
+        if !is_data_plane_error(line) {
+            return None;
+        }
+        self.events.retain(|at| now - *at <= DATA_ERROR_WINDOW_MS);
+        self.events.push(now);
+        self.last_line = line.trim().to_string();
+        if self.events.len() < DATA_ERROR_LIMIT {
+            return None;
+        }
+        let count = self.events.len();
+        self.events.clear();
+        Some(DataErrorBurst {
+            count,
+            sample: self.last_line.clone(),
+        })
+    }
+
+    /// 当前窗口内累计的失败条数（排查与界面提示用）。
+    pub fn count(&self) -> usize {
+        self.events.len()
+    }
+}
+
 /// 恢复时优先选没被判定失效过的节点；全都失效就退回原本的顺序。
 pub fn pick_recovery_node(
     nodes: &[String],
@@ -497,6 +581,9 @@ pub fn pick_switch_target(
         .iter()
         .filter(|node| Some(node.name.as_str()) != current)
         .filter(|node| node.avg.is_some())
+        // 分数作废（无穷大）说明这一轮没测通，只是先留着旧延迟给界面看：
+        // 拿它当救援目标等于从一条不通的线路跳到另一条不通的线路。
+        .filter(|node| node.score.is_finite())
         .filter(|node| !dead.is_dead(&node.name, now))
         .collect();
     candidates.sort_by(|left, right| {

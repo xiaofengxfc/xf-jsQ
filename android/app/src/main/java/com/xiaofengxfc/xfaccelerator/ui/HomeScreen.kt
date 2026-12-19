@@ -41,7 +41,9 @@ fun HomeScreen(state: XfUiState) {
     val connecting = snapshot?.connecting ?: false
     // 切模式那两秒 connected 已经是 false：状态胶囊也别翻成「未代理」。
     val restarting = snapshot?.restarting == true
-    val busy = connecting || snapshot?.busy != null || state.busyLabel != null || restarting
+    // 启动预热/后台测速（busy = "test"）不该挡住开机加速：点下模式会立刻取消那一轮并建连。
+    val busy = connecting || (snapshot?.busy != null && snapshot.busy != "test") ||
+        state.busyLabel != null || restarting
 
     // 秒表在本地跑：statusJson 每 1.5 秒才轮询一次，跟着它跳会看到「两秒跳一格」。
     var now by remember { mutableStateOf(System.currentTimeMillis()) }

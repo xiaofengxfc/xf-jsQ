@@ -134,6 +134,19 @@ pub fn local_datetime(ms: i64) -> String {
         .unwrap_or_default()
 }
 
+/// 本地时区的 `YYYY-MM-DD HH:MM:SS.mmm`：日志里要看清先后顺序，
+/// 同一秒内的「点击 → 建连 → 选线」只有毫秒才能区分。
+pub fn local_datetime_ms(ms: i64) -> String {
+    DateTime::<Utc>::from_timestamp_millis(ms)
+        .map(|moment| {
+            moment
+                .with_timezone(&Local)
+                .format("%Y-%m-%d %H:%M:%S%.3f")
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+
 /// 与旧版 `new Date(ms).toISOString()` 对齐：毫秒精度、UTC、带 Z。
 pub fn iso_from_ms(ms: i64) -> String {
     DateTime::<Utc>::from_timestamp_millis(ms)

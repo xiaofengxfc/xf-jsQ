@@ -298,7 +298,9 @@ class XfUiState(
             return
         }
         val busy = current?.busy
-        if (busy != null) {
+        // 测速中（busy="test"）用户点加速是明确动作：直接开始连接，由 beginConnect 作废那一轮，
+        // 不能拦成「正在处理：test，请稍后」——启动预热那十几秒里点代理看起来就像没反应。
+        if (busy != null && busy != "test") {
             message = "正在处理：$busy，请稍后"
             return
         }
@@ -449,6 +451,48 @@ class XfUiState(
                 .onFailure { message = "切换节点失败：${it.message}" }
                 .onSuccess { message = if (name.isEmpty()) "已回到自动选择" else "已切到 $name" }
             refreshSnapshot()
+        }
+    }
+
+    /** 最近一次「下载日志」保存到的路径：显示在日志上方供用户去文件管理器查找。 */
+    var exportedLogPath by mutableStateOf<String?>(null)
+        private set
+
+    /** 下载日志：存到系统下载目录，不弹分享；把实际保存路径显示出来。 */
+    fun downloadLogs() {
+        scope.launch {
+            val result = runCatching {
+                withContext(Dispatchers.IO) { AppController.exportLogs(toDownloads = true) }
+            }
+            result
+                .onSuccess { export ->
+                    exportedLogPath = if (export.inDownloads) export.path else "${export.path}（系统下载目录不可用，已存到应用目录）"
+                    message = "日志已下载：${export.path}"
+                }
+                .onFailure { message = "下载日志失败：${it.message}" }
+        }
+    }
+
+    /** 分享日志：导出后拉起系统分享，供用户发给排障的人。 */
+    fun shareLogs() {
+        scope.launch {
+            val result = runCatching {
+                withContext(Dispatchers.IO) { AppController.exportLogs(toDownloads = false) }
+            }
+            result
+                .onFailure { message = "分享日志失败：${it.message}" }
+                .onSuccess { export ->
+                    message = "正在分享日志：${export.path}"
+                    runCatching {
+                        val intent = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_STREAM, export.uri)
+                            putExtra(Intent.EXTRA_SUBJECT, "XF Accelerator 诊断日志")
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        activity.startActivity(Intent.createChooser(intent, "分享诊断日志"))
+                    }.onFailure { message = "分享不可用：${it.message}（日志已保存在 ${export.path}）" }
+                }
         }
     }
 

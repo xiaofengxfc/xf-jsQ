@@ -323,7 +323,9 @@ impl XfApp {
             }
             // 只填延迟、不改用户的线路偏好：偏好留给建连时的 `initial_node` 决定。
             if let Err(error) = guard.start_test(TestIntent::MeasureOnly).await {
-                guard.push_log("warn", &format!("启动测速未能开始: {error}"));
+                if !error.contains("取消") {
+                    guard.push_log("warn", &format!("启动测速未能开始: {error}"));
+                }
             }
         });
     }
@@ -338,6 +340,51 @@ impl XfApp {
         });
     }
 
+    /// 下载诊断日志：把程序日志、内核日志（含历史文件）与环境信息写成一个文本文件，
+    /// 写好后打开所在文件夹，用户可以直接把文件发给排障的人。
+    pub fn download_logs(&mut self) {
+        let snapshot = self.snapshot.clone();
+        let header = format!(
+            "程序版本: {}\n连接状态: {}\n代理目标: {}\n当前线路: {}\n接管方式: {}\n本地代理端口: {}\n内核版本: {}\n节点数量: {}\n网络: {}\n数据目录: {}",
+            env!("CARGO_PKG_VERSION"),
+            snapshot
+                .as_ref()
+                .map(|item| if item.connected { "已连接" } else { "未连接" })
+                .unwrap_or("未知"),
+            snapshot
+                .as_ref()
+                .map(|item| item.target_label.clone())
+                .unwrap_or_default(),
+            snapshot
+                .as_ref()
+                .and_then(|item| item.selected.clone())
+                .unwrap_or_else(|| "自动选择".to_string()),
+            snapshot
+                .as_ref()
+                .map(|item| if item.mode_tun { "TUN" } else { "系统代理" })
+                .unwrap_or("未知"),
+            snapshot.as_ref().map(|item| item.mixed_port).unwrap_or(0),
+            snapshot
+                .as_ref()
+                .and_then(|item| item.core_version.clone())
+                .unwrap_or_else(|| "未连接".to_string()),
+            snapshot.as_ref().map(|item| item.nodes.len()).unwrap_or(0),
+            snapshot
+                .as_ref()
+                .map(|item| item.net.clone())
+                .unwrap_or_default(),
+            self.store.data_dir().display()
+        );
+        match self.store.export_logs(&header) {
+            Ok(path) => {
+                let text = path.to_string_lossy().to_string();
+                let _ = xf_win::admin::reveal_in_folder(&text);
+                self.toast(format!("日志已下载: {text}"), false);
+            }
+            Err(error) => self.toast(format!("下载日志失败: {error}"), true),
+        }
+    }
+
     fn busy(&self) -> bool {
         self.op_busy.load(Ordering::SeqCst)
     }
@@ -347,8 +394,12 @@ impl XfApp {
             return;
         }
         self.op_busy.store(true, Ordering::SeqCst);
+        // 后台正在跑的测速（启动预热/定时测速）会一直占着引擎锁：
+        // 不先让它收手，点下去要等当前这一批探测超时完才开始建连，感觉像「点了没反应」。
+        self.shared.request_connect();
         let engine = self.engine.clone();
         let busy = self.op_busy.clone();
+        let shared = self.shared.clone();
         let tunnel = if self.tun_mode {
             xf_core::config::TunnelMode::Tun
         } else {
@@ -357,6 +408,9 @@ impl XfApp {
         self.runtime.spawn(async move {
             let mut guard = engine.lock().await;
             let result = guard.connect_or_switch(tunnel, target).await;
+            // 建连流程结束后把取消标记复位，别让下一轮后台测速一启动就被判「已取消」。
+            shared.clear_cancel();
+            shared.clear_connect_pending();
             match result {
                 Ok(()) => {
                     // 刚连上就起一轮测速：首批（上次最快的几条）测完立刻选线，
@@ -1063,17 +1117,27 @@ impl XfApp {
                 .logs
                 .iter()
                 .rev()
-                .take(300)
+                .take(500)
                 .rev()
-                .map(|line| (line.level.clone(), format!("{} {}", line.at, line.line)))
+                .map(|line| {
+                    (
+                        line.level.clone(),
+                        format!("{} [{}] {}", line.at, line.level, line.line),
+                    )
+                })
                 .collect(),
             core_logs: guard
                 .core_logs()
                 .iter()
                 .rev()
-                .take(300)
+                .take(500)
                 .rev()
-                .map(|line| (line.level.clone(), format!("{} {}", line.at, line.line)))
+                .map(|line| {
+                    (
+                        line.level.clone(),
+                        format!("{} [{}] {}", line.at, line.level, line.line),
+                    )
+                })
                 .collect(),
         });
         // 连接时可能把不支持的 TUN 偏好回退为系统代理（或按设置重建后换了模式），

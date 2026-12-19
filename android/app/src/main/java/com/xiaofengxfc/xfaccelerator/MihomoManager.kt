@@ -345,6 +345,12 @@ object MihomoManager {
         val encoded = URLEncoder.encode(group, "UTF-8").replace("+", "%20")
         val body = org.json.JSONObject().put("name", name).toString()
         request("/proxies/" + encoded, "PUT", body, 5000)
+        // 换线只改变之后新建连接走的出口：旧连接仍挂在原节点上，浏览器继续用它们时
+        // 看起来就是「切了节点还是打不开」。切完立刻关掉已有连接，让应用重新建连走新节点。
+        try {
+            request("/connections", "DELETE", timeoutMs = 3000)
+        } catch (_: Exception) {
+        }
     }
 
     fun readLogTail(maxLines: Int = 120): List<String> {
@@ -354,6 +360,29 @@ object MihomoManager {
             file.readLines(Charsets.UTF_8).takeLast(maxLines)
         } catch (_: Exception) {
             emptyList()
+        }
+    }
+
+    /**
+     * 从上次位置读内核日志的新增部分，返回（文本, 新游标）。
+     * 单次最多读 256KB：日志暴涨时不会一口气把内存吃光，下一拍接着读即可。
+     */
+    fun readLogSince(offset: Long): Pair<String, Long> {
+        return try {
+            val file = logFile ?: return "" to offset
+            if (!file.exists()) return "" to 0L
+            val length = file.length()
+            val start = if (offset < 0 || offset > length) 0L else offset
+            val want = (length - start).coerceAtMost(256L * 1024L).toInt()
+            if (want <= 0) return "" to start
+            java.io.RandomAccessFile(file, "r").use { raf ->
+                raf.seek(start)
+                val bytes = ByteArray(want)
+                val read = raf.read(bytes)
+                if (read <= 0) "" to start else String(bytes, 0, read, Charsets.UTF_8) to (start + read)
+            }
+        } catch (_: Exception) {
+            "" to offset
         }
     }
 

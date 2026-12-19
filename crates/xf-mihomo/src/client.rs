@@ -25,7 +25,10 @@ impl CoreError {
 
 impl fmt::Display for CoreError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.message)
+        match &self.code {
+            Some(code) => write!(formatter, "{}（HTTP {code}）", self.message),
+            None => formatter.write_str(&self.message),
+        }
     }
 }
 
@@ -68,6 +71,7 @@ impl CoreClient {
         body: Option<Value>,
         timeout: Duration,
     ) -> Result<Value, CoreError> {
+        let method_text = method.as_str().to_string();
         let mut builder = self
             .http
             .request(method, format!("{}{endpoint}", self.base))
@@ -78,8 +82,22 @@ impl CoreClient {
             builder = builder.json(&payload);
         }
         let response = builder.send().await.map_err(|error| {
-            // reqwest 的错误信息里带 URL 和原因，直接透出来便于排查。
-            CoreError::new(error.to_string())
+            // reqwest 的错误信息里带 URL 和原因，再补上「调了哪个接口」，
+            // 日志里才能一眼看出是内核没起来还是某个接口超时。
+            let mut detail = error.to_string();
+            let mut source = std::error::Error::source(&error);
+            while let Some(inner) = source {
+                let text = inner.to_string();
+                if !detail.contains(&text) {
+                    detail.push_str(": ");
+                    detail.push_str(&text);
+                }
+                source = inner.source();
+            }
+            CoreError::new(format!(
+                "{method_text} {endpoint} 请求失败（超时 {}ms）: {detail}",
+                timeout.as_millis()
+            ))
         })?;
         let status = response.status();
         let text = response.text().await.unwrap_or_default();
@@ -151,6 +169,22 @@ impl CoreClient {
             &format!("/proxies/{}", urlencode(group)),
             Some(serde_json::json!({ "name": name })),
             DEFAULT_TIMEOUT,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// 关掉内核当前所有已建立的连接。
+    ///
+    /// 换线只改变之后新建连接走的出口：浏览器/播放器手里那些已经连到旧节点的
+    /// 长连接还挂在那儿，用户看到的仍是「切了节点还是打不开」。切完线路立刻清一遍，
+    /// 让应用重新建连时直接走新节点；旧节点被判定失效时也不会有半截连接继续超时。
+    pub async fn close_connections(&self) -> Result<(), CoreError> {
+        self.request(
+            reqwest::Method::DELETE,
+            "/connections",
+            None,
+            Duration::from_secs(3),
         )
         .await
         .map(|_| ())
@@ -236,11 +270,27 @@ impl CoreClient {
     pub async fn wait_ready(
         &self,
         timeout: Duration,
+        alive: impl FnMut() -> bool,
+    ) -> Result<(), CoreError> {
+        self.wait_ready_cancelled(timeout, alive, || false).await
+    }
+
+    /// 同上，但用户点了建连/停止时能立刻放弃等待。
+    ///
+    /// 启动预热的临时内核可能正卡在等待接口就绪（最坏 20 秒），不响应取消的话
+    /// 用户的点击要等它耗完才能轮到建连。
+    pub async fn wait_ready_cancelled(
+        &self,
+        timeout: Duration,
         mut alive: impl FnMut() -> bool,
+        mut cancelled: impl FnMut() -> bool,
     ) -> Result<(), CoreError> {
         let deadline = tokio::time::Instant::now() + timeout;
         let mut last = String::from("尚未响应");
         while tokio::time::Instant::now() < deadline {
+            if cancelled() {
+                return Err(CoreError::new("等待已取消"));
+            }
             if !alive() {
                 return Err(CoreError::new(format!("进程已退出（{last}）")));
             }

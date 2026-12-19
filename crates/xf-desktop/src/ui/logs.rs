@@ -32,6 +32,10 @@ pub fn show(app: &mut XfApp, ui: &mut egui::Ui, snapshot: Option<&Snapshot>) {
             ui.add_space(8.0);
             toggle_chip(ui, "只看错误", &mut app.log_only_errors);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ghost_button(ui, "下载日志", true).clicked() {
+                    app.download_logs();
+                }
+                ui.add_space(4.0);
                 if ghost_button(ui, "复制全部", snapshot.is_some()).clicked() {
                     if let Some(snapshot) = snapshot {
                         let lines = if app.log_source == LogSource::App {

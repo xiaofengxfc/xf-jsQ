@@ -230,22 +230,52 @@ fun SettingsScreen(state: XfUiState) {
         // ---------------------------------------------------------- 日志
         item {
             SectionCard {
-                SectionTitle("最近日志")
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    SectionTitle("最近日志")
+                    Spacer(Modifier.weight(1f))
+                    OutlinedButton(
+                        onClick = { state.downloadLogs() },
+                        colors = xfOutlinedButtonColors(),
+                        border = XfButtonBorder,
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    ) { Text("下载日志") }
+                    Spacer(Modifier.width(6.dp))
+                    OutlinedButton(
+                        onClick = { state.shareLogs() },
+                        colors = xfOutlinedButtonColors(),
+                        border = XfButtonBorder,
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    ) { Text("分享日志") }
+                }
+                // 下载后的保存路径放在日志列表上面，用户能直接照着路径去文件管理器找。
+                state.exportedLogPath?.let { path ->
+                    Spacer(Modifier.height(8.dp))
+                    androidx.compose.foundation.text.selection.SelectionContainer {
+                        Text(
+                            text = "日志已保存：$path",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextMuted,
+                        )
+                    }
+                }
                 Spacer(Modifier.height(8.dp))
-                val logs = snapshot?.logs.orEmpty().takeLast(30).reversed()
+                val logs = snapshot?.logs.orEmpty().takeLast(50).reversed()
                 if (logs.isEmpty()) {
                     Hint("暂时没有日志；连接、测速、切换节点都会留下记录")
                 } else {
                     logs.forEach { row ->
                         Text(
-                            text = "${logClock(row.time)} ${row.line}",
+                            text = "${logClock(row.time)} [${row.level}] ${row.line}",
                             style = MaterialTheme.typography.labelSmall,
                             color = when (row.level) {
                                 "error" -> Danger
+                                "warn", "warning" -> Warn
                                 "switch" -> Primary
                                 else -> TextMuted
                             },
-                            maxLines = 2,
+                            maxLines = 3,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.padding(vertical = 2.dp),
                         )

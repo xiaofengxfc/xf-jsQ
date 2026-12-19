@@ -44,6 +44,9 @@ object AppController {
      * 这一轮不探测当前线路、也不自动换线，免得把正在跑的内容掐断。
      */
     private const val BUSY_BYTES_PER_SECOND = 300L * 1024L
+    /** 数据面故障窗口：窗口内走 GAME 的出站失败达到这么多条就判当前节点不可用。 */
+    private const val DATA_ERROR_WINDOW_MS = 15_000L
+    private const val DATA_ERROR_LIMIT = 8
 
     /**
      * 当前线路连续探测失败多少轮才整体重建。
@@ -216,6 +219,14 @@ object AppController {
     private var networkCallback: android.net.ConnectivityManager.NetworkCallback? = null
 
     private val logs = ArrayList<LogEntry>()
+    /** 内核日志读取游标：只分析连接后新产生的行，别把旧错误反复算一遍。 */
+    private var coreLogOffset = 0L
+    /** 最近一次内核数据面错误原文，写进日志时一起带上，用户才知道是哪种失败。 */
+    @Volatile private var lastCoreDataError: String = ""
+    /** 15 秒窗口内走 GAME 的出站失败时刻：达到阈值就判当前节点数据面不可用。 */
+    private val coreDataErrorTimes = ArrayList<Long>()
+    /** 判定为数据面不可用的节点（含同服务器别名），到期前自动选路避开。 */
+    private val badUntil = ConcurrentHashMap<String, Long>()
     // 178 个节点、4 个线程时一轮要一两分钟，界面长时间只有一小部分节点有延迟；
     // 16 个线程能把整轮压到十几秒，失败节点再补测一次。
     private val executor = Executors.newFixedThreadPool(16)
@@ -335,9 +346,9 @@ object AppController {
         synchronized(logs) {
             logs.add(
                 LogEntry(
-                    // 本地钟点：界面上的日志要和用户自己的手表对得上（以前写的是 UTC，
-                    // 比本地慢 8 小时，出了问题按时间对不上现场）。
-                    SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date()),
+                    // 本地钟点（带毫秒）：界面上的日志要和用户自己的手表对得上，
+                    // 同一秒里的「点击 → 建连 → 选线」也要排得出先后。
+                    SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(Date()),
                     level,
                     line
                 )
@@ -347,6 +358,86 @@ object AppController {
     }
 
     fun logTail(limit: Int = 120): List<LogEntry> = synchronized(logs) { logs.takeLast(limit).toList() }
+
+    /** 一次日志导出的结果：给人看/查找的路径，以及可分享给其它应用的 content uri。 */
+    data class LogExport(val path: String, val uri: android.net.Uri, val inDownloads: Boolean)
+
+    /** 拼出诊断日志正文：环境信息 + 程序日志 + 内核日志 + tun2socks 日志。 */
+    private fun buildLogText(): String {
+        val builder = StringBuilder()
+        builder.appendLine("XF Accelerator 诊断日志")
+        builder.appendLine("导出时间: " + SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(Date()))
+        builder.appendLine("程序版本: " + BuildConfig.VERSION_NAME)
+        builder.appendLine("Android: " + android.os.Build.VERSION.RELEASE + " (API " + android.os.Build.VERSION.SDK_INT + ")")
+        builder.appendLine("机型: " + android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL)
+        builder.appendLine("连接状态: " + if (connected) "已连接" else "未连接")
+        builder.appendLine("代理模式: " + if (activeScope == "rule") "规则代理" else "全局代理")
+        builder.appendLine("当前线路: " + (selected ?: "自动选择"))
+        builder.appendLine("内核版本: " + (coreVersion ?: "未知"))
+        builder.appendLine("内核运行: " + MihomoManager.running)
+        builder.appendLine("本地端口: 代理 " + MihomoManager.mixedPort() + "，控制 " + MihomoManager.controlPort())
+        builder.appendLine("节点数量: " + nodes.size)
+        builder.appendLine("最近错误: " + (lastError ?: "无"))
+        builder.appendLine()
+        builder.appendLine("===== 程序日志 =====")
+        logTail(400).forEach { row -> builder.appendLine("[${row.time}] [${row.level}] ${row.line}") }
+        builder.appendLine()
+        builder.appendLine("===== 内核日志（最近 400 行） =====")
+        runCatching { MihomoManager.readLogTail(400) }.getOrDefault(emptyList())
+            .forEach { builder.appendLine(it) }
+        builder.appendLine()
+        builder.appendLine("===== tun2socks 日志（最近 100 行） =====")
+        runCatching {
+            java.io.File(appContext.filesDir, "tun2socks.log").readLines(Charsets.UTF_8).takeLast(100)
+        }.getOrDefault(emptyList()).forEach { builder.appendLine(it) }
+        return builder.toString()
+    }
+
+    /**
+     * 导出诊断日志。
+     *
+     * `toDownloads = true`（界面上的「下载日志」）：存到系统「下载」目录
+     * （Android 10+ 走 MediaStore，不需要存储权限），返回用户能在文件管理器里
+     * 直接找到的路径，不拉起分享弹窗。旧系统/写入失败时退回应用私有目录。
+     * `toDownloads = false`（「分享日志」）：写到应用文件目录并通过 FileProvider 分享。
+     */
+    fun exportLogs(toDownloads: Boolean = true): LogExport {
+        val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+        val name = "xf-accelerator-logs-$stamp.txt"
+        val text = buildLogText()
+        if (toDownloads && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+            try {
+                val resolver = appContext.contentResolver
+                val values = android.content.ContentValues().apply {
+                    put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, name)
+                    put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "text/plain")
+                    put(
+                        android.provider.MediaStore.MediaColumns.RELATIVE_PATH,
+                        android.os.Environment.DIRECTORY_DOWNLOADS + "/"
+                    )
+                }
+                val uri = resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                if (uri != null) {
+                    resolver.openOutputStream(uri)?.use { stream ->
+                        stream.write(text.toByteArray(Charsets.UTF_8))
+                    }
+                    val path = android.os.Environment.getExternalStorageDirectory().absolutePath +
+                        "/" + android.os.Environment.DIRECTORY_DOWNLOADS + "/" + name
+                    return LogExport(path, uri, true)
+                }
+            } catch (_: Exception) {
+            }
+        }
+        val dir = java.io.File(appContext.filesDir, "logs").apply { mkdirs() }
+        val file = java.io.File(dir, name)
+        file.writeText(text, Charsets.UTF_8)
+        val uri = androidx.core.content.FileProvider.getUriForFile(
+            appContext,
+            appContext.packageName + ".fileprovider",
+            file
+        )
+        return LogExport(file.absolutePath, uri, false)
+    }
 
     private fun setBusy(value: String?) { busy = value }
 
@@ -490,12 +581,91 @@ object AppController {
         return pool
             // 分数作废（无穷大）的线路不算可用：那是这一轮没测通、只留着上一轮延迟给界面看的，
             // 选它等于把连接切到一条刚才根本走不通的线路上。
+            .filter { !isBadNode(it.name) }
             .mapNotNull { node ->
                 latencies[node.name]?.takeIf { it.avg > 0 && it.score.isFinite() }
                     ?.let { node.name to it.score }
             }
             .minByOrNull { it.second }
             ?.first
+    }
+
+    /** 数据面故障节点在有效期内不参与自动选路（手动选择仍然允许）。 */
+    private fun isBadNode(name: String): Boolean {
+        val until = badUntil[name] ?: return false
+        if (System.currentTimeMillis() > until) {
+            badUntil.remove(name)
+            return false
+        }
+        return true
+    }
+
+    /**
+     * 标记节点数据面不可用，并连带同服务器同端口的别名。
+     * 订阅里同一台机器常有多个名字（如「新加坡1/2 | 高速专线-hy2」），
+     * 只标一个的话自动选路马上跳到它的别名，再次撞上同一台机器的流上限。
+     */
+    private fun markNodeBad(name: String) {
+        val now = System.currentTimeMillis()
+        val until = now + 600_000L
+        badUntil[name] = until
+        val node = nodes.firstOrNull { it.name == name } ?: return
+        nodes.filter { it.server == node.server && it.port == node.port }
+            .forEach { badUntil[it.name] = until }
+    }
+
+    /** 内核日志里这一行是不是走 GAME 的流量出不去。与电脑端同一份判定口径。 */
+    private fun isDataPlaneErrorLine(line: String): Boolean {
+        val lower = line.lowercase(Locale.US)
+        if (!lower.contains("dial game")) return false
+        return listOf(
+            "too many open streams",
+            "too many streams",
+            "stream limit",
+            "context deadline exceeded",
+            "i/o timeout",
+            "connect error",
+            "connection reset",
+            "broken pipe",
+            "read: connection refused"
+        ).any { lower.contains(it) }
+    }
+
+    /**
+     * 盯住内核新产生的日志：连续出现 GAME 出站失败就判当前节点数据面不可用。
+     *
+     * 延迟探测只开一条流，测不出「服务端流上限 / 并发连接全失败」；真实流量失败
+     * 只写在内核日志里，不盯住它用户看到的就是「自动切换了节点但打不开网页」。
+     * 返回 true 表示已经处理（换线或重建），本轮健康检查可以直接结束。
+     */
+    private fun checkCoreDataErrors(): Boolean {
+        val now = System.currentTimeMillis()
+        val (text, offset) = MihomoManager.readLogSince(coreLogOffset)
+        coreLogOffset = offset
+        if (text.isNotBlank()) {
+            for (line in text.lineSequence()) {
+                if (isDataPlaneErrorLine(line)) {
+                    coreDataErrorTimes.add(now)
+                    lastCoreDataError = line.trim()
+                }
+            }
+        }
+        coreDataErrorTimes.removeAll { now - it > DATA_ERROR_WINDOW_MS }
+        if (coreDataErrorTimes.size < DATA_ERROR_LIMIT) return false
+        val count = coreDataErrorTimes.size
+        coreDataErrorTimes.clear()
+        val name = selected ?: return false
+        log(
+            "节点 " + name + " 数据面异常: " + count + " 条连接失败（" +
+                (DATA_ERROR_WINDOW_MS / 1000) + " 秒内），最近错误: " +
+                lastCoreDataError.take(160) + "；正在自动换线",
+            "error"
+        )
+        markNodeBad(name)
+        if (switchToHealthyNode()) return true
+        log("没有可替换的备选线路，正在重建连接", "warn")
+        recover("节点数据面异常")
+        return true
     }
 
     fun importSubscription(url: String): JSONObject {
@@ -1024,7 +1194,7 @@ object AppController {
         if (limit <= 0) return emptyList()
         val nodeNames = nodes.map { it.name }.toHashSet()
         return latencies.entries
-            .filter { it.key != selected && it.key in nodeNames }
+            .filter { it.key != selected && it.key in nodeNames && !isBadNode(it.key) }
             .sortedBy { it.value.score }
             .take(limit)
             .map { it.key }
@@ -1227,6 +1397,11 @@ object AppController {
         connecting = true
         activeScope = if (scope == "rule") "rule" else "global"
         lastError = null
+        val connectStartedAt = System.currentTimeMillis()
+        log(
+            "开始建连: " + (if (activeScope == "rule") "规则代理" else "全局代理") +
+                "，节点 " + nodes.size + " 个"
+        )
         // 新连接从零开始采样：上一条连接留下的速率不能用来判断"现在忙不忙"。
         resetTrafficRate()
         try {
@@ -1275,6 +1450,10 @@ object AppController {
                 cleanupStale()
                 return
             }
+            // 新内核的 core.log 从空开始：游标与数据面错误窗口都重置。
+            coreLogOffset = 0L
+            coreDataErrorTimes.clear()
+            lastCoreDataError = ""
             coreVersion = MihomoManager.version()
             vpnTunFd = tunFd
             startTunnel(tunFd, ports.mixedPort)
@@ -1296,7 +1475,9 @@ object AppController {
                     .onFailure { log("初始选线失败: " + (it.message ?: it.toString()), "error") }
             }
             log(
-                (if (activeScope == "rule") "规则代理已连接: " else "全局代理已连接: ") + (selected ?: "自动选择")
+                (if (activeScope == "rule") "规则代理已连接: " else "全局代理已连接: ") + (selected ?: "自动选择") +
+                    "（用时 " + (System.currentTimeMillis() - connectStartedAt) + "ms，内核 " +
+                    (coreVersion ?: "未知") + "）"
             )
             healthFailures = 0
             nodeFailures = 0
@@ -1522,6 +1703,7 @@ object AppController {
         // 探测排在流量后面超时会被算成「当前线路探测失败」，接着标死换线甚至重建连接——
         // 用户正在看的内容、正在跑的下载就断在这一下。等流量停下来下一拍再探。
         sampleTrafficRate()
+        if (checkCoreDataErrors()) return
         if (testing || busy != null) return
         if (trafficBusy()) return
 
@@ -1552,7 +1734,12 @@ object AppController {
             lastTestAt = System.currentTimeMillis()
             healthFailures = 0
             nodeFailures = 0
-        } catch (_: Exception) {
+        } catch (error: Exception) {
+            // 5 秒的探测期间后台测速可能刚好启动（或用户开始下载/看视频）：
+            // 探测排在测试/流量后面超时不是节点故障，不能记失败、更不能触发换线或重建。
+            if (testing || busy != null || restarting || recovering || connecting) return
+            sampleTrafficRate()
+            if (trafficBusy()) return
             nodeFailures += 1
             // 当前线路连不上：先换一条能用的，换不了再整体重建。
             if (nodeFailures >= 2) {
@@ -1562,10 +1749,15 @@ object AppController {
             healthFailures += 1
             // 单次探不通大多只是节点抖动或机场限流（内核和隧道都还活着），
             // 这时候把整条连接拆掉重建才是真正的"报错"：先留着，多观察几轮。
-            log("当前线路探测失败 " + healthFailures + "/" + PROBE_STRIKES + "（内核与隧道仍在）", "warn")
+            val detail = error.message ?: error.toString()
+            log(
+                "当前线路探测失败 " + healthFailures + "/" + PROBE_STRIKES +
+                    "（内核与隧道仍在）: " + detail.take(160),
+                "warn"
+            )
             if (healthFailures >= PROBE_STRIKES) {
                 healthFailures = 0
-                recover("当前线路连续探测失败")
+                recover("当前线路连续探测失败: " + detail.take(120))
             }
         }
     }
@@ -1576,6 +1768,7 @@ object AppController {
             // 分数作废（无穷大）的线路刚没测通，不能拿它当救援目标；名字还在节点表里才行。
             .filter { it.key != selected && it.value.avg > 0 && it.value.score.isFinite() }
             .filter { entry -> nodes.any { it.name == entry.key } }
+            .filter { !isBadNode(it.key) }
             .minByOrNull { it.value.score } ?: return false
         return try {
             MihomoManager.select("GAME", next.key)
@@ -1589,7 +1782,8 @@ object AppController {
             log("当前线路不可用，已切换到 " + next.key + "（" + next.value.avg + "ms）", "switch")
             syncNotificationNode()
             true
-        } catch (_: Exception) {
+        } catch (error: Exception) {
+            log("切换线路 " + next.key + " 失败: " + (error.message ?: error.toString()), "error")
             false
         }
     }
@@ -1683,6 +1877,9 @@ object AppController {
             runCatching { MihomoManager.stop() }
             return
         }
+        coreLogOffset = 0L
+        coreDataErrorTimes.clear()
+        lastCoreDataError = ""
         coreVersion = MihomoManager.version()
         if (selected != null) runCatching { MihomoManager.select("GAME", selected!!) }
         // 建隧道前最后确认一次：这一步之后就不该再被上一轮的断开覆盖。
@@ -1770,6 +1967,8 @@ object AppController {
             }
         } else {
             val node = nodes.firstOrNull { it.name == name } ?: throw IllegalArgumentException("节点不存在")
+            // 手动选过就是用户明确要用它：清掉数据面故障标记，允许再次尝试。
+            badUntil.remove(node.name)
             // 已连接时先让内核切过去：切换失败就保持原样，不能先改界面状态。
             if (connected) MihomoManager.select("GAME", node.name)
             selected = node.name

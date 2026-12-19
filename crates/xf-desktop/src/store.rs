@@ -201,6 +201,37 @@ impl DataStore {
         );
     }
 
+    /// 导出诊断日志包：程序日志 + 内核日志（含各自轮转的历史文件）与一段环境信息。
+    ///
+    /// 优先写到用户的「下载」目录（界面上叫「下载日志」，用户去下载文件夹就能找到），
+    /// 找不到下载目录或写入失败时退回数据目录下的 `logs/`。返回最终文件路径。
+    pub fn export_logs(&self, header: &str) -> std::io::Result<PathBuf> {
+        let stamp = xf_core::usage::local_datetime_ms(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|item| item.as_millis() as i64)
+                .unwrap_or(0),
+        )
+        .chars()
+        .filter(|item| item.is_ascii_digit())
+        .collect::<String>();
+        let name = format!("xf-accelerator-logs-{stamp}.txt");
+        let mut dir = std::env::var("USERPROFILE")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .map(|value| PathBuf::from(value).join("Downloads"))
+            .filter(|path| path.is_dir())
+            .unwrap_or_else(|| self.data_dir().join("logs"));
+        let mut path = dir.join(&name);
+        if let Err(error) = write_log_bundle(&path, self, header) {
+            // 下载目录被策略挡住/不可写：退回数据目录，日志本身不能因此导不出来。
+            dir = self.data_dir().join("logs");
+            path = dir.join(&name);
+            write_log_bundle(&path, self, header).map_err(|_| error)?;
+        }
+        Ok(path)
+    }
+
     /// 把 nodes.json 里的所有订阅节点摊平成一个列表。
     ///
     /// 结构是 `{subscriptions: [{nodes: [{proxy: {...}}]}]}`；
@@ -416,6 +447,51 @@ fn read_text(path: &Path) -> std::io::Result<String> {
     let bytes = std::fs::read(path)?;
     let text = String::from_utf8_lossy(&bytes).to_string();
     Ok(text.trim_start_matches('\u{feff}').to_string())
+}
+
+/// 写一份可读的日志包：环境信息 + 程序日志（含 .1）+ 内核日志（含 .1）。
+fn write_log_bundle(path: &Path, store: &DataStore, header: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = std::fs::File::create(path)?;
+    let mut out = std::io::BufWriter::new(file);
+    writeln!(out, "XF Accelerator 诊断日志")?;
+    writeln!(
+        out,
+        "导出时间: {}",
+        xf_core::usage::local_datetime_ms(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|item| item.as_millis() as i64)
+                .unwrap_or(0),
+        )
+    )?;
+    if !header.trim().is_empty() {
+        writeln!(out, "\n===== 环境信息 =====")?;
+        writeln!(out, "{}", header.trim())?;
+    }
+    for (title, names) in [
+        ("程序日志 app.log", ["app.log.1", "app.log"]),
+        ("内核日志 core.log", ["core.log.1", "core.log"]),
+    ] {
+        writeln!(out, "\n===== {title} =====")?;
+        for name in names {
+            let path = store.data_dir().join(name);
+            match std::fs::File::open(&path) {
+                Ok(mut source) => {
+                    writeln!(out, "--- {name} ---")?;
+                    std::io::copy(&mut source, &mut out)?;
+                    writeln!(out)?;
+                }
+                Err(_) => {
+                    writeln!(out, "--- {name}（不存在） ---")?;
+                }
+            }
+        }
+    }
+    out.flush()
 }
 
 /// 先写临时文件再改名：中途被杀/断电不会留下半截 JSON。
@@ -716,6 +792,25 @@ mod tests {
         assert_eq!(pending.1, vec!["修复更新弹窗", "软件内下载安装"]);
         assert!(store.take_pending_update().is_none(), "读过后应清掉");
         assert!(!store.pending_update_path().exists());
+        std::fs::remove_dir_all(store.user_dir()).ok();
+    }
+
+    /// 下载日志包要包含环境信息、程序日志与内核日志（含各自的历史文件）。
+    #[test]
+    fn exported_log_bundle_contains_app_core_and_history() {
+        let store = temp_store();
+        store.append_app_log("[2026-12-19 11:00:00.001] [info] 程序日志当前");
+        std::fs::write(store.data_dir().join("app.log.1"), "[old] 程序日志历史").unwrap();
+        std::fs::write(store.data_dir().join("core.log"), "[now] 内核日志当前").unwrap();
+        std::fs::write(store.data_dir().join("core.log.1"), "[old] 内核日志历史").unwrap();
+        let path = store.data_dir().join("logs").join("bundle.txt");
+        write_log_bundle(&path, &store, "程序版本: 0.9.1").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("程序版本: 0.9.1"), "{text}");
+        assert!(text.contains("程序日志当前"), "{text}");
+        assert!(text.contains("程序日志历史"), "{text}");
+        assert!(text.contains("内核日志当前"), "{text}");
+        assert!(text.contains("内核日志历史"), "{text}");
         std::fs::remove_dir_all(store.user_dir()).ok();
     }
 }

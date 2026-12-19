@@ -8,28 +8,37 @@ use std::collections::VecDeque;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 
-pub const MAX_LOG_LINES: usize = 600;
+/// 内核日志保留行数：排查「几分钟前节点突然不通」时 600 行常常已经被刷掉。
+pub const MAX_LOG_LINES: usize = 1200;
 const STOP_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// 全局单调递增序号：应用层据此只处理「上次之后新产生的」内核日志，
+/// 不用再按内容去猜哪一行看过。
+static NEXT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoreLogLine {
+    pub seq: u64,
     pub at: String,
     /// `core` / `info` / `error`（stderr 也归到 error）。
     pub level: String,
     pub line: String,
 }
 
-fn now_iso() -> String {
+fn now_local() -> String {
     let ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as i64)
         .unwrap_or(0);
-    xf_core::usage::iso_from_ms(ms)
+    // 内核日志和应用日志用同一个本地钟点（带毫秒）：以前这里写 UTC ISO，
+    // 界面上的内核日志比程序日志慢 8 小时，拿两边对时间永远对不上。
+    xf_core::usage::local_datetime_ms(ms)
 }
 
 /// 内核原生日志是 `time=... level=warn msg="..."` 这种格式，
@@ -76,7 +85,17 @@ impl CoreProcess {
             // CREATE_NO_WINDOW：GUI 程序拉起控制台程序时不要闪一个黑窗。
             command.creation_flags(0x0800_0000);
         }
-        let mut child = command.spawn()?;
+        let mut child = command.spawn().map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "启动内核失败：{}（数据目录 {}，配置 {}）: {error}",
+                    exe.display(),
+                    data_dir.display(),
+                    config.display()
+                ),
+            )
+        })?;
         let pid = child.id().unwrap_or(0);
         let logs = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOG_LINES)));
         // 内核日志同时落盘到 `<data>/core.log`：界面里只有最近 600 行，
@@ -116,8 +135,26 @@ impl CoreProcess {
         }
     }
 
+    /// 只取序号大于 `seq` 的新日志：应用层每拍核对数据面错误时不必复制整个环形缓冲。
+    pub fn logs_since(&self, seq: u64) -> Vec<CoreLogLine> {
+        match self.logs.lock() {
+            Ok(guard) => guard
+                .iter()
+                .filter(|item| item.seq > seq)
+                .cloned()
+                .collect(),
+            Err(poisoned) => poisoned
+                .into_inner()
+                .iter()
+                .filter(|item| item.seq > seq)
+                .cloned()
+                .collect(),
+        }
+    }
+
     pub fn push_log(&self, level: &str, line: &str) {
-        push_into(&self.logs, level, line);
+        let at = now_local();
+        push_into_at(&self.logs, level, line, &at);
     }
 
     /// 结束内核。先尝试强制结束，再等最多 3 秒回收句柄。
@@ -153,15 +190,22 @@ fn collect<R>(
                 continue;
             }
             let level = if level == "stderr" { "error" } else { "core" };
-            push_into(&logs, level, &text);
-            xf_core::logging::log_line(&log_file, &text, xf_core::logging::DEFAULT_MAX_BYTES);
+            let at = now_local();
+            push_into_at(&logs, level, &text, &at);
+            // 落盘带上本地时间戳：core.log 定位问题时常常要和应用日志按时间对齐。
+            xf_core::logging::log_line(
+                &log_file,
+                &format!("[{at}] {text}"),
+                xf_core::logging::DEFAULT_MAX_BYTES,
+            );
         }
     });
 }
 
-fn push_into(logs: &Arc<Mutex<VecDeque<CoreLogLine>>>, level: &str, line: &str) {
+fn push_into_at(logs: &Arc<Mutex<VecDeque<CoreLogLine>>>, level: &str, line: &str, at: &str) {
     let entry = CoreLogLine {
-        at: now_iso(),
+        seq: NEXT_SEQ.fetch_add(1, Ordering::SeqCst),
+        at: at.to_string(),
         level: level.to_string(),
         line: line.to_string(),
     };

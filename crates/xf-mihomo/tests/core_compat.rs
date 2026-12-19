@@ -127,6 +127,23 @@ async fn select_sends_a_put_with_the_target_name() {
 }
 
 #[tokio::test]
+async fn close_connections_sends_delete_connections() {
+    let (port, requests) = start_mock(vec![(204, String::new())]);
+    client(port).close_connections().await.expect("应成功");
+    let raw = requests.recv().expect("应收到请求");
+    assert!(raw.starts_with("DELETE /connections "), "请求行不对: {raw}");
+}
+
+#[tokio::test]
+async fn core_errors_display_include_the_http_status() {
+    let (port, _rx) = start_mock(vec![(400, r#"{"message":"Proxy Not Exist"}"#.to_string())]);
+    let error = client(port).selection("GAME").await.expect_err("应报错");
+    let text = error.to_string();
+    assert!(text.contains("Proxy Not Exist"), "{text}");
+    assert!(text.contains("400"), "报错要带上 HTTP 状态码: {text}");
+}
+
+#[tokio::test]
 async fn traffic_totals_feed_the_busy_check() {
     let (port, _rx) = start_mock(vec![(
         200,
@@ -154,6 +171,18 @@ async fn ready_probe_gives_up_when_the_process_died() {
         .await
         .expect_err("进程已退出应立刻失败");
     assert!(error.message.contains("进程已退出"), "{}", error.message);
+}
+
+#[tokio::test]
+async fn ready_probe_can_be_cancelled_by_a_user_action() {
+    let (port, _rx) = start_mock(Vec::new());
+    let started = std::time::Instant::now();
+    let error = client(port)
+        .wait_ready_cancelled(Duration::from_secs(5), || true, || true)
+        .await
+        .expect_err("取消后应立刻失败");
+    assert!(error.message.contains("取消"), "{}", error.message);
+    assert!(started.elapsed() < Duration::from_secs(1), "不该等满超时");
 }
 
 #[tokio::test]
