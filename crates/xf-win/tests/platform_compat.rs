@@ -58,3 +58,33 @@ fn elevation_probe_returns_a_plain_bool() {
     let elevated = xf_win::admin::is_elevated();
     assert!(elevated || !elevated);
 }
+
+/// 记下我们写进去的地址之后，只有注册表正好是它才算"我们留下的死端口"。
+///
+/// 这条防的是：用户自己开着别的本地代理（127.0.0.1:2080），而数据目录里还躺着
+/// 一份崩溃前留下的备份——旧判定「只要是 127.0.0.1 就算我们的」会把用户当前的
+/// 代理设置套成那份旧备份，用户重开客户端后发现代理全乱了。
+#[test]
+fn only_the_address_we_wrote_counts_as_our_leftover() {
+    let dir = std::env::temp_dir().join(format!("xf-win-applied-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("建目录");
+
+    // 先备份一份「用户原来的公司代理」，模拟程序崩溃前留下的现场。
+    let backup = proxy::backup(&dir).expect("备份应成功");
+
+    // 还没有 .applied 记录（旧版本遗留）：退回旧行为，认 127.0.0.1。
+    assert!(proxy::ours_of_backup(&backup, "127.0.0.1:7890"));
+    assert!(!proxy::ours_of_backup(&backup, "10.1.2.3:3128"));
+
+    // 记下我们这次写的地址后：只有它算我们的，用户自己的 127.0.0.1:2080 不算。
+    std::fs::write(backup.with_extension("json.applied"), "127.0.0.1:7890").expect("写记录");
+    assert!(proxy::ours_of_backup(&backup, "127.0.0.1:7890"));
+    assert!(
+        !proxy::ours_of_backup(&backup, "127.0.0.1:2080"),
+        "用户自己的本地代理不能被认成我们留下的死端口"
+    );
+    assert!(!proxy::ours_of_backup(&backup, "10.1.2.3:3128"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

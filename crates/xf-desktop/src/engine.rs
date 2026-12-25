@@ -911,8 +911,17 @@ impl Engine {
                 self.target = target;
                 // 重载后显式选回当前线路：store-selected 可能把它恢复成别的节点。
                 if let Some(name) = self.selected.clone() {
-                    if let Err(error) = client.select("GAME", &name).await {
-                        self.push_log("warn", &format!("热切换后选回线路 {name} 失败: {error}"));
+                    match client.select("GAME", &name).await {
+                        Ok(()) => {
+                            // 换模式重载会重建出站，旧连接还挂在原来的出口上：
+                            // 不清掉的话切完模式浏览器继续用旧连接，看着就是「切了模式就打不开」。
+                            if let Err(error) = client.close_connections().await {
+                                self.push_log("warn", &format!("热切换后关闭旧连接失败: {error}"));
+                            }
+                        }
+                        Err(error) => {
+                            self.push_log("warn", &format!("热切换后选回线路 {name} 失败: {error}"))
+                        }
                     }
                 }
                 self.push_log(
@@ -1100,6 +1109,15 @@ impl Engine {
                 Ok(()) => self.push_log("info", &format!("当前线路: {name}")),
                 Err(error) => self.push_log("warn", &format!("选择线路 {name} 失败: {error}")),
             }
+            // 选线和「换线」是同一件事：内核在这之前可能已经用默认分组（AUTO → 第一条线路）
+            // 建过连接。不清掉的话浏览器/播放器手里的长连接仍挂在旧出口上，
+            // 界面写着当前线路 A，实际流量走的是 B——表现为「选好了节点却打不开网页」。
+            if let Err(error) = client.close_connections().await {
+                self.push_log(
+                    "warn",
+                    &format!("清理建连前的旧连接失败（请稍候重试）: {error}"),
+                );
+            }
         }
         self.selected = chosen;
         // 系统代理模式才改注册表；TUN 模式由内核自己接管流量。
@@ -1112,7 +1130,11 @@ impl Engine {
                 self.push_log("error", &message);
                 return Err(message);
             }
-            match xf_win::proxy::apply(&address, xf_win::proxy::DEFAULT_BYPASS) {
+            match xf_win::proxy::apply_recorded(
+                self.store.data_dir(),
+                &address,
+                xf_win::proxy::DEFAULT_BYPASS,
+            ) {
                 Ok(_) => {
                     self.proxy_applied = true;
                     self.proxy_restore_retry_at = 0;
@@ -1746,9 +1768,41 @@ impl Engine {
         // 沿用旧的 self.mode 会以旧模式重连，界面显示与实际相反。
         let target = self.target.clone();
         self.disconnect().await?;
-        self.connect_scoped(mode, target).await?;
-        self.push_log("info", "已按新设置重新建连");
-        Ok(())
+        match self.connect_scoped(mode, target).await {
+            Ok(()) => {
+                self.push_log("info", "已按新设置重新建连");
+                Ok(())
+            }
+            Err(error) => {
+                // 改设置前那条连接是好的：重建失败不能把用户丢在「已断开」。
+                // 按原设置再连一次（新端口/新模式起不来时，旧参数通常仍然可用），
+                // 只有连原设置也起不来才如实报错，并保留重试入口。
+                self.push_log(
+                    "error",
+                    &format!("按新设置重建失败: {error}；正在用原设置恢复连接"),
+                );
+                // 回滚后必须按回滚后的模式重建：刚才那次用的可能是新设置里的 TUN。
+                let previous_mode = TunnelMode::parse(&before.mode);
+                self.settings = before;
+                let _ = self.store.save_settings(&self.settings);
+                match self
+                    .connect_scoped(previous_mode, self.target.clone())
+                    .await
+                {
+                    Ok(()) => {
+                        self.push_log("warn", "新设置未能生效，已按原设置恢复连接");
+                        Err(format!("新设置未生效（{error}），已恢复到原设置"))
+                    }
+                    Err(restore_error) => {
+                        // 两条路都失败：让常驻循环按重试间隔继续尝试，别停在死状态。
+                        self.retry_at = now_ms() + xf_core::session::RECOVER_RETRY_MS;
+                        Err(format!(
+                            "新设置重建失败（{error}），按原设置恢复也失败（{restore_error}），稍后自动重试"
+                        ))
+                    }
+                }
+            }
+        }
     }
 
     /// 手动选一个节点：写进内核的 GAME 组，并记进设置（下次启动沿用）。
@@ -2620,10 +2674,16 @@ impl Engine {
                     "switch",
                     &format!("连接异常，开始自动恢复（{}）", reason.label()),
                 );
+                // 线路本身坏了却没有备选（单节点订阅）：换线不可能成功，只能按原节点重建。
+                // 重建成功后出口仍是那条坏线路，不能报「自动恢复成功」了事。
+                let names: Vec<String> = self.nodes.iter().map(|node| node.name.clone()).collect();
+                let line_without_alternative = pick_new_node
+                    && matches!(
+                        xf_core::session::plan_line_recovery(&names, self.selected.as_deref()),
+                        xf_core::session::LineRecovery::RebuildSameNode
+                    );
                 if pick_new_node {
                     // 线路本身坏了就换一条重建，按原节点重连只会继续失败。
-                    let names: Vec<String> =
-                        self.nodes.iter().map(|node| node.name.clone()).collect();
                     let fallback = xf_core::session::pick_recovery_node(
                         &names,
                         self.selected.as_deref(),
@@ -2634,12 +2694,27 @@ impl Engine {
                         self.selected = Some(name);
                     }
                 }
+                if line_without_alternative {
+                    self.push_log(
+                        "warn",
+                        "没有可替换的备选线路（只有一条），正在按原节点重建连接",
+                    );
+                }
                 let mode = self.mode;
                 let target = self.target.clone();
                 let _ = self.disconnect().await;
                 match self.connect_scoped(mode, target).await {
                     Ok(()) => {
-                        self.push_log("info", "自动恢复成功");
+                        if line_without_alternative {
+                            // 单节点重建：出口没换过，探测若继续失败就该让用户看见线路有问题，
+                            // 而不是停在「已连接」却打不开网页。
+                            self.push_log(
+                                "warn",
+                                "已按原节点重建连接，但线路本身未更换；若仍打不开请换用其它订阅",
+                            );
+                        } else {
+                            self.push_log("info", "自动恢复成功");
+                        }
                         self.health.reset();
                         self.recovery.finish();
                         self.recovery.settle_stable(now_ms());
@@ -3427,5 +3502,48 @@ mod tests {
         .await
         .expect("取消后应立即返回");
         assert!(started.elapsed() < std::time::Duration::from_millis(500));
+    }
+
+    /// 单节点订阅：线路坏了没有备选可换，自愈只能按原节点重建。
+    ///
+    /// 以前这里一律打「自动恢复成功」，而出口还是那条坏线路，用户看到的就是
+    /// 「界面已连接，网页打不开」——正是这个开发目录里只有一个节点时最容易撞上的状态。
+    #[test]
+    fn a_single_node_cannot_switch_and_must_rebuild_the_same_line() {
+        let engine = engine_with_nodes(&["唯一线路"]);
+        let names: Vec<String> = engine.nodes.iter().map(|node| node.name.clone()).collect();
+        assert!(!xf_core::session::has_alternative_node(
+            &names,
+            Some("唯一线路")
+        ));
+        assert_eq!(
+            xf_core::session::plan_line_recovery(&names, Some("唯一线路")),
+            xf_core::session::LineRecovery::RebuildSameNode
+        );
+        // 没有备选时恢复节点选择返回 None：不能把 selected 清空当成"已换线"。
+        assert_eq!(
+            xf_core::session::pick_recovery_node(
+                &names,
+                Some("唯一线路"),
+                &xf_core::session::DeadNodes::default(),
+                now_ms()
+            ),
+            None
+        );
+    }
+
+    /// 有备选时仍然按换线恢复：多节点订阅不要让上面那条单节点判定波及。
+    #[test]
+    fn a_multi_node_subscription_switches_on_a_line_failure() {
+        let engine = engine_with_nodes(&["香港 01", "日本 02"]);
+        let names: Vec<String> = engine.nodes.iter().map(|node| node.name.clone()).collect();
+        assert!(xf_core::session::has_alternative_node(
+            &names,
+            Some("香港 01")
+        ));
+        assert_eq!(
+            xf_core::session::plan_line_recovery(&names, Some("香港 01")),
+            xf_core::session::LineRecovery::SwitchNode
+        );
     }
 }

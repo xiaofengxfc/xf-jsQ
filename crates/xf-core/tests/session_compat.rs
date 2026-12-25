@@ -4,12 +4,13 @@
 use xf_core::latency::BACKUP_TEST_URLS;
 use xf_core::session::{
     auto_round_plan, core_exit_action, decisive_lead, fastest_node, full_test_not_before,
-    health_gap_is_wake, is_data_plane_error, merge_latency, merge_probe_failure, network_busy,
-    pick_recovery_node, pick_switch_target, probe_urls, should_run_full_test,
-    switch_waits_for_idle, test_order, worth_switching, AutoRound, CoreExitAction, DataErrorWatch,
-    DeadNodes, HealthCounter, NodeLatency, RecoverAction, RecoverReason, RecoveryState,
-    SwitchGuard, SwitchHold, DATA_ERROR_LIMIT, DATA_ERROR_WINDOW_MS, FULL_TEST_FLOOR_MS,
-    NETWORK_BUSY_BYTES_PER_SEC, SWITCH_BACKOFF_MS, SWITCH_COOLDOWN_MS,
+    has_alternative_node, health_gap_is_wake, is_data_plane_error, merge_latency,
+    merge_probe_failure, network_busy, pick_recovery_node, pick_switch_target, plan_line_recovery,
+    probe_urls, should_run_full_test, switch_waits_for_idle, test_order, worth_switching,
+    AutoRound, CoreExitAction, DataErrorWatch, DeadNodes, HealthCounter, LineRecovery, NodeLatency,
+    RecoverAction, RecoverReason, RecoveryState, SwitchGuard, SwitchHold, DATA_ERROR_LIMIT,
+    DATA_ERROR_WINDOW_MS, FULL_TEST_FLOOR_MS, NETWORK_BUSY_BYTES_PER_SEC, SWITCH_BACKOFF_MS,
+    SWITCH_COOLDOWN_MS,
 };
 
 const MINUTE: i64 = 60_000;
@@ -313,6 +314,27 @@ fn recovery_prefers_nodes_that_have_not_failed() {
     // 全表都失效时不能返回空，否则恢复会退化成"随便连一个"。
     dead.mark("B", 0);
     assert!(pick_recovery_node(&nodes, Some("A"), &dead, 0).is_some());
+}
+
+#[test]
+fn a_single_node_subscription_has_no_alternative_to_switch_to() {
+    let single = vec!["only".to_string()];
+    assert!(!has_alternative_node(&single, Some("only")));
+    assert_eq!(
+        plan_line_recovery(&single, Some("only")),
+        LineRecovery::RebuildSameNode,
+        "单节点没有备选：换线不可能成功，只能按原节点重建"
+    );
+
+    let multiple = vec!["A".to_string(), "B".to_string()];
+    assert!(has_alternative_node(&multiple, Some("A")));
+    assert_eq!(
+        plan_line_recovery(&multiple, Some("A")),
+        LineRecovery::SwitchNode
+    );
+    // 当前线路已经不在表里（订阅换过）时，表里任意一条都算备选。
+    assert!(has_alternative_node(&multiple, Some("gone")));
+    assert!(!has_alternative_node(&[], None));
 }
 
 #[test]

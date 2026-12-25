@@ -355,6 +355,38 @@ pub fn pick_recovery_node(
     scoped.first().map(|name| (*name).clone())
 }
 
+/// 除了当前这条线路，还有没有别的线路可换。
+///
+/// 单节点订阅（只有一个节点的订阅、或只剩一条能用）没有备选：这时
+/// 「换线」不可能成功，自愈必须走重建，不能把它当成一次成功的换线。
+pub fn has_alternative_node(nodes: &[String], current: Option<&str>) -> bool {
+    match current {
+        Some(current) => nodes.iter().any(|name| name.as_str() != current),
+        None => !nodes.is_empty(),
+    }
+}
+
+/// 当前线路是坏的时候，自愈该做什么。
+///
+/// 有备选就换线重建；没有备选（单节点）只能按原节点重建，并且要如实告诉调用方
+/// 「这条线路本身没换过」——否则界面会显示「自动恢复成功」，而出口还是那个坏节点，
+/// 用户看到的就是「已连接但网页打不开」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineRecovery {
+    /// 换到另一条线路再重建。
+    SwitchNode,
+    /// 没有别的线路可用：按原节点重建，并保留「线路本身仍有问题」的事实。
+    RebuildSameNode,
+}
+
+pub fn plan_line_recovery(nodes: &[String], current: Option<&str>) -> LineRecovery {
+    if has_alternative_node(nodes, current) {
+        LineRecovery::SwitchNode
+    } else {
+        LineRecovery::RebuildSameNode
+    }
+}
+
 // ---------------------------------------------------------------- 换线
 
 /// 一条线路的测速记录。

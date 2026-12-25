@@ -23,11 +23,6 @@ object MihomoConfig {
      * 有库才能按 IP 判定「是不是国内」；没有库时内核会为了这条规则现场去下载 mmdb，
      * 国内网络下经常卡到 25 秒启动超时——所以宁可只用域名清单。
      */
-    /** 有没有可用的 GeoIP 库：没有就从 APK 内置的那份复制到数据目录（见 [GeoIpBundle]）。
-     *
-     * 有库才能按 IP 判定「是不是国内」；没有库时内核会为了这条规则现场去下载 mmdb，
-     * 国内网络下经常卡到 25 秒启动超时——所以宁可只用域名清单。
-     */
     fun geoipReady(): Boolean = MihomoManager.ensureGeoIp()
 
     /** GeoSite 库（`geosite.dat`）：GEOSITE,cn 兜底与 DNS 分流策略都按它开关。 */

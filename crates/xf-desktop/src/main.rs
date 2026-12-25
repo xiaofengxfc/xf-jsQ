@@ -491,7 +491,21 @@ async fn run_headless(options: Options) {
         xf_core::format::format_total_duration(engine.usage().total_ms)
     );
     if engine.nodes.is_empty() {
-        eprintln!("没有可用节点，请先用旧版客户端导入订阅");
+        // 空列表有两种成因，提示不能混成一件事：真没导入订阅，和导入了但节点全被拒
+        // （协议不支持、字段非法）。后者去"重新导入"是白费功夫，要看节点是怎么被拒的。
+        let subscriptions = engine
+            .store
+            .load_subscriptions()
+            .iter()
+            .map(|entry| entry.nodes.len())
+            .sum::<usize>();
+        if subscriptions == 0 {
+            eprintln!("还没有导入订阅：请先在客户端里导入订阅链接");
+        } else {
+            eprintln!(
+                "订阅里有 {subscriptions} 个节点，但没有能被内核接受的：多为协议不受支持或字段非法，详见 app.log 里的「丢弃节点」"
+            );
+        }
         std::process::exit(2);
     }
 

@@ -161,27 +161,74 @@ pub fn apply(server: &str, bypass: &str) -> io::Result<ProxyState> {
     Ok(read())
 }
 
+/// 同 [`apply`]，并记下这次写进去的地址：下次启动据此判断注册表里那份是不是我们留的。
+///
+/// 调用方一律用这个入口；只调 `apply` 会让下次启动退回"凡是 127.0.0.1 都算我们的"
+/// 那个旧判定，用户自己开的本地代理就会被误还原。
+pub fn apply_recorded(data_dir: &Path, server: &str, bypass: &str) -> io::Result<ProxyState> {
+    let state = apply(server, bypass)?;
+    note_applied(data_dir, server);
+    Ok(state)
+}
+
 /// 上次退出没来得及还原（崩溃、任务管理器结束、安装包 taskkill）时，启动先把注册表恢复。
 ///
-/// 只看"备份文件在 + 当前指向 `127.0.0.1:<端口>`"：这两个条件同时成立才说明那是
-/// 我们自己留下的死端口；用户自己的公司代理/机场客户端不能被误改。
+/// 只认「备份文件在 + 注册表正好指向**我们备份之后写进去的那个地址**」：两个条件同时
+/// 成立才说明那是我们自己留下的死端口。以前只看"是不是 `127.0.0.1:<任意端口>`"，
+/// 用户本来就开着别的本地代理（另一个客户端监听 2080）时会被认成自己的死端口，
+/// 于是那份旧备份被套回去，用户当前的代理设置被覆盖——表现就是"重开客户端后
+/// 别的程序代理全乱了"。
 pub fn recover_stale(data_dir: &Path) -> io::Result<bool> {
     let path = data_dir.join(BACKUP_FILE);
     if !path.exists() {
         return Ok(false);
     }
     let state = read();
-    let looks_like_ours = state.server.trim_start().starts_with("127.0.0.1:")
-        || state.server.trim_start().starts_with("localhost:");
-    if !state.enabled || !looks_like_ours {
-        // 备份已经对不上当前注册表：用户后来自己改了代理、或代理已经被关掉。
-        // 这份旧备份不能再留——下次连接不该拿它当“原始设置”，退出时更不能拿它
-        // 覆盖用户现在的配置。
+    if !state.enabled {
+        // 代理已经被关掉（用户自己关的，或本来就该是关的）：这份备份不对应任何死端口，
+        // 不能再留着，否则下次连接会拿它当"原始设置"。
+        let _ = fs::remove_file(&path);
+        return Ok(false);
+    }
+    let ours = ours_of_backup(&path, &state.server);
+    if !ours {
+        // 备份已经对不上当前注册表：用户后来自己改了代理。这份旧备份不能再留。
         let _ = fs::remove_file(&path);
         return Ok(false);
     }
     restore(data_dir)?;
     Ok(true)
+}
+
+/// 注册表当前指向的地址，是不是「我们照着这份备份写进去的那个」。
+///
+/// 我们只会把系统代理设成 `127.0.0.1:<mixed_port>`，端口在系统代理模式建连时
+/// 记录进备份旁边的 `<BACKUP_FILE>.applied`。没有这份记录（旧版本留下的备份）时
+/// 退回到"只认 127.0.0.1 / localhost"，保持与旧行为一致。
+pub fn ours_of_backup(backup: &Path, current_server: &str) -> bool {
+    let text = current_server.trim();
+    let applied = fs::read_to_string(backup.with_extension("json.applied"))
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    match applied {
+        Some(ours) => text.eq_ignore_ascii_case(&ours),
+        None => {
+            text.starts_with("127.0.0.1:")
+                || text.starts_with("localhost:")
+                || text.starts_with("http://127.0.0.1:")
+                || text.starts_with("http://localhost:")
+        }
+    }
+}
+
+/// 记下这次真正写进注册表的代理地址，供下次启动判断"现在这份是不是我们留的"。
+fn applied_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(BACKUP_FILE).with_extension("json.applied")
+}
+
+fn note_applied(data_dir: &Path, server: &str) {
+    let _ = fs::write(applied_path(data_dir), server);
 }
 
 /// 还原到备份里的原始设置；没有备份就只是关掉代理。
@@ -237,6 +284,9 @@ pub fn restore(data_dir: &Path) -> io::Result<Option<ProxyState>> {
                 return Err(io::Error::other("还原系统代理失败（备份已保留）"));
             }
             let _ = fs::remove_file(&path);
+            // 「我们写进去的地址」跟着备份一起清掉：留着它会让下一次启动拿一个
+            // 已经作废的地址去比对当前注册表。
+            let _ = fs::remove_file(applied_path(data_dir));
             return Ok(Some(read()));
         }
     }
@@ -244,6 +294,7 @@ pub fn restore(data_dir: &Path) -> io::Result<Option<ProxyState>> {
     refresh();
     // 备份文件内容坏了，留着它只会让每次退出都再关一次用户自己的代理。
     let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(applied_path(data_dir));
     Ok(None)
 }
 
